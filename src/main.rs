@@ -14,6 +14,7 @@
 //!                                      exits after --secs (min 30) without input; SIGUSR1 = redraw
 //!   kpw6 cls                           clear to white (GC16 flash)
 //!   kpw6 selftest                      check NEON kernels against scalar oracles (no drawing)
+//!                                      reopens where the book was left (--from-start, --state F)
 //!   kpw6 sim FILE... [--script S]      the flip reader without screen or touch: S is a page-turn
 //!                                      script (f = forward, b = back, r = redraw; default: to the
 //!                                      end and back), --pause-ms between turns, --refresh-ms per page
@@ -25,7 +26,9 @@
 mod book;
 mod hal;
 mod img;
+mod progress;
 
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use std::collections::HashMap;
@@ -61,7 +64,13 @@ struct Opts {
     script: Option<String>,
     pause_ms: u64,
     refresh_ms: u64,
+    /// Reading-position file (flip: default DEFAULT_STATE; sim: only when given).
+    state: Option<String>,
+    from_start: bool,
 }
+
+/// Where `flip` remembers reading positions (under /mnt/us: the only place the app writes).
+const DEFAULT_STATE: &str = "/mnt/us/kpw6/progress.txt";
 
 fn parse(args: &[String]) -> Result<Opts, String> {
     let mut o = Opts {
@@ -84,6 +93,8 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         script: None,
         pause_ms: 800,
         refresh_ms: 250,
+        state: None,
+        from_start: false,
     };
     let mut it = args.iter();
     let val = |it: &mut std::slice::Iter<String>, k: &str| it.next().cloned().ok_or(format!("{k} needs a value"));
@@ -124,6 +135,8 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             "--flash-every" => o.flash_every = val(&mut it, a)?.parse().map_err(|_| "bad --flash-every")?,
             "--ltr" => o.ltr = true,
             "--no-split" => o.split = false,
+            "--state" => o.state = Some(val(&mut it, a)?),
+            "--from-start" => o.from_start = true,
             "--script" => {
                 let v = val(&mut it, a)?;
                 if let Some(c) = v.chars().find(|c| !"fbr".contains(*c)) {
@@ -546,6 +559,39 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// Reading position bookkeeping shared by `flip` and `sim`.
+struct Bookmark(Option<progress::Progress>);
+
+impl Bookmark {
+    fn new(o: &Opts, default: Option<&str>) -> Self {
+        Bookmark(o.state.as_deref().or(default).map(|p| progress::Progress::new(Path::new(p), &o.files)))
+    }
+
+    /// Where to open the book.
+    fn start(&self, o: &Opts) -> Pos {
+        let Some(p) = &self.0 else { return (0, 0) };
+        if o.from_start {
+            return (0, 0);
+        }
+        let names: Vec<String> = o.pages.iter().map(book::Page::name).collect();
+        match p.load().and_then(|s| progress::resolve(&s, &names)) {
+            Some(pos) => {
+                println!("resuming at file {}/{}", pos.0 + 1, o.pages.len());
+                pos
+            }
+            None => (0, 0),
+        }
+    }
+
+    fn save(&self, o: &Opts, p: Pos) {
+        if let Some(b) = &self.0 {
+            if let Err(e) = b.save(p.0, p.1, &o.pages[p.0].name()) {
+                eprintln!("progress not saved: {e}");
+            }
+        }
+    }
+}
+
 /// Minimal reader loop.
 fn cmd_flip(o: &Opts) -> Result<(), String> {
     if o.pages.is_empty() {
@@ -557,7 +603,10 @@ fn cmd_flip(o: &Opts) -> Result<(), String> {
     let (w, h) = (d.w(), d.h());
     let mut r = Reader::new(o, w, h);
     let mut heading = true; // last page turn was forward
-    let mut cur = r.show(&mut d, (0, 0), heading, false)?;
+    // Only on the Kindle by default: never drop state files into a host's /mnt/us.
+    let bm = Bookmark::new(o, Path::new("/mnt/us/kpw6").is_dir().then_some(DEFAULT_STATE));
+    let mut cur = r.show(&mut d, bm.start(o), heading, false)?;
+    bm.save(o, cur);
     let idle = Duration::from_secs(o.secs.max(30));
     let mut last_input = Instant::now();
     let mut down_at: Option<(usize, usize)> = None;
@@ -597,7 +646,10 @@ fn cmd_flip(o: &Opts) -> Result<(), String> {
             };
             let Some(target) = (if fwd || back { r.step(cur, fwd) } else { None }) else { continue };
             match r.show(&mut d, target, fwd, false) {
-                Ok(p) => (cur, heading) = (p, fwd),
+                Ok(p) => {
+                    (cur, heading) = (p, fwd);
+                    bm.save(o, cur);
+                }
                 Err(e) => eprintln!("file {}: {e}", target.0 + 1),
             }
         }
@@ -615,7 +667,8 @@ fn cmd_sim(o: &Opts) -> Result<(), String> {
     let mut d = NullScreen(Duration::from_millis(o.refresh_ms));
     let mut r = Reader::new(o, 1272, 1696);
     let mut heading = true;
-    let mut cur = r.show(&mut d, (0, 0), heading, false)?;
+    let bm = Bookmark::new(o, None);
+    let mut cur = r.show(&mut d, bm.start(o), heading, false)?;
     // Default: every page to the end (spreads count twice), then back to the start.
     let script = o.script.clone().unwrap_or_else(|| "f".repeat(2 * o.pages.len()) + &"b".repeat(2 * o.pages.len()));
     let (mut turns, mut misses, t0) = (0usize, 0usize, Instant::now());
@@ -636,6 +689,7 @@ fn cmd_sim(o: &Opts) -> Result<(), String> {
         let before = (r.cache.contains_key(&target.0), target.0);
         let ts = Instant::now();
         cur = r.show(&mut d, target, fwd, c == 'r')?;
+        bm.save(o, cur);
         // Time the reader stood waiting for the page, beyond the (simulated) refresh.
         let w = (ts.elapsed().as_secs_f64() * 1000.0 - o.refresh_ms as f64).max(0.0);
         (waited, worst) = (waited + w, worst.max(w));
