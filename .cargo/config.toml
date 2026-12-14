@@ -1,0 +1,10 @@
+[target.armv7-unknown-linux-musleabihf]
+# Cortex-A53 running AArch32. On stable rustc the armv7 musl target spec lists "-neon,-d32"
+# explicitly, which overrides what target-cpu implies, so NEON must be requested as a feature
+# (rustc warns that `neon` is unstable as a target-feature; it is still applied). Check with:
+#   rustc --print cfg --target armv7-unknown-linux-musleabihf -C target-cpu=cortex-a53 -C target-feature=+neon | grep -E 'neon|d32'
+# If anything ever dies with SIGILL, drop both flags.
+rustflags = ["-C", "target-cpu=cortex-a53", "-C", "target-feature=+neon"]
+
+[alias]
+kbuild = "zigbuild --release --target armv7-unknown-linux-musleabihf"   # add --locked once Cargo.lock is committed
