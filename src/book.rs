@@ -361,6 +361,43 @@ mod tests {
         std::fs::remove_dir_all(&d).unwrap();
     }
 
+    /// Mutated and truncated archives must fail with errors, never panic (release builds abort
+    /// on panic, and prefetch threads parse archives).
+    #[test]
+    fn corrupt_archives_never_panic() {
+        let d = tmpdir("fuzz");
+        let big: Vec<u8> = (0..5000u32).map(|i| (i * 7 / 13) as u8).collect();
+        let z = zip(&[("a/p1.jpg", b"first page", false), ("a/p2.jpg", &big, true), ("a/p3.webp", b"x", true)]);
+        let p = d.join("f.cbz");
+        let arg = [p.to_string_lossy().into_owned()];
+        let mut st = 0x2545_F491u32;
+        let mut rnd = |n: usize| {
+            st ^= st << 13;
+            st ^= st >> 17;
+            st ^= st << 5;
+            st as usize % n.max(1)
+        };
+        let (mut opened, mut read_ok) = (0, 0);
+        for i in 0..3000 {
+            let mut m = z.clone();
+            if i % 10 == 0 {
+                m.truncate(rnd(m.len()));
+            } else {
+                for _ in 0..1 + rnd(8) {
+                    let at = if rnd(2) == 0 { m.len() - 1 - rnd(120) } else { rnd(m.len()) }; // favour the directories at the end
+                    m[at] = rnd(256) as u8;
+                }
+            }
+            std::fs::write(&p, &m).unwrap();
+            if let Ok(pages) = open(&arg) {
+                opened += 1;
+                read_ok += pages.iter().filter(|pg| pg.read().is_ok()).count();
+            }
+        }
+        assert!(opened > 100 && read_ok > 100, "mutations too destructive to exercise reads: {opened} {read_ok}");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
     #[test]
     fn directories_and_plain_files() {
         let d = tmpdir("dir");
