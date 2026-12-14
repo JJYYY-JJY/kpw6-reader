@@ -10,7 +10,7 @@ put() { ssh "$HOST" "cat > '$2' && chmod +x '$2' 2>/dev/null; true" < "$1"; echo
 ssh "$HOST" "mkdir -p $DEST/pages"
 BIN=target/armv7-unknown-linux-musleabihf/release/kpw6
 [ -f "$BIN" ] && put "$BIN" "$DEST/kpw6" || echo "  (no binary yet: $BIN)"
-for f in dist/kpw6-run.sh dist/ownership-test.sh; do put "$f" "$DEST/$(basename "$f")"; done
+for f in dist/*.sh; do [ "$f" = dist/deploy.sh ] && continue; put "$f" "$DEST/$(basename "$f")"; done
 if [ -d testdata/generated ]; then
     for f in testdata/generated/*; do put "$f" "$DEST/pages/$(basename "$f")"; done
 fi

@@ -1,7 +1,7 @@
 //! Raw evdev touch input (Linux multitouch protocol B).
 //!
-//! The kernel's `struct input_event` for 32-bit userspace on this 5.15 kernel is 16 bytes:
-//! `__kernel_ulong_t sec, usec; u16 type, code; s32 value`. We parse raw records ourselves
+//! The kernel's `struct input_event` is `__kernel_ulong_t sec, usec; u16 type, code; s32 value`
+//! (16 bytes for our 32-bit userspace, 24 on a 64-bit host). We parse raw records ourselves
 //! instead of trusting a libc binding whose `timeval` may be 64-bit under musl's time64 ABI.
 //!
 //! PW6 `pt_mt` (measured): EV=SYN|KEY|REL|ABS, no BTN_TOUCH, ABS = MT_SLOT, MT_TOUCH_MAJOR,
@@ -13,10 +13,9 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::time::Duration;
 
-#[cfg(not(target_pointer_width = "32"))]
-compile_error!("input.rs parses the 16-byte input_event of a 32-bit userspace");
-
-const EV_SIZE: usize = 16;
+/// __kernel_ulong_t is `unsigned long`, i.e. pointer-sized on Linux.
+const TV: usize = std::mem::size_of::<usize>();
+const EV_SIZE: usize = 2 * TV + 8;
 const EV_SYN: u16 = 0x00;
 const EV_ABS: u16 = 0x03;
 const SYN_REPORT: u16 = 0;
@@ -228,12 +227,13 @@ impl TouchDevice {
                 Ok(0) => break,
                 Ok(n) => {
                     for rec in buf[..n].chunks_exact(EV_SIZE) {
-                        let sec = u32::from_ne_bytes([rec[0], rec[1], rec[2], rec[3]]);
-                        let usec = u32::from_ne_bytes([rec[4], rec[5], rec[6], rec[7]]);
-                        let ty = u16::from_ne_bytes([rec[8], rec[9]]);
-                        let code = u16::from_ne_bytes([rec[10], rec[11]]);
-                        let value = i32::from_ne_bytes([rec[12], rec[13], rec[14], rec[15]]);
-                        let ts = Duration::new(sec as u64, usec.min(999_999) * 1000);
+                        let sec = usize::from_ne_bytes(rec[..TV].try_into().unwrap()) as u64;
+                        let usec = usize::from_ne_bytes(rec[TV..2 * TV].try_into().unwrap()).min(999_999) as u32;
+                        let e = &rec[2 * TV..];
+                        let ty = u16::from_ne_bytes([e[0], e[1]]);
+                        let code = u16::from_ne_bytes([e[2], e[3]]);
+                        let value = i32::from_ne_bytes([e[4], e[5], e[6], e[7]]);
+                        let ts = Duration::new(sec, usec * 1000);
                         self.feed(ty, code, value, ts, &mut out)?;
                     }
                 }
