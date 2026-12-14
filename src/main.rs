@@ -10,8 +10,12 @@
 //!                                      exits after --secs (min 30) without input; SIGUSR1 = redraw
 //!   kpw6 cls                           clear to white (GC16 flash)
 //!   kpw6 selftest                      check NEON kernels against scalar oracles (no drawing)
+//!   kpw6 sim FILE... [--script S]      the flip reader without screen or touch: S is a page-turn
+//!                                      script (f = forward, b = back, r = redraw; default: to the
+//!                                      end and back), --pause-ms between turns, --refresh-ms per page
 //!
-//! Pipeline opts: --dither bn|bayer|none  --filter tent|box  --gamma G  --no-crop
+//! Pipeline opts: --dither bn|bayer|none  --filter tent|box  --gamma G  --no-crop  --no-split
+//!                (landscape images are split into two pages at the fold, in reading order)
 //! Refresh opts:  --wfm NAME  --flash  --hwdither  --flash-every N  --ltr
 
 mod hal;
@@ -47,6 +51,10 @@ struct Opts {
     grab: bool,
     flash_every: u32,
     ltr: bool,
+    split: bool,
+    script: Option<String>,
+    pause_ms: u64,
+    refresh_ms: u64,
 }
 
 fn parse(args: &[String]) -> Result<Opts, String> {
@@ -65,6 +73,10 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         grab: true,
         flash_every: 8,
         ltr: false,
+        split: true,
+        script: None,
+        pause_ms: 800,
+        refresh_ms: 250,
     };
     let mut it = args.iter();
     let val = |it: &mut std::slice::Iter<String>, k: &str| it.next().cloned().ok_or(format!("{k} needs a value"));
@@ -104,6 +116,16 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             "--no-grab" => o.grab = false,
             "--flash-every" => o.flash_every = val(&mut it, a)?.parse().map_err(|_| "bad --flash-every")?,
             "--ltr" => o.ltr = true,
+            "--no-split" => o.split = false,
+            "--script" => {
+                let v = val(&mut it, a)?;
+                if let Some(c) = v.chars().find(|c| !"fbr".contains(*c)) {
+                    return Err(format!("--script: unknown step {c:?} (use f, b, r)"));
+                }
+                o.script = Some(v);
+            }
+            "--pause-ms" => o.pause_ms = val(&mut it, a)?.parse::<u64>().map_err(|_| "bad --pause-ms")?.min(60_000),
+            "--refresh-ms" => o.refresh_ms = val(&mut it, a)?.parse::<u64>().map_err(|_| "bad --refresh-ms")?.min(10_000),
             s if s.starts_with("--") => return Err(format!("unknown option {s}")),
             f => o.files.push(f.to_string()),
         }
@@ -111,33 +133,44 @@ fn parse(args: &[String]) -> Result<Opts, String> {
     Ok(o)
 }
 
-/// Read + decode + crop + resample + tone + quantize one page for a (w, h) target.
-fn prepare(path: &str, w: usize, h: usize, o: &Opts, t: &mut Timings) -> Result<Gray, String> {
+/// Read + decode, then crop + resample + tone + quantize each page for a (w, h) target.
+/// A landscape image (a two-page spread) becomes two pages in reading order unless --no-split.
+fn prepare(path: &str, w: usize, h: usize, o: &Opts, t: &mut Timings) -> Result<Vec<Gray>, String> {
     let mut lap = Instant::now();
     let data = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
     t.lap("read", &mut lap);
     let g = img::decode::decode_gray(&data)?;
     drop(data);
     t.lap("decode", &mut lap);
-    let r = if o.crop {
-        let r = pipeline::autocrop(&g, 235, 5, 12);
-        t.lap("crop", &mut lap);
-        r
+    let full = pipeline::Rect { x: 0, y: 0, w: g.w, h: g.h };
+    let parts = if o.split && pipeline::is_spread(g.w, g.h) {
+        let (l, r) = pipeline::split_spread(full);
+        if o.ltr { vec![l, r] } else { vec![r, l] }
     } else {
-        pipeline::Rect { x: 0, y: 0, w: g.w, h: g.h }
+        vec![full]
     };
-    // Resample straight from the content box: no cropped copy of the page is made.
-    let (dw, dh) = pipeline::fit(r.w, r.h, w, h);
-    let mut s = pipeline::resample_rect(&g, r, dw, dh, o.filter);
-    drop(g);
-    t.lap("resample", &mut lap);
-    if (o.gamma - 1.0).abs() > 1e-3 {
-        pipeline::apply_lut(&mut s, &pipeline::gamma_lut(o.gamma));
-        t.lap("gamma", &mut lap);
+    let mut pages = Vec::with_capacity(parts.len());
+    for part in parts {
+        let r = if o.crop {
+            let r = pipeline::autocrop_in(&g, part, 235, 5, 12);
+            t.lap("crop", &mut lap);
+            r
+        } else {
+            part
+        };
+        // Resample straight from the content box: no cropped copy of the page is made.
+        let (dw, dh) = pipeline::fit(r.w, r.h, w, h);
+        let mut s = pipeline::resample_rect(&g, r, dw, dh, o.filter);
+        t.lap("resample", &mut lap);
+        if (o.gamma - 1.0).abs() > 1e-3 {
+            pipeline::apply_lut(&mut s, &pipeline::gamma_lut(o.gamma));
+            t.lap("gamma", &mut lap);
+        }
+        pipeline::quantize16(&mut s, o.dither);
+        t.lap("quantize", &mut lap);
+        pages.push(s);
     }
-    pipeline::quantize16(&mut s, o.dither);
-    t.lap("quantize", &mut lap);
-    Ok(s)
+    Ok(pages)
 }
 
 fn rss_kb() -> u64 {
@@ -166,6 +199,7 @@ fn main() {
         "flip" => cmd_flip(&opts),
         "cls" => cmd_cls(),
         "selftest" => img::pipeline::selftest().map(|r| print!("{r}")),
+        "sim" => cmd_sim(&opts),
         _ => {
             eprintln!("{}", include_str!("main.rs").lines().take_while(|l| l.starts_with("//!")).map(|l| l.trim_start_matches("//!")).collect::<Vec<_>>().join("\n"));
             Ok(())
@@ -201,9 +235,11 @@ fn cmd_bench(o: &Opts) -> Result<(), String> {
     for f in &o.files {
         let mut best: Option<Timings> = None;
         let mut best_total = f64::MAX;
+        let mut parts = 0;
         for _ in 0..o.n.max(1) {
             let mut t = Timings::default();
             let g = prepare(f, w, h, o, &mut t)?;
+            parts = g.len();
             let total: f64 = t.steps.iter().map(|s| s.1).sum();
             if total < best_total {
                 best_total = total;
@@ -211,7 +247,7 @@ fn cmd_bench(o: &Opts) -> Result<(), String> {
             }
             std::hint::black_box(&g);
         }
-        println!("{} → {}x{} best of {}: {}  peakRSS={}KB", Path::new(f).file_name().unwrap_or_default().to_string_lossy(), w, h, o.n.max(1), best.unwrap().report(), rss_kb());
+        println!("{} → {parts}× {}x{} best of {}: {}  peakRSS={}KB", Path::new(f).file_name().unwrap_or_default().to_string_lossy(), w, h, o.n.max(1), best.unwrap().report(), rss_kb());
     }
     Ok(())
 }
@@ -220,7 +256,7 @@ fn cmd_show(o: &Opts) -> Result<(), String> {
     let f = o.files.first().ok_or("show needs a file")?;
     let mut d = Display::open(false)?;
     let mut t = Timings::default();
-    let g = prepare(f, d.w(), d.h(), o, &mut t)?;
+    let g = prepare(f, d.w(), d.h(), o, &mut t)?.swap_remove(0); // first page of a spread
     let mut lap = Instant::now();
     d.show_centered(&g);
     t.lap("blit", &mut lap);
@@ -236,7 +272,7 @@ fn cmd_show(o: &Opts) -> Result<(), String> {
 fn cmd_sweep(o: &Opts) -> Result<(), String> {
     let f = o.files.first().ok_or("sweep needs a file")?;
     let mut d = Display::open(false)?;
-    let g = prepare(f, d.w(), d.h(), o, &mut Timings::default())?;
+    let g = prepare(f, d.w(), d.h(), o, &mut Timings::default())?.swap_remove(0);
     let (w, h) = (d.w(), d.h());
     // Full view, and a centred region below the MTK auto-REAGL threshold (1/3 width × 1/4 height).
     let regions = [("full", 0, 0, 0, 0), ("small", w * 3 / 8, h * 3 / 8, w / 4, h / 5)];
@@ -333,9 +369,9 @@ fn install_redraw_handler() {
     }
 }
 
-type Job = (usize, JoinHandle<Result<Gray, String>>);
+type Job = (usize, JoinHandle<Result<Vec<Gray>, String>>);
 
-fn join(j: Job) -> Result<Gray, String> {
+fn join(j: Job) -> Result<Vec<Gray>, String> {
     j.1.join().unwrap_or_else(|_| Err("worker panicked".into()))
 }
 
@@ -343,21 +379,53 @@ fn join(j: Job) -> Result<Gray, String> {
 /// roughly 2x the decoded page size in RAM).
 const MAX_JOBS: usize = 2;
 
-/// Page cache holding the current page and both neighbours. While the user reads, `tick` keeps
-/// both neighbours decoding in the background (direction of travel first), so a page turn either
-/// way is normally a cache hit. Jobs are never waited for unless they produce the wanted page.
+/// Where the reader puts pages: the e-ink display, or nothing (`sim`).
+trait Screen {
+    /// Show `g` centred; returns the refresh time in ms.
+    fn present(&mut self, g: &Gray, wfm: u8, flash: bool, hw_dither: bool) -> Result<f64, String>;
+}
+
+impl Screen for Display {
+    fn present(&mut self, g: &Gray, wfm: u8, flash: bool, hw_dither: bool) -> Result<f64, String> {
+        self.show_centered(g);
+        Ok(self.refresh(0, 0, 0, 0, wfm, flash, hw_dither).map_err(|e| e.to_string())?.complete_ms)
+    }
+}
+
+/// `sim` stand-in: draws nothing, but takes as long as an e-ink refresh so background decodes
+/// overlap with it as they do on the real screen.
+struct NullScreen(Duration);
+
+impl Screen for NullScreen {
+    fn present(&mut self, _: &Gray, _: u8, _: bool, _: bool) -> Result<f64, String> {
+        std::thread::sleep(self.0);
+        Ok(self.0.as_secs_f64() * 1000.0)
+    }
+}
+
+/// Position in the book: (file, page within the file). A spread file holds two pages.
+type Pos = (usize, usize);
+
+/// Page cache holding the current file and both neighbours (all pages of each). While the user
+/// reads, `tick` keeps both neighbours decoding in the background (direction of travel first),
+/// so a page turn either way is normally a cache hit. Jobs are never waited for unless they
+/// produce the wanted file.
 struct Reader<'a> {
     o: &'a Opts,
     w: usize,
     h: usize,
     wfm: u8,
-    cache: HashMap<usize, Gray>,
+    cache: HashMap<usize, Vec<Gray>>,
     jobs: Vec<Job>,
     since_flash: u32,
     prev_dark: u32,
 }
 
 impl<'a> Reader<'a> {
+    fn new(o: &'a Opts, w: usize, h: usize) -> Self {
+        Reader { o, w, h, wfm: wfm_by_name(&o.wfm).unwrap(), cache: HashMap::new(), jobs: Vec::new(), since_flash: u32::MAX, prev_dark: 0 }
+    }
+
     fn in_window(i: usize, k: usize) -> bool {
         k + 1 >= i && k <= i + 1
     }
@@ -377,7 +445,7 @@ impl<'a> Reader<'a> {
                     self.cache.insert(p, g);
                 }
                 Ok(_) => {}
-                Err(e) => eprintln!("prefetch page {}: {e}", p + 1),
+                Err(e) => eprintln!("prefetch file {}: {e}", p + 1),
             }
         }
     }
@@ -416,26 +484,46 @@ impl<'a> Reader<'a> {
         Ok("cold")
     }
 
-    fn show(&mut self, d: &mut Display, i: usize, fwd: bool, force_flash: bool) -> Result<(), String> {
+    /// The page after (`fwd`) or before `p`, crossing into the neighbouring file when needed.
+    /// Going back into a file lands on its last page (`usize::MAX`, resolved by `show`).
+    fn step(&self, p: Pos, fwd: bool) -> Option<Pos> {
+        let parts = self.cache.get(&p.0).map_or(1, Vec::len);
+        if fwd {
+            if p.1 + 1 < parts {
+                Some((p.0, p.1 + 1))
+            } else {
+                Some((p.0 + 1, 0)).filter(|q| q.0 < self.o.files.len())
+            }
+        } else if p.1 > 0 {
+            Some((p.0, p.1 - 1))
+        } else {
+            p.0.checked_sub(1).map(|f| (f, usize::MAX))
+        }
+    }
+
+    /// Show page `p` (its page index is clamped to the file's pages); returns where it landed.
+    fn show(&mut self, d: &mut dyn Screen, p: Pos, fwd: bool, force_flash: bool) -> Result<Pos, String> {
         let o = self.o;
         let t0 = Instant::now();
-        let hit = self.get(i)?;
+        let hit = self.get(p.0)?;
         let ready_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        let g = &self.cache[&i];
+        let pages = &self.cache[&p.0];
+        let p = (p.0, p.1.min(pages.len() - 1));
+        let g = &pages[p.1];
         let dark = pipeline::dark_permille(g);
         // Flash every N pages, or when leaving a heavy-black page for a much lighter one (ghosting).
         let flash = force_flash
             || self.since_flash.saturating_add(1) >= o.flash_every
             || (self.prev_dark > 200 && dark + 150 < self.prev_dark);
-        d.show_centered(g);
-        let r = d.refresh(0, 0, 0, 0, if flash { wfm_by_name("GC16").unwrap() } else { self.wfm }, flash, o.hw_dither)?;
+        let refresh_ms = d.present(g, if flash { wfm_by_name("GC16").unwrap() } else { self.wfm }, flash, o.hw_dither)?;
         self.since_flash = if flash { 0 } else { self.since_flash.saturating_add(1) };
         self.prev_dark = dark;
-        println!("page {}/{} [{hit}] ready={ready_ms:.1}ms refresh={:.1}ms flash={flash} dark={dark}‰ total={:.1}ms rss={}KB",
-            i + 1, o.files.len(), r.complete_ms, t0.elapsed().as_secs_f64() * 1000.0, rss_kb());
-        self.cache.retain(|&k, _| Self::in_window(i, k));
-        self.tick(i, fwd);
-        Ok(())
+        let part = if pages.len() > 1 { format!(".{}", p.1 + 1) } else { String::new() };
+        println!("page {}{part}/{} [{hit}] ready={ready_ms:.1}ms refresh={refresh_ms:.1}ms flash={flash} dark={dark}‰ total={:.1}ms rss={}KB",
+            p.0 + 1, o.files.len(), t0.elapsed().as_secs_f64() * 1000.0, rss_kb());
+        self.cache.retain(|&k, _| Self::in_window(p.0, k));
+        self.tick(p.0, fwd);
+        Ok(p)
     }
 }
 
@@ -448,24 +536,15 @@ fn cmd_flip(o: &Opts) -> Result<(), String> {
     let mut d = Display::open(false)?;
     let mut t = open_touch(o)?;
     let (w, h) = (d.w(), d.h());
-    let mut r = Reader {
-        o,
-        w,
-        h,
-        wfm: wfm_by_name(&o.wfm).unwrap(),
-        cache: HashMap::new(),
-        jobs: Vec::new(),
-        since_flash: u32::MAX,
-        prev_dark: 0,
-    };
-    let (mut cur, mut heading) = (0usize, true); // heading: last page turn was forward
-    r.show(&mut d, cur, heading, false)?;
+    let mut r = Reader::new(o, w, h);
+    let mut heading = true; // last page turn was forward
+    let mut cur = r.show(&mut d, (0, 0), heading, false)?;
     let idle = Duration::from_secs(o.secs.max(30));
     let mut last_input = Instant::now();
     let mut down_at: Option<(usize, usize)> = None;
     while last_input.elapsed() < idle {
         let evs = t.poll(Duration::from_millis(250)).map_err(|e| e.to_string())?;
-        r.tick(cur, heading);
+        r.tick(cur.0, heading);
         if REDRAW.swap(false, Ordering::Relaxed) {
             println!("redraw (SIGUSR1)");
             r.show(&mut d, cur, heading, true)?;
@@ -497,13 +576,49 @@ fn cmd_flip(o: &Opts) -> Result<(), String> {
                 let (left, right) = (mx < w * 2 / 5, mx > w * 3 / 5);
                 if o.ltr { (right, left) } else { (left, right) }
             };
-            let target = if fwd && cur + 1 < o.files.len() { cur + 1 } else if back && cur > 0 { cur - 1 } else { continue };
-            match r.show(&mut d, target, target > cur, false) {
-                Ok(()) => (cur, heading) = (target, target > cur),
-                Err(e) => eprintln!("page {}: {e}", target + 1),
+            let Some(target) = (if fwd || back { r.step(cur, fwd) } else { None }) else { continue };
+            match r.show(&mut d, target, fwd, false) {
+                Ok(p) => (cur, heading) = (p, fwd),
+                Err(e) => eprintln!("file {}: {e}", target.0 + 1),
             }
         }
     }
     println!("idle timeout ({}s)", idle.as_secs());
+    Ok(())
+}
+
+/// The flip reader driven by a script instead of touches, on a screen that draws nothing: checks
+/// page order (spreads included), prefetch hits and memory on the device without touching it.
+fn cmd_sim(o: &Opts) -> Result<(), String> {
+    if o.files.is_empty() {
+        return Err("sim needs files".into());
+    }
+    let mut d = NullScreen(Duration::from_millis(o.refresh_ms));
+    let mut r = Reader::new(o, 1272, 1696);
+    let mut heading = true;
+    let mut cur = r.show(&mut d, (0, 0), heading, false)?;
+    // Default: every page to the end (spreads count twice), then back to the start.
+    let script = o.script.clone().unwrap_or_else(|| "f".repeat(2 * o.files.len()) + &"b".repeat(2 * o.files.len()));
+    let (mut turns, mut misses, t0) = (0usize, 0usize, Instant::now());
+    for c in script.chars() {
+        // Reading time: background decodes run as in the flip loop's poll.
+        let until = Instant::now() + Duration::from_millis(o.pause_ms);
+        while Instant::now() < until {
+            r.tick(cur.0, heading);
+            std::thread::sleep(Duration::from_millis(50).min(until.saturating_duration_since(Instant::now())));
+        }
+        let (fwd, target) = match c {
+            'f' => (true, r.step(cur, true)),
+            'b' => (false, r.step(cur, false)),
+            _ => (heading, Some(cur)),
+        };
+        let Some(target) = target else { continue };
+        let before = (r.cache.contains_key(&target.0), target.0);
+        cur = r.show(&mut d, target, fwd, c == 'r')?;
+        heading = fwd;
+        turns += 1;
+        misses += (!before.0) as usize;
+    }
+    println!("sim: {turns} turns, {misses} not already cached, {:.1}s, peakRSS={}KB", t0.elapsed().as_secs_f64(), rss_kb());
     Ok(())
 }

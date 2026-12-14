@@ -35,29 +35,59 @@ pub struct Rect {
 /// A row/column counts as content when more than `min_ink_permille`‰ of its pixels are darker
 /// than `white`. Never trims more than `max_trim_pct`% from any side, so a mostly-white page
 /// cannot collapse to a sliver.
+#[cfg(test)]
 pub fn autocrop(img: &Gray, white: u8, min_ink_permille: usize, max_trim_pct: usize) -> Rect {
-    let (w, h) = (img.w, img.h);
-    let ink_row = |y: usize| img.row(y).iter().filter(|&&v| v < white).count() * 1000 > w * min_ink_permille;
+    autocrop_in(img, Rect { x: 0, y: 0, w: img.w, h: img.h }, white, min_ink_permille, max_trim_pct)
+}
+
+/// `autocrop` restricted to the window `r` of `img` (result in image coordinates).
+pub fn autocrop_in(img: &Gray, r: Rect, white: u8, min_ink_permille: usize, max_trim_pct: usize) -> Rect {
+    assert!(r.x + r.w <= img.w && r.y + r.h <= img.h);
+    let (w, h) = (r.w, r.h);
+    let row = |y: usize| &img.px[(r.y + y) * img.w + r.x..(r.y + y) * img.w + r.x + w];
+    let ink_row = |y: usize| row(y).iter().filter(|&&v| v < white).count() * 1000 > w * min_ink_permille;
     let max_y = h * max_trim_pct / 100;
     let max_x = w * max_trim_pct / 100;
     let top = (0..max_y).find(|&y| ink_row(y)).unwrap_or(max_y);
     let bottom = (0..max_y).find(|&d| ink_row(h - 1 - d)).unwrap_or(max_y);
-    // Column ink counts for the two trimmable bands, gathered in one row-major pass (a
-    // column-wise walk over every row thrashes the cache on a 2560-row page).
+    // Column ink counts for the two trimmable bands, gathered row-major (a column-wise walk over
+    // every row thrashes the cache on a 2560-row page), in strips of rows. Counts only grow, so
+    // once a column passes the threshold no column beyond it can be the first ink column: those
+    // stop being counted. A page with ink at its edges is done after one strip.
+    let ink_col = |c: u32| c as usize * 1000 > h * min_ink_permille;
     let (mut lc, mut rc) = (vec![0u32; max_x], vec![0u32; max_x]);
-    for y in 0..h {
-        let r = img.row(y);
-        for (c, &v) in lc.iter_mut().zip(&r[..max_x]) {
-            *c += (v < white) as u32;
+    let (mut lmax, mut rmax) = (max_x, max_x);
+    for y0 in (0..h).step_by(64) {
+        for y in y0..(y0 + 64).min(h) {
+            let px = row(y);
+            for (c, &v) in lc[..lmax].iter_mut().zip(&px[..lmax]) {
+                *c += (v < white) as u32;
+            }
+            for (c, &v) in rc[..rmax].iter_mut().zip(px[w - rmax..].iter().rev()) {
+                *c += (v < white) as u32;
+            }
         }
-        for (c, &v) in rc.iter_mut().zip(r[w - max_x..].iter().rev()) {
-            *c += (v < white) as u32;
+        if let Some(p) = lc[..lmax].iter().position(|&c| ink_col(c)) {
+            lmax = p + 1;
+        }
+        if let Some(p) = rc[..rmax].iter().position(|&c| ink_col(c)) {
+            rmax = p + 1;
         }
     }
-    let ink_col = |c: u32| c as usize * 1000 > h * min_ink_permille;
-    let left = lc.iter().position(|&c| ink_col(c)).unwrap_or(max_x);
-    let right = rc.iter().position(|&c| ink_col(c)).unwrap_or(max_x);
-    Rect { x: left, y: top, w: w - left - right, h: h - top - bottom }
+    let left = lc[..lmax].iter().position(|&c| ink_col(c)).unwrap_or(max_x);
+    let right = rc[..rmax].iter().position(|&c| ink_col(c)).unwrap_or(max_x);
+    Rect { x: r.x + left, y: r.y + top, w: w - left - right, h: h - top - bottom }
+}
+
+/// A two-page spread: a landscape image (manga pages are portrait).
+pub fn is_spread(w: usize, h: usize) -> bool {
+    w > h && w >= 2
+}
+
+/// Split a spread at the fold into (left, right) halves.
+pub fn split_spread(r: Rect) -> (Rect, Rect) {
+    let lw = r.w / 2;
+    (Rect { w: lw, ..r }, Rect { x: r.x + lw, w: r.w - lw, ..r })
 }
 
 /// Largest size with the source aspect ratio that fits in (max_w, max_h).
@@ -369,9 +399,15 @@ pub struct Timings {
 }
 
 impl Timings {
+    /// Add the time since `since` to step `name` (repeated steps, e.g. both halves of a spread,
+    /// accumulate), and restart `since`.
     pub fn lap(&mut self, name: &'static str, since: &mut Instant) {
         let now = Instant::now();
-        self.steps.push((name, (now - *since).as_secs_f64() * 1000.0));
+        let ms = (now - *since).as_secs_f64() * 1000.0;
+        match self.steps.iter_mut().find(|s| s.0 == name) {
+            Some(s) => s.1 += ms,
+            None => self.steps.push((name, ms)),
+        }
         *since = now;
     }
     pub fn report(&self) -> String {
@@ -705,6 +741,34 @@ mod tests {
         assert_eq!(fit(1800, 2560, 1264, 1680), (1181, 1680));
         assert_eq!(fit(3600, 2560, 1264, 1680), (1264, 899));
         assert_eq!(fit(4, 16384, 1272, 1696), (1, 1696));
+    }
+
+    #[test]
+    fn autocrop_in_matches_crop_then_autocrop() {
+        let mut g = test_image(900, 700, 3);
+        for y in 0..700 {
+            for x in 0..900 {
+                if !(60..420).contains(&x) && !(470..860).contains(&x) || !(40..650).contains(&y) {
+                    g.px[y * 900 + x] = 255;
+                }
+            }
+        }
+        let (l, r) = split_spread(Rect { x: 0, y: 0, w: 900, h: 700 });
+        assert_eq!((l, r), (Rect { x: 0, y: 0, w: 450, h: 700 }, Rect { x: 450, y: 0, w: 450, h: 700 }));
+        for part in [l, r, Rect { x: 13, y: 7, w: 501, h: 333 }] {
+            let a = autocrop_in(&g, part, 235, 5, 25);
+            let b = reference::autocrop(&reference::crop(&g, part), 235, 5, 25);
+            assert_eq!(a, Rect { x: b.x + part.x, y: b.y + part.y, ..b }, "{part:?}");
+        }
+        assert_eq!(autocrop_in(&g, l, 235, 5, 25), Rect { x: 60, y: 40, w: 360, h: 610 });
+        assert_eq!(autocrop_in(&g, r, 235, 5, 25), Rect { x: 470, y: 40, w: 390, h: 610 });
+    }
+
+    #[test]
+    fn spreads_are_landscape() {
+        assert!(is_spread(3600, 2560) && !is_spread(1800, 2560) && !is_spread(1000, 1000) && !is_spread(1, 0));
+        let (l, r) = split_spread(Rect { x: 5, y: 2, w: 7, h: 3 });
+        assert_eq!((l.x, l.w, r.x, r.w), (5, 3, 8, 4));
     }
 
     #[test]
