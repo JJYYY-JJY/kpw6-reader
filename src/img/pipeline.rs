@@ -182,8 +182,10 @@ unsafe extern "C" {
         ny: usize,
         dh: usize,
         ring: *mut u16,
+        t: *mut u16,
         out: *mut u8,
     );
+    fn kpw6_ring_rows() -> usize;
     fn kpw6_simd_neon() -> i32;
 }
 
@@ -216,11 +218,14 @@ pub fn resample_rect(img: &Gray, r: Rect, dw: usize, dh: usize, filter: Filter) 
     assert!(fx.start.iter().all(|&s| s as usize + fx.n <= r.w) && fx.w.len() == dw * fx.n);
     assert!(fy.start.iter().all(|&s| s as usize + fy.n <= r.h) && fy.w.len() == dh * fy.n);
     assert!(fy.start.windows(2).all(|p| p[0] <= p[1]));
-    let mut ring = vec![0u16; fy.n * dw];
+    // SAFETY: no arguments, returns a constant.
+    let mut ring = vec![0u16; unsafe { kpw6_ring_rows() } * dw];
+    let mut band = vec![0u16; 8 * r.w];
     let mut out = Gray::new(dw, dh, 255);
     // SAFETY: the window r lies inside img (asserted above), so row y of the window starts at
     // (r.y + y) * img.w + r.x and has r.w readable bytes; the tap invariants the kernel relies on
-    // are asserted just above; ring holds ny * dw and out dw * dh elements.
+    // are asserted just above; ring holds kpw6_ring_rows() * dw, band 8 * r.w and out dw * dh
+    // elements.
     unsafe {
         kpw6_resample(
             img.px.as_ptr().add(r.y * img.w + r.x),
@@ -236,6 +241,7 @@ pub fn resample_rect(img: &Gray, r: Rect, dw: usize, dh: usize, filter: Filter) 
             fy.n,
             dh,
             ring.as_mut_ptr(),
+            band.as_mut_ptr(),
             out.px.as_mut_ptr(),
         );
     }

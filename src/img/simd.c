@@ -155,6 +155,130 @@ static void h_row(const uint8_t *row, size_t sw, const uint32_t *st, const int16
     for (; x < dw; x++) out[x] = h_one(row, st[x], w + x * n, n);
 }
 
+#ifdef __ARM_NEON
+/* ---- Horizontal pass over a band of 8 rows ------------------------------------------------
+ * The 8 rows are transposed (8x8 byte blocks, vtrn) and widened into T: column c holds its 8 row
+ * values as one uint16x8 at T + 8c. An output's window is then n consecutive vectors, and each
+ * tap is one vmlal by lane for all 8 rows at once, instead of a gather + horizontal sum per row.
+ * Eight finished outputs (one vector each, lanes = rows) are transposed back and stored as
+ * 8-wide pieces of the 8 intermediate rows. Same integer sums as h_one, so bit-identical. */
+static void band_transpose(const uint8_t *src, size_t stride, size_t sw, uint16_t *T) {
+    size_t c = 0;
+    for (; c + 8 <= sw; c += 8) {
+        /* Eight interleaved row streams defeat the A53's prefetcher: without these hints the
+         * transpose waits on DRAM (49 ms vs 14.5 ms for a 2700x3840 page; 128 B ahead was best of
+         * 64..512). PLD never faults, so running past the end of a row is harmless. */
+        if ((c & 63) == 0)
+            for (size_t r = 0; r < 8; r++) __builtin_prefetch(src + r * stride + c + 128);
+        uint8x8x2_t t01 = vtrn_u8(ld8(src + 0 * stride + c), ld8(src + 1 * stride + c));
+        uint8x8x2_t t23 = vtrn_u8(ld8(src + 2 * stride + c), ld8(src + 3 * stride + c));
+        uint8x8x2_t t45 = vtrn_u8(ld8(src + 4 * stride + c), ld8(src + 5 * stride + c));
+        uint8x8x2_t t67 = vtrn_u8(ld8(src + 6 * stride + c), ld8(src + 7 * stride + c));
+        uint16x4x2_t u02 = vtrn_u16(vreinterpret_u16_u8(t01.val[0]), vreinterpret_u16_u8(t23.val[0]));
+        uint16x4x2_t u13 = vtrn_u16(vreinterpret_u16_u8(t01.val[1]), vreinterpret_u16_u8(t23.val[1]));
+        uint16x4x2_t u46 = vtrn_u16(vreinterpret_u16_u8(t45.val[0]), vreinterpret_u16_u8(t67.val[0]));
+        uint16x4x2_t u57 = vtrn_u16(vreinterpret_u16_u8(t45.val[1]), vreinterpret_u16_u8(t67.val[1]));
+        uint32x2x2_t c04 = vtrn_u32(vreinterpret_u32_u16(u02.val[0]), vreinterpret_u32_u16(u46.val[0]));
+        uint32x2x2_t c26 = vtrn_u32(vreinterpret_u32_u16(u02.val[1]), vreinterpret_u32_u16(u46.val[1]));
+        uint32x2x2_t c15 = vtrn_u32(vreinterpret_u32_u16(u13.val[0]), vreinterpret_u32_u16(u57.val[0]));
+        uint32x2x2_t c37 = vtrn_u32(vreinterpret_u32_u16(u13.val[1]), vreinterpret_u32_u16(u57.val[1]));
+        uint16_t *t = T + c * 8;
+        vst1q_u16(t + 0, vmovl_u8(vreinterpret_u8_u32(c04.val[0])));
+        vst1q_u16(t + 8, vmovl_u8(vreinterpret_u8_u32(c15.val[0])));
+        vst1q_u16(t + 16, vmovl_u8(vreinterpret_u8_u32(c26.val[0])));
+        vst1q_u16(t + 24, vmovl_u8(vreinterpret_u8_u32(c37.val[0])));
+        vst1q_u16(t + 32, vmovl_u8(vreinterpret_u8_u32(c04.val[1])));
+        vst1q_u16(t + 40, vmovl_u8(vreinterpret_u8_u32(c15.val[1])));
+        vst1q_u16(t + 48, vmovl_u8(vreinterpret_u8_u32(c26.val[1])));
+        vst1q_u16(t + 56, vmovl_u8(vreinterpret_u8_u32(c37.val[1])));
+    }
+    for (; c < sw; c++)
+        for (size_t r = 0; r < 8; r++) T[c * 8 + r] = src[r * stride + c];
+}
+
+#define B_TAP(K, WV, L)                                                                             \
+    do {                                                                                            \
+        int16x8_t col = vreinterpretq_s16_u16(vld1q_u16(p + 8 * (K)));                              \
+        lo = vmlal_lane_s16(lo, vget_low_s16(col), WV, L);                                          \
+        hi = vmlal_lane_s16(hi, vget_high_s16(col), WV, L);                                         \
+    } while (0)
+#define B_TAPS4(B, WV) B_TAP(B + 0, WV, 0); B_TAP(B + 1, WV, 1); B_TAP(B + 2, WV, 2); B_TAP(B + 3, WV, 3)
+/* One output for all 8 rows: lanes = rows, already rounded and clamped like h_one. */
+#define B_OUT(N, BODY)                                                                              \
+    static inline uint16x8_t band_out##N(const uint16_t *T, uint32_t s, const int16_t *w) {         \
+        const uint16_t *p = T + (size_t)s * 8;                                                      \
+        const int16x4_t w0 = vld1_s16(w);                                                           \
+        const int16x4_t w1 = (N) > 4 ? vld1_s16(w + 4) : w0;                                        \
+        const int16x4_t w2 = (N) > 8 ? vld1_s16(w + 8) : w0;                                        \
+        const int16x4_t w3 = (N) > 8 ? vld1_s16(w + 12) : w0;                                       \
+        (void)w1; (void)w2; (void)w3;                                                               \
+        int32x4_t lo = vdupq_n_s32(0), hi = lo;                                                     \
+        BODY;                                                                                       \
+        uint16x8_t r = vcombine_u16(vqmovun_s32(vrshrq_n_s32(lo, 8)), vqmovun_s32(vrshrq_n_s32(hi, 8))); \
+        return vminq_u16(r, vdupq_n_u16(MID_MAX));                                                  \
+    }
+B_OUT(4, B_TAPS4(0, w0))
+B_OUT(8, B_TAPS4(0, w0); B_TAPS4(4, w1))
+B_OUT(16, B_TAPS4(0, w0); B_TAPS4(4, w1); B_TAPS4(8, w2); B_TAPS4(12, w3))
+
+/* Transpose 8 output vectors (lanes = rows) into 8 row pieces and store them at x. */
+static inline void band_store8(uint16x8_t o0, uint16x8_t o1, uint16x8_t o2, uint16x8_t o3, uint16x8_t o4,
+                               uint16x8_t o5, uint16x8_t o6, uint16x8_t o7, uint16_t *const *orow, size_t x) {
+    uint16x8x2_t a01 = vtrnq_u16(o0, o1), a23 = vtrnq_u16(o2, o3), a45 = vtrnq_u16(o4, o5), a67 = vtrnq_u16(o6, o7);
+    uint32x4x2_t b02 = vtrnq_u32(vreinterpretq_u32_u16(a01.val[0]), vreinterpretq_u32_u16(a23.val[0]));
+    uint32x4x2_t b13 = vtrnq_u32(vreinterpretq_u32_u16(a01.val[1]), vreinterpretq_u32_u16(a23.val[1]));
+    uint32x4x2_t b46 = vtrnq_u32(vreinterpretq_u32_u16(a45.val[0]), vreinterpretq_u32_u16(a67.val[0]));
+    uint32x4x2_t b57 = vtrnq_u32(vreinterpretq_u32_u16(a45.val[1]), vreinterpretq_u32_u16(a67.val[1]));
+    vst1q_u16(orow[0] + x, vreinterpretq_u16_u32(vcombine_u32(vget_low_u32(b02.val[0]), vget_low_u32(b46.val[0]))));
+    vst1q_u16(orow[1] + x, vreinterpretq_u16_u32(vcombine_u32(vget_low_u32(b13.val[0]), vget_low_u32(b57.val[0]))));
+    vst1q_u16(orow[2] + x, vreinterpretq_u16_u32(vcombine_u32(vget_low_u32(b02.val[1]), vget_low_u32(b46.val[1]))));
+    vst1q_u16(orow[3] + x, vreinterpretq_u16_u32(vcombine_u32(vget_low_u32(b13.val[1]), vget_low_u32(b57.val[1]))));
+    vst1q_u16(orow[4] + x, vreinterpretq_u16_u32(vcombine_u32(vget_high_u32(b02.val[0]), vget_high_u32(b46.val[0]))));
+    vst1q_u16(orow[5] + x, vreinterpretq_u16_u32(vcombine_u32(vget_high_u32(b13.val[0]), vget_high_u32(b57.val[0]))));
+    vst1q_u16(orow[6] + x, vreinterpretq_u16_u32(vcombine_u32(vget_high_u32(b02.val[1]), vget_high_u32(b46.val[1]))));
+    vst1q_u16(orow[7] + x, vreinterpretq_u16_u32(vcombine_u32(vget_high_u32(b13.val[1]), vget_high_u32(b57.val[1]))));
+}
+
+#define H_BAND(N)                                                                                   \
+    static void h_band##N(const uint16_t *T, const uint32_t *xs, const int16_t *w, size_t dw,       \
+                          uint16_t *const *orow) {                                                  \
+        size_t x = 0;                                                                               \
+        for (; x + 8 <= dw; x += 8) {                                                               \
+            const int16_t *wx = w + x * (N);                                                        \
+            band_store8(band_out##N(T, xs[x + 0], wx + 0 * (N)), band_out##N(T, xs[x + 1], wx + 1 * (N)), \
+                        band_out##N(T, xs[x + 2], wx + 2 * (N)), band_out##N(T, xs[x + 3], wx + 3 * (N)), \
+                        band_out##N(T, xs[x + 4], wx + 4 * (N)), band_out##N(T, xs[x + 5], wx + 5 * (N)), \
+                        band_out##N(T, xs[x + 6], wx + 6 * (N)), band_out##N(T, xs[x + 7], wx + 7 * (N)), \
+                        orow, x);                                                                   \
+        }                                                                                           \
+        for (; x < dw; x++) {                                                                       \
+            uint16_t v[8];                                                                          \
+            vst1q_u16(v, band_out##N(T, xs[x], w + x * (N)));                                       \
+            for (size_t r = 0; r < 8; r++) orow[r][x] = v[r];                                       \
+        }                                                                                           \
+    }
+H_BAND(4)
+H_BAND(8)
+H_BAND(16)
+#endif
+
+/* Horizontal pass for 8 consecutive source rows (src points at the first) into orow[0..8]. */
+static void h_band(const uint8_t *src, size_t stride, size_t sw, const uint32_t *xs, const int16_t *xw, size_t n,
+                   size_t dw, uint16_t *const *orow, uint16_t *T) {
+#ifdef __ARM_NEON
+    if (n == 4 || n == 8 || n == 16) {
+        band_transpose(src, stride, sw, T);
+        if (n == 4) h_band4(T, xs, xw, dw, orow);
+        else if (n == 8) h_band8(T, xs, xw, dw, orow);
+        else h_band16(T, xs, xw, dw, orow);
+        return;
+    }
+#else
+    (void)T;
+#endif
+    for (size_t r = 0; r < 8; r++) h_row(src + r * stride, sw, xs, xw, n, dw, orow[r]);
+}
+
 static void v_row(const uint16_t *const *rows, const int16_t *w, size_t n, size_t dw, uint8_t *out) {
     size_t x = 0;
 #ifdef __ARM_NEON
@@ -165,25 +289,40 @@ static void v_row(const uint16_t *const *rows, const int16_t *w, size_t n, size_
     for (; x < dw; x++) out[x] = v_one(rows, x, w, n);
 }
 
-/* Resample an sw x sh window (rows `stride` bytes apart) to dw x dh, streaming: each source row is
- * filtered horizontally once, into a ring of ny intermediate rows (ring: ny * dw u16), and each
- * output row is the vertical sum over the ring. Caller guarantees: 1 <= nx, ny <= 16; every
- * xs[x] + nx <= sw; every ys[y] + ny <= sh; ys non-decreasing; weight arrays hold dw * nx and
- * dh * ny entries. */
+#define RING 32 /* intermediate rows kept; >= 16 taps + 8-row band + 7 rows of band overshoot */
+
+/* Resample an sw x sh window (rows `stride` bytes apart) to dw x dh, streaming: source rows are
+ * filtered horizontally once each (8-row bands where possible) into a ring of RING intermediate
+ * rows (ring: RING * dw u16), and each output row is the vertical sum over its ny ring rows.
+ * T is band scratch (8 * sw u16). Caller guarantees: 1 <= nx, ny <= 16; every xs[x] + nx <= sw;
+ * every ys[y] + ny <= sh; ys non-decreasing; weight arrays hold dw * nx and dh * ny entries. */
 void kpw6_resample(const uint8_t *src, size_t stride, size_t sw, size_t sh, const uint32_t *xs, const int16_t *xw,
                    size_t nx, size_t dw, const uint32_t *ys, const int16_t *yw, size_t ny, size_t dh, uint16_t *ring,
-                   uint8_t *out) {
+                   uint16_t *T, uint8_t *out) {
     const uint16_t *rows[16];
-    size_t next = 0; /* next source row to filter horizontally */
-    (void)sh;
+    size_t next = 0; /* rows < next are filtered (the last RING of them are still in the ring) */
     for (size_t y = 0; y < dh; y++) {
         size_t s = ys[y];
-        if (next < s) next = s; /* rows above the window are never needed again */
-        for (; next < s + ny; next++) h_row(src + next * stride, sw, xs, xw, nx, dw, ring + (next % ny) * dw);
-        for (size_t k = 0; k < ny; k++) rows[k] = ring + ((s + k) % ny) * dw;
+        if (next < (s & ~(size_t)7)) next = s & ~(size_t)7; /* skip rows no window needs; keep 8-alignment */
+        while (next < s + ny) {
+            if ((next & 7) == 0 && next + 8 <= sh) {
+                uint16_t *orow[8];
+                for (size_t r = 0; r < 8; r++) orow[r] = ring + ((next + r) % RING) * dw;
+                h_band(src + next * stride, stride, sw, xs, xw, nx, dw, orow, T);
+                next += 8;
+            } else {
+                h_row(src + next * stride, sw, xs, xw, nx, dw, ring + (next % RING) * dw);
+                next++;
+            }
+        }
+        /* next <= s + ny + 7 and RING >= ny + 16 > ny + 7, so rows s..s+ny-1 are all still in the ring. */
+        for (size_t k = 0; k < ny; k++) rows[k] = ring + ((s + k) % RING) * dw;
         v_row(rows, yw + y * ny, ny, dw, out + y * dw);
     }
 }
+
+/* Ring rows the caller must allocate (times dw). */
+size_t kpw6_ring_rows(void) { return RING; }
 
 /* 1 when the NEON paths were compiled in (reported by `kpw6 selftest`). */
 int kpw6_simd_neon(void) {
