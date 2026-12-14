@@ -15,6 +15,7 @@ path = "src/main.rs"
 zune-jpeg = "=0.5.15"   # pure Rust; scalar on armv7 (LLVM auto-vectorizes with target-cpu)
 image-webp = "=0.2.5"   # pure Rust
 libc = "=0.2.191"
+miniz_oxide = { version = "=0.9.1", default-features = false, features = ["with-alloc"] }
 
 [build-dependencies]
 cc = "1"

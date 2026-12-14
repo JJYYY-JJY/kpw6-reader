@@ -3,6 +3,10 @@
 //! Subcommands (run on the Kindle; anything that draws should go through dist/kpw6-run.sh):
 //!   kpw6 info                          FBInk state + touch device ranges (no drawing)
 //!   kpw6 bench FILE [-n N] [opts]      decode + pipeline timings only (no drawing)
+//!
+//! FILE may be an image (JPEG/WebP), a directory of images, or a .cbz/.zip archive; directory and
+//! archive pages are read in natural order (p2 before p10).
+//!
 //!   kpw6 show FILE [opts] [--hold S]   draw one page, report pipeline + refresh timings
 //!   kpw6 sweep FILE [opts]             refresh the page once per waveform mode, report timings
 //!   kpw6 touch [--secs S] [--no-grab]  print touches, draw a dot at each (DU), report touch→screen latency
@@ -18,10 +22,10 @@
 //!                (landscape images are split into two pages at the fold, in reading order)
 //! Refresh opts:  --wfm NAME  --flash  --hwdither  --flash-every N  --ltr
 
+mod book;
 mod hal;
 mod img;
 
-use std::path::Path;
 use std::time::{Duration, Instant};
 
 use std::collections::HashMap;
@@ -38,6 +42,8 @@ const TOUCH_NAME: &str = "pt_mt";
 #[derive(Clone)]
 struct Opts {
     files: Vec<String>,
+    /// Pages of all `files` (images, directories, archives), resolved by `parse`.
+    pages: Vec<book::Page>,
     dither: Dither,
     filter: Filter,
     gamma: f32,
@@ -60,6 +66,7 @@ struct Opts {
 fn parse(args: &[String]) -> Result<Opts, String> {
     let mut o = Opts {
         files: vec![],
+        pages: vec![],
         dither: Dither::BlueNoise,
         filter: Filter::Tent,
         gamma: 1.0,
@@ -130,16 +137,17 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             f => o.files.push(f.to_string()),
         }
     }
+    o.pages = book::open(&o.files)?;
     Ok(o)
 }
 
 /// Read + decode, then crop + resample + tone + quantize each page for a (w, h) target.
 /// A landscape image (a two-page spread) becomes two pages in reading order unless --no-split.
-fn prepare(path: &str, w: usize, h: usize, o: &Opts, t: &mut Timings) -> Result<Vec<Gray>, String> {
+fn prepare(page: &book::Page, w: usize, h: usize, o: &Opts, t: &mut Timings) -> Result<Vec<Gray>, String> {
     let mut lap = Instant::now();
-    let data = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    let data = page.read()?;
     t.lap("read", &mut lap);
-    let g = img::decode::decode_gray(&data)?;
+    let g = img::decode::decode_gray(&data).map_err(|e| format!("{}: {e}", page.name()))?;
     drop(data);
     t.lap("decode", &mut lap);
     let full = pipeline::Rect { x: 0, y: 0, w: g.w, h: g.h };
@@ -232,7 +240,7 @@ fn cmd_info() -> Result<(), String> {
 fn cmd_bench(o: &Opts) -> Result<(), String> {
     // PW6 view is 1272x1696; the fallback only matters when run without a framebuffer.
     let (w, h) = Display::open(false).map(|d| (d.w(), d.h())).unwrap_or((1272, 1696));
-    for f in &o.files {
+    for f in &o.pages {
         let mut best: Option<Timings> = None;
         let mut best_total = f64::MAX;
         let mut parts = 0;
@@ -247,13 +255,13 @@ fn cmd_bench(o: &Opts) -> Result<(), String> {
             }
             std::hint::black_box(&g);
         }
-        println!("{} → {parts}× {}x{} best of {}: {}  peakRSS={}KB", Path::new(f).file_name().unwrap_or_default().to_string_lossy(), w, h, o.n.max(1), best.unwrap().report(), rss_kb());
+        println!("{} → {parts}× {}x{} best of {}: {}  peakRSS={}KB", f.name(), w, h, o.n.max(1), best.unwrap().report(), rss_kb());
     }
     Ok(())
 }
 
 fn cmd_show(o: &Opts) -> Result<(), String> {
-    let f = o.files.first().ok_or("show needs a file")?;
+    let f = o.pages.first().ok_or("show needs a file")?;
     let mut d = Display::open(false)?;
     let mut t = Timings::default();
     let g = prepare(f, d.w(), d.h(), o, &mut t)?.swap_remove(0); // first page of a spread
@@ -270,7 +278,7 @@ fn cmd_show(o: &Opts) -> Result<(), String> {
 }
 
 fn cmd_sweep(o: &Opts) -> Result<(), String> {
-    let f = o.files.first().ok_or("sweep needs a file")?;
+    let f = o.pages.first().ok_or("sweep needs a file")?;
     let mut d = Display::open(false)?;
     let g = prepare(f, d.w(), d.h(), o, &mut Timings::default())?.swap_remove(0);
     let (w, h) = (d.w(), d.h());
@@ -453,7 +461,7 @@ impl<'a> Reader<'a> {
     /// Background work while idle: keep both neighbours of `cur` decoded, `fwd` side first.
     fn tick(&mut self, cur: usize, fwd: bool) {
         self.reap(cur);
-        let n = self.o.files.len();
+        let n = self.o.pages.len();
         let ahead = Some(cur + 1).filter(|&p| p < n);
         let behind = cur.checked_sub(1);
         let want = if fwd { [ahead, behind] } else { [behind, ahead] };
@@ -464,7 +472,7 @@ impl<'a> Reader<'a> {
             if self.cache.contains_key(&p) || self.jobs.iter().any(|j| j.0 == p) {
                 continue;
             }
-            let (f, o, w, h) = (self.o.files[p].clone(), self.o.clone(), self.w, self.h);
+            let (f, o, w, h) = (self.o.pages[p].clone(), self.o.clone(), self.w, self.h);
             self.jobs.push((p, std::thread::spawn(move || prepare(&f, w, h, &o, &mut Timings::default()))));
         }
     }
@@ -479,7 +487,7 @@ impl<'a> Reader<'a> {
             self.cache.insert(i, g);
             return Ok("prefetch");
         }
-        let g = prepare(&self.o.files[i], self.w, self.h, self.o, &mut Timings::default())?;
+        let g = prepare(&self.o.pages[i], self.w, self.h, self.o, &mut Timings::default())?;
         self.cache.insert(i, g);
         Ok("cold")
     }
@@ -492,7 +500,7 @@ impl<'a> Reader<'a> {
             if p.1 + 1 < parts {
                 Some((p.0, p.1 + 1))
             } else {
-                Some((p.0 + 1, 0)).filter(|q| q.0 < self.o.files.len())
+                Some((p.0 + 1, 0)).filter(|q| q.0 < self.o.pages.len())
             }
         } else if p.1 > 0 {
             Some((p.0, p.1 - 1))
@@ -520,7 +528,7 @@ impl<'a> Reader<'a> {
         self.prev_dark = dark;
         let part = if pages.len() > 1 { format!(".{}", p.1 + 1) } else { String::new() };
         println!("page {}{part}/{} [{hit}] ready={ready_ms:.1}ms refresh={refresh_ms:.1}ms flash={flash} dark={dark}‰ total={:.1}ms rss={}KB",
-            p.0 + 1, o.files.len(), t0.elapsed().as_secs_f64() * 1000.0, rss_kb());
+            p.0 + 1, o.pages.len(), t0.elapsed().as_secs_f64() * 1000.0, rss_kb());
         self.cache.retain(|&k, _| Self::in_window(p.0, k));
         self.tick(p.0, fwd);
         Ok(p)
@@ -529,7 +537,7 @@ impl<'a> Reader<'a> {
 
 /// Minimal reader loop.
 fn cmd_flip(o: &Opts) -> Result<(), String> {
-    if o.files.is_empty() {
+    if o.pages.is_empty() {
         return Err("flip needs files".into());
     }
     install_redraw_handler();
@@ -590,7 +598,7 @@ fn cmd_flip(o: &Opts) -> Result<(), String> {
 /// The flip reader driven by a script instead of touches, on a screen that draws nothing: checks
 /// page order (spreads included), prefetch hits and memory on the device without touching it.
 fn cmd_sim(o: &Opts) -> Result<(), String> {
-    if o.files.is_empty() {
+    if o.pages.is_empty() {
         return Err("sim needs files".into());
     }
     let mut d = NullScreen(Duration::from_millis(o.refresh_ms));
@@ -598,7 +606,7 @@ fn cmd_sim(o: &Opts) -> Result<(), String> {
     let mut heading = true;
     let mut cur = r.show(&mut d, (0, 0), heading, false)?;
     // Default: every page to the end (spreads count twice), then back to the start.
-    let script = o.script.clone().unwrap_or_else(|| "f".repeat(2 * o.files.len()) + &"b".repeat(2 * o.files.len()));
+    let script = o.script.clone().unwrap_or_else(|| "f".repeat(2 * o.pages.len()) + &"b".repeat(2 * o.pages.len()));
     let (mut turns, mut misses, t0) = (0usize, 0usize, Instant::now());
     for c in script.chars() {
         // Reading time: background decodes run as in the flip loop's poll.

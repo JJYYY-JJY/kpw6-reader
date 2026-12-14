@@ -19,6 +19,9 @@
 #ifdef __ARM_NEON
 #include <arm_neon.h>
 #endif
+#ifdef __ARM_FEATURE_CRC32
+#include <arm_acle.h>
+#endif
 
 #define MID_MAX (255 << 6)
 
@@ -323,6 +326,30 @@ void kpw6_resample(const uint8_t *src, size_t stride, size_t sw, size_t sh, cons
 
 /* Ring rows the caller must allocate (times dw). */
 size_t kpw6_ring_rows(void) { return RING; }
+
+/* CRC-32 (IEEE, as in ZIP) of p[0..n], continuing from `crc` (0 to start). The A53's crc32
+ * instructions do 4 bytes per instruction; the bitwise fallback is only for host builds. */
+uint32_t kpw6_crc32(uint32_t crc, const uint8_t *p, size_t n) {
+    crc = ~crc;
+#ifdef __ARM_FEATURE_CRC32
+    for (; n && ((uintptr_t)p & 3); n--) crc = __crc32b(crc, *p++);
+    for (; n >= 16; n -= 16, p += 16) {
+        uint32_t w[4];
+        memcpy(w, p, 16);
+        crc = __crc32w(crc, w[0]);
+        crc = __crc32w(crc, w[1]);
+        crc = __crc32w(crc, w[2]);
+        crc = __crc32w(crc, w[3]);
+    }
+    for (; n; n--) crc = __crc32b(crc, *p++);
+#else
+    for (; n; n--) {
+        crc ^= *p++;
+        for (int k = 0; k < 8; k++) crc = (crc >> 1) ^ (0xEDB88320u & -(crc & 1));
+    }
+#endif
+    return ~crc;
+}
 
 /* 1 when the NEON paths were compiled in (reported by `kpw6 selftest`). */
 int kpw6_simd_neon(void) {
