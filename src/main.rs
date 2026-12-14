@@ -9,6 +9,7 @@
 //!   kpw6 flip FILE... [opts]           tiny reader: tap/swipe to turn pages, top-centre to quit,
 //!                                      exits after --secs (min 30) without input; SIGUSR1 = redraw
 //!   kpw6 cls                           clear to white (GC16 flash)
+//!   kpw6 selftest                      check NEON kernels against scalar oracles (no drawing)
 //!
 //! Pipeline opts: --dither bn|bayer|none  --filter tent|box  --gamma G  --no-crop
 //! Refresh opts:  --wfm NAME  --flash  --hwdither  --flash-every N  --ltr
@@ -115,18 +116,19 @@ fn prepare(path: &str, w: usize, h: usize, o: &Opts, t: &mut Timings) -> Result<
     let mut lap = Instant::now();
     let data = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
     t.lap("read", &mut lap);
-    let mut g = img::decode::decode_gray(&data)?;
+    let g = img::decode::decode_gray(&data)?;
     drop(data);
     t.lap("decode", &mut lap);
-    if o.crop {
+    let r = if o.crop {
         let r = pipeline::autocrop(&g, 235, 5, 12);
-        if (r.w, r.h) != (g.w, g.h) {
-            g = pipeline::crop(&g, r);
-        }
         t.lap("crop", &mut lap);
-    }
-    let (dw, dh) = pipeline::fit(g.w, g.h, w, h);
-    let mut s = pipeline::resample(&g, dw, dh, o.filter);
+        r
+    } else {
+        pipeline::Rect { x: 0, y: 0, w: g.w, h: g.h }
+    };
+    // Resample straight from the content box: no cropped copy of the page is made.
+    let (dw, dh) = pipeline::fit(r.w, r.h, w, h);
+    let mut s = pipeline::resample_rect(&g, r, dw, dh, o.filter);
     drop(g);
     t.lap("resample", &mut lap);
     if (o.gamma - 1.0).abs() > 1e-3 {
@@ -163,6 +165,7 @@ fn main() {
         "touch" => cmd_touch(&opts),
         "flip" => cmd_flip(&opts),
         "cls" => cmd_cls(),
+        "selftest" => img::pipeline::selftest().map(|r| print!("{r}")),
         _ => {
             eprintln!("{}", include_str!("main.rs").lines().take_while(|l| l.starts_with("//!")).map(|l| l.trim_start_matches("//!")).collect::<Vec<_>>().join("\n"));
             Ok(())

@@ -36,23 +36,28 @@ pub struct Rect {
 /// than `white`. Never trims more than `max_trim_pct`% from any side, so a mostly-white page
 /// cannot collapse to a sliver.
 pub fn autocrop(img: &Gray, white: u8, min_ink_permille: usize, max_trim_pct: usize) -> Rect {
-    let ink_row = |y: usize| img.row(y).iter().filter(|&&v| v < white).count() * 1000 > img.w * min_ink_permille;
-    let ink_col = |x: usize| (0..img.h).filter(|&y| img.px[y * img.w + x] < white).count() * 1000 > img.h * min_ink_permille;
-    let max_y = img.h * max_trim_pct / 100;
-    let max_x = img.w * max_trim_pct / 100;
+    let (w, h) = (img.w, img.h);
+    let ink_row = |y: usize| img.row(y).iter().filter(|&&v| v < white).count() * 1000 > w * min_ink_permille;
+    let max_y = h * max_trim_pct / 100;
+    let max_x = w * max_trim_pct / 100;
     let top = (0..max_y).find(|&y| ink_row(y)).unwrap_or(max_y);
-    let bottom = (0..max_y).find(|&d| ink_row(img.h - 1 - d)).unwrap_or(max_y);
-    let left = (0..max_x).find(|&x| ink_col(x)).unwrap_or(max_x);
-    let right = (0..max_x).find(|&d| ink_col(img.w - 1 - d)).unwrap_or(max_x);
-    Rect { x: left, y: top, w: img.w - left - right, h: img.h - top - bottom }
-}
-
-pub fn crop(img: &Gray, r: Rect) -> Gray {
-    let mut out = Vec::with_capacity(r.w * r.h);
-    for y in r.y..r.y + r.h {
-        out.extend_from_slice(&img.px[y * img.w + r.x..y * img.w + r.x + r.w]);
+    let bottom = (0..max_y).find(|&d| ink_row(h - 1 - d)).unwrap_or(max_y);
+    // Column ink counts for the two trimmable bands, gathered in one row-major pass (a
+    // column-wise walk over every row thrashes the cache on a 2560-row page).
+    let (mut lc, mut rc) = (vec![0u32; max_x], vec![0u32; max_x]);
+    for y in 0..h {
+        let r = img.row(y);
+        for (c, &v) in lc.iter_mut().zip(&r[..max_x]) {
+            *c += (v < white) as u32;
+        }
+        for (c, &v) in rc.iter_mut().zip(r[w - max_x..].iter().rev()) {
+            *c += (v < white) as u32;
+        }
     }
-    Gray { w: r.w, h: r.h, px: out }
+    let ink_col = |c: u32| c as usize * 1000 > h * min_ink_permille;
+    let left = lc.iter().position(|&c| ink_col(c)).unwrap_or(max_x);
+    let right = rc.iter().position(|&c| ink_col(c)).unwrap_or(max_x);
+    Rect { x: left, y: top, w: w - left - right, h: h - top - bottom }
 }
 
 /// Largest size with the source aspect ratio that fits in (max_w, max_h).
@@ -124,44 +129,138 @@ fn taps(src: usize, dst: usize, filter: Filter) -> Taps {
     t
 }
 
-/// Separable resample with fixed-point weights. Works for both down- and up-scaling.
-pub fn resample(img: &Gray, dw: usize, dh: usize, filter: Filter) -> Gray {
-    let tx = taps(img.w, dw, filter);
-    let ty = taps(img.h, dh, filter);
-    // Horizontal pass → u16 intermediate holding value << 6 (keeps 6 fractional bits).
-    let mut mid = vec![0u16; dw * img.h];
-    for y in 0..img.h {
-        let row = img.row(y);
-        let out = &mut mid[y * dw..(y + 1) * dw];
-        for x in 0..dw {
-            let s = tx.start[x] as usize;
-            let o = tx.off[x] as usize;
-            let n = tx.len[x] as usize;
-            let mut acc: i32 = 0;
-            for k in 0..n {
-                acc += row[s + k] as i32 * tx.w[o + k];
-            }
-            out[x] = ((acc + (1 << (WSHIFT - 7))) >> (WSHIFT - 6)).clamp(0, 255 << 6) as u16;
+/// Fixed-width tap windows: every output reads exactly `n` consecutive source samples from
+/// `start[i]` (shifted left near the far edge), with zero weights padding the real taps. Integer
+/// sums are order-independent and the padding adds 0, so results equal the variable-length taps
+/// exactly, while the kernel becomes branch-free and unrollable for a constant `n`.
+struct FixedTaps {
+    n: usize,
+    start: Vec<u32>,
+    w: Vec<i16>,
+}
+
+fn fixed_taps(t: &Taps, src: usize, n: usize) -> Option<FixedTaps> {
+    if src < n {
+        return None;
+    }
+    let dst = t.start.len();
+    let mut f = FixedTaps { n, start: Vec::with_capacity(dst), w: vec![0; dst * n] };
+    for i in 0..dst {
+        let (s, len, off) = (t.start[i] as usize, t.len[i] as usize, t.off[i] as usize);
+        if len > n {
+            return None;
+        }
+        let s2 = s.min(src - n);
+        f.start.push(s2 as u32);
+        for k in 0..len {
+            // Weights are ≤ 2^14 and non-negative, so they fit i16.
+            f.w[i * n + (s - s2) + k] = t.w[off + k] as i16;
         }
     }
-    // Vertical pass, row-oriented so the inner loop runs over contiguous memory (vectorizable).
+    Some(f)
+}
+
+/// Smallest supported window width that covers every tap list (None → generic path).
+fn window_for(t: &Taps) -> Option<usize> {
+    let m = t.len.iter().copied().max().unwrap_or(0) as usize;
+    [4, 8, 16].into_iter().find(|&n| n >= m)
+}
+
+unsafe extern "C" {
+    #[allow(clippy::too_many_arguments)]
+    fn kpw6_resample(
+        src: *const u8,
+        stride: usize,
+        sw: usize,
+        sh: usize,
+        xs: *const u32,
+        xw: *const i16,
+        nx: usize,
+        dw: usize,
+        ys: *const u32,
+        yw: *const i16,
+        ny: usize,
+        dh: usize,
+        ring: *mut u16,
+        out: *mut u8,
+    );
+    fn kpw6_simd_neon() -> i32;
+}
+
+/// True when the C resample kernels were built with NEON (ARM targets).
+pub fn simd_neon() -> bool {
+    // SAFETY: no arguments, returns a constant.
+    unsafe { kpw6_simd_neon() != 0 }
+}
+
+/// Separable resample with fixed-point weights. Works for both down- and up-scaling.
+#[cfg(test)]
+pub fn resample(img: &Gray, dw: usize, dh: usize, filter: Filter) -> Gray {
+    resample_rect(img, Rect { x: 0, y: 0, w: img.w, h: img.h }, dw, dh, filter)
+}
+
+/// Resample the `r` window of `img` (no crop copy needed) to `dw`×`dh`.
+///
+/// Horizontal pass into a u16 intermediate with 6 fractional bits, then vertical — the same
+/// arithmetic as the straightforward variable-tap loops (kept as `resample_generic` for odd
+/// cases), so results are bit-identical. Fixed windows make both passes branch-free; the kernel
+/// (simd.c, NEON) streams rows through a small ring instead of a full-size intermediate.
+pub fn resample_rect(img: &Gray, r: Rect, dw: usize, dh: usize, filter: Filter) -> Gray {
+    assert!(r.x + r.w <= img.w && r.y + r.h <= img.h && r.w > 0 && r.h > 0 && dw > 0 && dh > 0);
+    let tx = taps(r.w, dw, filter);
+    let ty = taps(r.h, dh, filter);
+    let fx = window_for(&tx).and_then(|n| fixed_taps(&tx, r.w, n));
+    let fy = window_for(&ty).and_then(|n| fixed_taps(&ty, r.h, n));
+    let (Some(fx), Some(fy)) = (fx, fy) else { return resample_generic(img, r, &tx, &ty, dw, dh) };
+    // The C kernel trusts these; they are cheap to check (a few thousand compares).
+    assert!(fx.start.iter().all(|&s| s as usize + fx.n <= r.w) && fx.w.len() == dw * fx.n);
+    assert!(fy.start.iter().all(|&s| s as usize + fy.n <= r.h) && fy.w.len() == dh * fy.n);
+    assert!(fy.start.windows(2).all(|p| p[0] <= p[1]));
+    let mut ring = vec![0u16; fy.n * dw];
     let mut out = Gray::new(dw, dh, 255);
-    let mut acc = vec![0i32; dw];
-    for y in 0..dh {
-        let s = ty.start[y] as usize;
-        let o = ty.off[y] as usize;
-        acc.iter_mut().for_each(|a| *a = 0);
-        for k in 0..ty.len[y] as usize {
-            let w = ty.w[o + k];
-            let src = &mid[(s + k) * dw..(s + k + 1) * dw];
-            for (a, &v) in acc.iter_mut().zip(src) {
-                *a += v as i32 * w;
-            }
+    // SAFETY: the window r lies inside img (asserted above), so row y of the window starts at
+    // (r.y + y) * img.w + r.x and has r.w readable bytes; the tap invariants the kernel relies on
+    // are asserted just above; ring holds ny * dw and out dw * dh elements.
+    unsafe {
+        kpw6_resample(
+            img.px.as_ptr().add(r.y * img.w + r.x),
+            img.w,
+            r.w,
+            r.h,
+            fx.start.as_ptr(),
+            fx.w.as_ptr(),
+            fx.n,
+            dw,
+            fy.start.as_ptr(),
+            fy.w.as_ptr(),
+            fy.n,
+            dh,
+            ring.as_mut_ptr(),
+            out.px.as_mut_ptr(),
+        );
+    }
+    out
+}
+
+/// Variable-tap fallback (tiny sources, or extreme downscales with more than 16 taps); also the
+/// independent oracle for `selftest`.
+fn resample_generic(img: &Gray, r: Rect, tx: &Taps, ty: &Taps, dw: usize, dh: usize) -> Gray {
+    let mut mid = vec![0u16; dw * r.h];
+    for y in 0..r.h {
+        let row = &img.px[(r.y + y) * img.w + r.x..(r.y + y) * img.w + r.x + r.w];
+        for (x, o) in mid[y * dw..(y + 1) * dw].iter_mut().enumerate() {
+            let (s, off, n) = (tx.start[x] as usize, tx.off[x] as usize, tx.len[x] as usize);
+            let a: i32 = (0..n).map(|k| row[s + k] as i32 * tx.w[off + k]).sum();
+            *o = ((a + (1 << (WSHIFT - 7))) >> (WSHIFT - 6)).clamp(0, 255 << 6) as u16;
         }
-        let dst = &mut out.px[y * dw..(y + 1) * dw];
-        let shift = WSHIFT + 6;
-        for (d, &a) in dst.iter_mut().zip(&acc) {
-            *d = ((a + (1 << (shift - 1))) >> shift).clamp(0, 255) as u8;
+    }
+    let mut out = Gray::new(dw, dh, 255);
+    let shift = WSHIFT + 6;
+    for y in 0..dh {
+        let (s, off, n) = (ty.start[y] as usize, ty.off[y] as usize, ty.len[y] as usize);
+        for x in 0..dw {
+            let a: i32 = (0..n).map(|k| mid[(s + k) * dw + x] as i32 * ty.w[off + k]).sum();
+            out.px[y * dw + x] = ((a + (1 << (shift - 1))) >> shift).clamp(0, 255) as u8;
         }
     }
     out
@@ -190,8 +289,6 @@ pub enum Dither {
     BlueNoise,
 }
 
-static BLUE_NOISE: &[u8; 4096] = include_bytes!("../../assets/bluenoise64.bin");
-
 const BAYER8: [u8; 64] = {
     let mut m = [0u8; 64];
     let mut y = 0;
@@ -209,32 +306,49 @@ const BAYER8: [u8; 64] = {
     m
 };
 
+/// Threshold tables with every entry ≤ 254 (a threshold of 255 would push exact panel levels,
+/// v = 17n, up a step), each row widened to 64 entries so all modes share one loop.
+static BN_T: [u8; 4096] = {
+    let src = include_bytes!("../../assets/bluenoise64.bin");
+    let mut t = [0u8; 4096];
+    let mut i = 0;
+    while i < 4096 {
+        t[i] = if src[i] > 254 { 254 } else { src[i] };
+        i += 1;
+    }
+    t
+};
+static BAYER_T: [u8; 512] = {
+    let mut t = [0u8; 512];
+    let mut i = 0;
+    while i < 512 {
+        t[i] = BAYER8[(i / 64) * 8 + i % 8];
+        i += 1;
+    }
+    t
+};
+static FLAT_T: [u8; 64] = [127; 64];
+
 /// Quantize to the panel's 16 gray levels (0x00, 0x11, … 0xFF), in place.
 ///
 /// level = floor((v·15 + t) / 255), t ∈ [0, 254] from the threshold matrix
-/// (t = 127 for plain rounding). t must stay below 255, or exact panel levels (v = 17n) would be
-/// pushed up a step. Output value = level·17.
+/// (t = 127 for plain rounding). Output value = level·17. The division is done as
+/// (x + 1 + (x >> 8)) >> 8, exact for x < 65535 (here x ≤ 4079), so the loop is pure u16 SIMD.
 pub fn quantize16(img: &mut Gray, dither: Dither) {
     let w = img.w;
     for (y, row) in img.px.chunks_exact_mut(w).enumerate() {
-        match dither {
-            Dither::None => row.iter_mut().for_each(|v| *v = q(*v, 127)),
-            Dither::Bayer => {
-                let m = &BAYER8[(y & 7) * 8..(y & 7) * 8 + 8];
-                row.iter_mut().enumerate().for_each(|(x, v)| *v = q(*v, m[x & 7]));
-            }
-            Dither::BlueNoise => {
-                let m = &BLUE_NOISE[(y & 63) * 64..(y & 63) * 64 + 64];
-                row.iter_mut().enumerate().for_each(|(x, v)| *v = q(*v, m[x & 63]));
+        let t: &[u8; 64] = match dither {
+            Dither::None => &FLAT_T,
+            Dither::Bayer => BAYER_T[(y & 7) * 64..(y & 7) * 64 + 64].try_into().unwrap(),
+            Dither::BlueNoise => BN_T[(y & 63) * 64..(y & 63) * 64 + 64].try_into().unwrap(),
+        };
+        for chunk in row.chunks_mut(64) {
+            for (v, &th) in chunk.iter_mut().zip(t) {
+                let x = *v as u16 * 15 + th as u16;
+                *v = (((x + 1 + (x >> 8)) >> 8) * 17) as u8;
             }
         }
     }
-}
-
-#[inline(always)]
-fn q(v: u8, t: u8) -> u8 {
-    let level = ((v as u32 * 15 + t.min(254) as u32) / 255).min(15);
-    (level * 17) as u8
 }
 
 /// Fraction (per mille) of "heavy black" pixels (< 32), used by the flash heuristic.
@@ -262,9 +376,265 @@ impl Timings {
     }
 }
 
+/// Deterministic synthetic page: gradients, a screentone-like checker, LCG noise and solid
+/// blocks (used by the unit tests and by `kpw6 selftest`).
+pub fn synth(w: usize, h: usize, seed: u32) -> Gray {
+    let mut st = seed.wrapping_mul(2654435761).wrapping_add(1);
+    let mut px = Vec::with_capacity(w * h);
+    for y in 0..h {
+        for x in 0..w {
+            st = st.wrapping_mul(1664525).wrapping_add(1013904223);
+            let v: u32 = match (x / 37 + y / 41) % 4 {
+                0 => (x * 255 / w.max(1)) as u32,
+                1 => if (x + y) % 3 == 0 { 0 } else { 255 },
+                2 => st >> 24,
+                _ => if (x / 5 + y / 7) % 2 == 0 { 20 } else { 235 },
+            };
+            px.push(v as u8);
+        }
+    }
+    Gray { w, h, px }
+}
+
+/// On-device check (draws nothing): the NEON resample kernels and the vectorized quantizer must
+/// match their scalar oracles bit for bit on this CPU/compiler combination.
+pub fn selftest() -> Result<String, String> {
+    let mut rep = format!("simd_neon={}\n", simd_neon());
+    let cases = [
+        (1800, 2560, 1168, 1696),
+        (2700, 3840, 1193, 1696),
+        (3600, 2560, 1272, 904),
+        (600, 800, 1272, 1696),
+        (1272, 1696, 1272, 1696),
+        (37, 53, 11, 13),
+        (5000, 300, 1272, 76),
+    ];
+    for (i, &(sw, sh, dw, dh)) in cases.iter().enumerate() {
+        let g = synth(sw, sh, i as u32);
+        let rects = [Rect { x: 0, y: 0, w: sw, h: sh }, Rect { x: sw / 10, y: sh / 9, w: sw - sw / 10 - sw / 7, h: sh - sh / 9 - sh / 11 }];
+        for r in rects {
+            if r.w == 0 || r.h == 0 {
+                continue;
+            }
+            for f in [Filter::Box, Filter::Tent] {
+                let (dw, dh) = (dw.min(r.w * 4), dh.min(r.h * 4));
+                let t0 = Instant::now();
+                let a = resample_rect(&g, r, dw, dh, f);
+                let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                let b = resample_generic(&g, r, &taps(r.w, dw, f), &taps(r.h, dh, f), dw, dh);
+                if a.px != b.px {
+                    let n = a.px.iter().zip(&b.px).filter(|(x, y)| x != y).count();
+                    return Err(format!("{rep}resample {r:?} -> {dw}x{dh} {f:?}: {n} pixels differ"));
+                }
+                rep += &format!("ok resample {}x{} -> {dw}x{dh} {f:?} {ms:.1}ms\n", r.w, r.h);
+            }
+        }
+    }
+    let bn = include_bytes!("../../assets/bluenoise64.bin");
+    for d in [Dither::None, Dither::Bayer, Dither::BlueNoise] {
+        let src = synth(1271, 203, 9);
+        let want: Vec<u8> = src
+            .px
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| {
+                let (x, y) = (i % src.w, i / src.w);
+                let t = match d {
+                    Dither::None => 127,
+                    Dither::Bayer => BAYER8[(y & 7) * 8 + (x & 7)],
+                    Dither::BlueNoise => bn[(y & 63) * 64 + (x & 63)].min(254),
+                };
+                ((v as u32 * 15 + t as u32) / 255 * 17) as u8
+            })
+            .collect();
+        let mut got = src.clone();
+        quantize16(&mut got, d);
+        if got.px != want {
+            return Err(format!("{rep}quantize {d:?} differs"));
+        }
+        rep += &format!("ok quantize {d:?}\n");
+    }
+    Ok(rep)
+}
+
+/// The original straightforward implementations, kept as a bit-exactness oracle.
+#[cfg(test)]
+mod reference {
+    use super::*;
+
+    pub fn autocrop(img: &Gray, white: u8, min_ink_permille: usize, max_trim_pct: usize) -> Rect {
+        let ink_row = |y: usize| img.row(y).iter().filter(|&&v| v < white).count() * 1000 > img.w * min_ink_permille;
+        let ink_col = |x: usize| (0..img.h).filter(|&y| img.px[y * img.w + x] < white).count() * 1000 > img.h * min_ink_permille;
+        let max_y = img.h * max_trim_pct / 100;
+        let max_x = img.w * max_trim_pct / 100;
+        let top = (0..max_y).find(|&y| ink_row(y)).unwrap_or(max_y);
+        let bottom = (0..max_y).find(|&d| ink_row(img.h - 1 - d)).unwrap_or(max_y);
+        let left = (0..max_x).find(|&x| ink_col(x)).unwrap_or(max_x);
+        let right = (0..max_x).find(|&d| ink_col(img.w - 1 - d)).unwrap_or(max_x);
+        Rect { x: left, y: top, w: img.w - left - right, h: img.h - top - bottom }
+    }
+
+    pub fn crop(img: &Gray, r: Rect) -> Gray {
+        let mut out = Vec::with_capacity(r.w * r.h);
+        for y in r.y..r.y + r.h {
+            out.extend_from_slice(&img.px[y * img.w + r.x..y * img.w + r.x + r.w]);
+        }
+        Gray { w: r.w, h: r.h, px: out }
+    }
+
+    /// Separable resample with fixed-point weights. Works for both down- and up-scaling.
+    pub fn resample(img: &Gray, dw: usize, dh: usize, filter: Filter) -> Gray {
+        let tx = taps(img.w, dw, filter);
+        let ty = taps(img.h, dh, filter);
+        // Horizontal pass → u16 intermediate holding value << 6 (keeps 6 fractional bits).
+        let mut mid = vec![0u16; dw * img.h];
+        for y in 0..img.h {
+            let row = img.row(y);
+            let out = &mut mid[y * dw..(y + 1) * dw];
+            for x in 0..dw {
+                let s = tx.start[x] as usize;
+                let o = tx.off[x] as usize;
+                let n = tx.len[x] as usize;
+                let mut acc: i32 = 0;
+                for k in 0..n {
+                    acc += row[s + k] as i32 * tx.w[o + k];
+                }
+                out[x] = ((acc + (1 << (WSHIFT - 7))) >> (WSHIFT - 6)).clamp(0, 255 << 6) as u16;
+            }
+        }
+        // Vertical pass, row-oriented so the inner loop runs over contiguous memory (vectorizable).
+        let mut out = Gray::new(dw, dh, 255);
+        let mut acc = vec![0i32; dw];
+        for y in 0..dh {
+            let s = ty.start[y] as usize;
+            let o = ty.off[y] as usize;
+            acc.iter_mut().for_each(|a| *a = 0);
+            for k in 0..ty.len[y] as usize {
+                let w = ty.w[o + k];
+                let src = &mid[(s + k) * dw..(s + k + 1) * dw];
+                for (a, &v) in acc.iter_mut().zip(src) {
+                    *a += v as i32 * w;
+                }
+            }
+            let dst = &mut out.px[y * dw..(y + 1) * dw];
+            let shift = WSHIFT + 6;
+            for (d, &a) in dst.iter_mut().zip(&acc) {
+                *d = ((a + (1 << (shift - 1))) >> shift).clamp(0, 255) as u8;
+            }
+        }
+        out
+    }
+
+    /// Quantize to the panel's 16 gray levels (0x00, 0x11, … 0xFF), in place.
+    ///
+    /// level = floor((v·15 + t) / 255), t ∈ [0, 254] from the threshold matrix
+    /// (t = 127 for plain rounding). t must stay below 255, or exact panel levels (v = 17n) would be
+    /// pushed up a step. Output value = level·17.
+    pub fn quantize16(img: &mut Gray, dither: Dither) {
+        let w = img.w;
+        for (y, row) in img.px.chunks_exact_mut(w).enumerate() {
+            match dither {
+                Dither::None => row.iter_mut().for_each(|v| *v = q(*v, 127)),
+                Dither::Bayer => {
+                    let m = &BAYER8[(y & 7) * 8..(y & 7) * 8 + 8];
+                    row.iter_mut().enumerate().for_each(|(x, v)| *v = q(*v, m[x & 7]));
+                }
+                Dither::BlueNoise => {
+                    let m = &BLUE_NOISE[(y & 63) * 64..(y & 63) * 64 + 64];
+                    row.iter_mut().enumerate().for_each(|(x, v)| *v = q(*v, m[x & 63]));
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn q(v: u8, t: u8) -> u8 {
+        let level = ((v as u32 * 15 + t.min(254) as u32) / 255).min(15);
+        (level * 17) as u8
+    }
+
+    static BLUE_NOISE: &[u8; 4096] = include_bytes!("../../assets/bluenoise64.bin");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_image(w: usize, h: usize, seed: u32) -> Gray {
+        synth(w, h, seed)
+    }
+
+    #[test]
+    fn resample_matches_reference_bit_exact() {
+        let cases = [
+            (1800, 2560, 1168, 1696),
+            (2700, 3840, 1193, 1696),
+            (3600, 2560, 1272, 904),
+            (600, 800, 1272, 1696),
+            (1, 300, 1, 1696),
+            (300, 1, 1272, 1),
+            (7, 5, 3, 2),
+            (1272, 1696, 1272, 1696),
+            (1273, 1697, 1272, 1696),
+        ];
+        for (i, &(sw, sh, dw, dh)) in cases.iter().enumerate() {
+            let g = test_image(sw, sh, i as u32);
+            for f in [Filter::Box, Filter::Tent] {
+                let a = resample(&g, dw, dh, f);
+                let b = reference::resample(&g, dw, dh, f);
+                assert!(a.px == b.px, "{sw}x{sh}->{dw}x{dh} {f:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn resample_rect_matches_crop_then_resample() {
+        let g = test_image(1000, 1400, 7);
+        for r in [Rect { x: 60, y: 90, w: 880, h: 1220 }, Rect { x: 0, y: 0, w: 1000, h: 1400 }, Rect { x: 999, y: 0, w: 1, h: 1400 }] {
+            let (dw, dh) = fit(r.w, r.h, 1272, 1696);
+            for f in [Filter::Box, Filter::Tent] {
+                let a = resample_rect(&g, r, dw, dh, f);
+                let b = reference::resample(&reference::crop(&g, r), dw, dh, f);
+                assert!(a.px == b.px, "{r:?} {f:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn autocrop_matches_reference() {
+        for (i, &(w, h)) in [(200, 300), (1800, 2560), (31, 17), (1, 1), (5, 400)].iter().enumerate() {
+            let mut g = test_image(w, h, 100 + i as u32);
+            // White margins of different widths on each side.
+            for y in 0..h {
+                for x in 0..w {
+                    if x < w / 20 || x >= w - w / 13 || y < h / 25 || y >= h - h / 9 {
+                        g.px[y * w + x] = 250;
+                    }
+                }
+            }
+            for (white, ink, pct) in [(235, 5, 12), (240, 0, 25), (200, 50, 5)] {
+                assert_eq!(autocrop(&g, white, ink, pct), reference::autocrop(&g, white, ink, pct), "{w}x{h}");
+            }
+            let blank = Gray::new(w, h, 255);
+            assert_eq!(autocrop(&blank, 235, 5, 12), reference::autocrop(&blank, 235, 5, 12));
+        }
+    }
+
+    #[test]
+    fn quantize_matches_reference() {
+        for (w, h) in [(1272, 130), (65, 70), (1, 3), (100, 1)] {
+            let g = test_image(w, h, 3);
+            let ramp = Gray { w: 256, h: 70, px: (0..256 * 70).map(|i| (i % 256) as u8).collect() };
+            for d in [Dither::None, Dither::Bayer, Dither::BlueNoise] {
+                for src in [&g, &ramp] {
+                    let (mut a, mut b) = (src.clone(), src.clone());
+                    quantize16(&mut a, d);
+                    reference::quantize16(&mut b, d);
+                    assert!(a.px == b.px, "{}x{} {d:?}", src.w, src.h);
+                }
+            }
+        }
+    }
 
     #[test]
     fn quantize_levels_are_multiples_of_17() {

@@ -31,4 +31,14 @@ fn main() {
         .flag_if_supported("-fno-sanitize=undefined")
         .warnings(false)
         .compile("fbink");
+
+    // NEON resample kernels (portable C fallback on other targets, e.g. host unit tests).
+    println!("cargo:rerun-if-changed=src/img/simd.c");
+    let mut simd = cc::Build::new();
+    simd.file("src/img/simd.c").opt_level(3).flag_if_supported("-fno-sanitize=undefined");
+    if env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("arm") {
+        // Cortex-A53 in AArch32: NEON + VFPv4 (matches -C target-cpu=cortex-a53 for the Rust side).
+        simd.flag("-mcpu=cortex-a53").flag("-mfpu=neon-fp-armv8");
+    }
+    simd.compile("kpw6simd");
 }
