@@ -336,45 +336,65 @@ fn join(j: Job) -> Result<Gray, String> {
     j.1.join().unwrap_or_else(|_| Err("worker panicked".into()))
 }
 
-/// Page cache (current ±1) with one prefetch in the direction of travel. A prefetch that turns
-/// out to be unneeded is parked as `stale` and reaped when finished, never waited for on the
-/// critical path; at most two decodes are ever in flight.
+/// At most this many background decodes at once (the PW6 has two cores; each decode peaks at
+/// roughly 2x the decoded page size in RAM).
+const MAX_JOBS: usize = 2;
+
+/// Page cache holding the current page and both neighbours. While the user reads, `tick` keeps
+/// both neighbours decoding in the background (direction of travel first), so a page turn either
+/// way is normally a cache hit. Jobs are never waited for unless they produce the wanted page.
 struct Reader<'a> {
     o: &'a Opts,
     w: usize,
     h: usize,
     wfm: u8,
     cache: HashMap<usize, Gray>,
-    pending: Option<Job>,
-    stale: Option<Job>,
+    jobs: Vec<Job>,
     since_flash: u32,
     prev_dark: u32,
 }
 
 impl<'a> Reader<'a> {
-    fn spawn(&self, i: usize) -> Job {
-        let (f, o, w, h) = (self.o.files[i].clone(), self.o.clone(), self.w, self.h);
-        (i, std::thread::spawn(move || prepare(&f, w, h, &o, &mut Timings::default())))
-    }
-
     fn in_window(i: usize, k: usize) -> bool {
         k + 1 >= i && k <= i + 1
     }
 
-    /// Move finished jobs into the cache (if still useful).
+    /// Move finished jobs into the cache (if still useful) and drop the rest.
     fn reap(&mut self, i: usize) {
-        for slot in [&mut self.pending, &mut self.stale] {
-            if slot.as_ref().is_some_and(|j| j.1.is_finished()) {
-                let j = slot.take().unwrap();
-                let k = j.0;
-                match join(j) {
-                    Ok(g) if Self::in_window(i, k) => {
-                        self.cache.insert(k, g);
-                    }
-                    Ok(_) => {}
-                    Err(e) => eprintln!("prefetch page {}: {e}", k + 1),
-                }
+        let mut k = 0;
+        while k < self.jobs.len() {
+            if !self.jobs[k].1.is_finished() {
+                k += 1;
+                continue;
             }
+            let j = self.jobs.swap_remove(k);
+            let p = j.0;
+            match join(j) {
+                Ok(g) if Self::in_window(i, p) => {
+                    self.cache.insert(p, g);
+                }
+                Ok(_) => {}
+                Err(e) => eprintln!("prefetch page {}: {e}", p + 1),
+            }
+        }
+    }
+
+    /// Background work while idle: keep both neighbours of `cur` decoded, `fwd` side first.
+    fn tick(&mut self, cur: usize, fwd: bool) {
+        self.reap(cur);
+        let n = self.o.files.len();
+        let ahead = Some(cur + 1).filter(|&p| p < n);
+        let behind = cur.checked_sub(1);
+        let want = if fwd { [ahead, behind] } else { [behind, ahead] };
+        for p in want.into_iter().flatten() {
+            if self.jobs.len() >= MAX_JOBS {
+                break;
+            }
+            if self.cache.contains_key(&p) || self.jobs.iter().any(|j| j.0 == p) {
+                continue;
+            }
+            let (f, o, w, h) = (self.o.files[p].clone(), self.o.clone(), self.w, self.h);
+            self.jobs.push((p, std::thread::spawn(move || prepare(&f, w, h, &o, &mut Timings::default()))));
         }
     }
 
@@ -383,25 +403,10 @@ impl<'a> Reader<'a> {
         if self.cache.contains_key(&i) {
             return Ok("cache");
         }
-        for slot in [&mut self.pending, &mut self.stale] {
-            if slot.as_ref().is_some_and(|j| j.0 == i) {
-                let g = join(slot.take().unwrap())?;
-                self.cache.insert(i, g);
-                return Ok("prefetch");
-            }
-        }
-        // Park the unneeded prefetch; if a stale one is still running too, wait for that one
-        // first so no more than two decodes run at once.
-        if let Some(p) = self.pending.take() {
-            if let Some(s) = self.stale.take() {
-                let k = s.0;
-                if let Ok(g) = join(s) {
-                    if Self::in_window(i, k) {
-                        self.cache.insert(k, g);
-                    }
-                }
-            }
-            self.stale = Some(p);
+        if let Some(k) = self.jobs.iter().position(|j| j.0 == i) {
+            let g = join(self.jobs.swap_remove(k))?;
+            self.cache.insert(i, g);
+            return Ok("prefetch");
         }
         let g = prepare(&self.o.files[i], self.w, self.h, self.o, &mut Timings::default())?;
         self.cache.insert(i, g);
@@ -426,12 +431,7 @@ impl<'a> Reader<'a> {
         println!("page {}/{} [{hit}] ready={ready_ms:.1}ms refresh={:.1}ms flash={flash} dark={dark}‰ total={:.1}ms rss={}KB",
             i + 1, o.files.len(), r.complete_ms, t0.elapsed().as_secs_f64() * 1000.0, rss_kb());
         self.cache.retain(|&k, _| Self::in_window(i, k));
-        let next = if fwd { Some(i + 1).filter(|&n| n < o.files.len()) } else { i.checked_sub(1) };
-        if let Some(n) = next {
-            if !self.cache.contains_key(&n) && self.pending.is_none() && self.stale.is_none() {
-                self.pending = Some(self.spawn(n));
-            }
-        }
+        self.tick(i, fwd);
         Ok(())
     }
 }
@@ -451,21 +451,21 @@ fn cmd_flip(o: &Opts) -> Result<(), String> {
         h,
         wfm: wfm_by_name(&o.wfm).unwrap(),
         cache: HashMap::new(),
-        pending: None,
-        stale: None,
+        jobs: Vec::new(),
         since_flash: u32::MAX,
         prev_dark: 0,
     };
-    let mut cur = 0usize;
-    r.show(&mut d, cur, true, false)?;
+    let (mut cur, mut heading) = (0usize, true); // heading: last page turn was forward
+    r.show(&mut d, cur, heading, false)?;
     let idle = Duration::from_secs(o.secs.max(30));
     let mut last_input = Instant::now();
     let mut down_at: Option<(usize, usize)> = None;
     while last_input.elapsed() < idle {
         let evs = t.poll(Duration::from_millis(250)).map_err(|e| e.to_string())?;
+        r.tick(cur, heading);
         if REDRAW.swap(false, Ordering::Relaxed) {
             println!("redraw (SIGUSR1)");
-            r.show(&mut d, cur, true, true)?;
+            r.show(&mut d, cur, heading, true)?;
         }
         for ev in evs {
             last_input = Instant::now();
@@ -496,7 +496,7 @@ fn cmd_flip(o: &Opts) -> Result<(), String> {
             };
             let target = if fwd && cur + 1 < o.files.len() { cur + 1 } else if back && cur > 0 { cur - 1 } else { continue };
             match r.show(&mut d, target, target > cur, false) {
-                Ok(()) => cur = target,
+                Ok(()) => (cur, heading) = (target, target > cur),
                 Err(e) => eprintln!("page {}: {e}", target + 1),
             }
         }
