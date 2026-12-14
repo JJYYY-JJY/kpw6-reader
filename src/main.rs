@@ -427,19 +427,28 @@ struct Reader<'a> {
     jobs: Vec<Job>,
     since_flash: u32,
     prev_dark: u32,
+    /// Direction of the last page turn (shapes the cache window).
+    heading: bool,
 }
 
 impl<'a> Reader<'a> {
     fn new(o: &'a Opts, w: usize, h: usize) -> Self {
-        Reader { o, w, h, wfm: wfm_by_name(&o.wfm).unwrap(), cache: HashMap::new(), jobs: Vec::new(), since_flash: u32::MAX, prev_dark: 0 }
+        Reader { o, w, h, wfm: wfm_by_name(&o.wfm).unwrap(), cache: HashMap::new(), jobs: Vec::new(), since_flash: u32::MAX, prev_dark: 0, heading: true }
     }
 
-    fn in_window(i: usize, k: usize) -> bool {
-        k + 1 >= i && k <= i + 1
+    /// Files worth keeping around `i`: one behind and two ahead in the direction of travel (the
+    /// page we came from is already cached, and fast readers outrun a single page of lookahead).
+    fn in_window(i: usize, k: usize, fwd: bool) -> bool {
+        if fwd {
+            k + 1 >= i && k <= i + 2
+        } else {
+            k + 2 >= i && k <= i + 1
+        }
     }
 
     /// Move finished jobs into the cache (if still useful) and drop the rest.
     fn reap(&mut self, i: usize) {
+        let fwd = self.heading;
         let mut k = 0;
         while k < self.jobs.len() {
             if !self.jobs[k].1.is_finished() {
@@ -449,7 +458,7 @@ impl<'a> Reader<'a> {
             let j = self.jobs.swap_remove(k);
             let p = j.0;
             match join(j) {
-                Ok(g) if Self::in_window(i, p) => {
+                Ok(g) if Self::in_window(i, p, fwd) => {
                     self.cache.insert(p, g);
                 }
                 Ok(_) => {}
@@ -458,13 +467,14 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// Background work while idle: keep both neighbours of `cur` decoded, `fwd` side first.
+    /// Background work while idle: keep the window around `cur` decoded, nearest page in the
+    /// direction of travel first, then the one after it, then the neighbour behind.
     fn tick(&mut self, cur: usize, fwd: bool) {
+        self.heading = fwd;
         self.reap(cur);
         let n = self.o.pages.len();
-        let ahead = Some(cur + 1).filter(|&p| p < n);
-        let behind = cur.checked_sub(1);
-        let want = if fwd { [ahead, behind] } else { [behind, ahead] };
+        let at = |d: isize| cur.checked_add_signed(d).filter(|&p| p < n);
+        let want = if fwd { [at(1), at(2), at(-1)] } else { [at(-1), at(-2), at(1)] };
         for p in want.into_iter().flatten() {
             if self.jobs.len() >= MAX_JOBS {
                 break;
@@ -529,7 +539,8 @@ impl<'a> Reader<'a> {
         let part = if pages.len() > 1 { format!(".{}", p.1 + 1) } else { String::new() };
         println!("page {}{part}/{} [{hit}] ready={ready_ms:.1}ms refresh={refresh_ms:.1}ms flash={flash} dark={dark}‰ total={:.1}ms rss={}KB",
             p.0 + 1, o.pages.len(), t0.elapsed().as_secs_f64() * 1000.0, rss_kb());
-        self.cache.retain(|&k, _| Self::in_window(p.0, k));
+        self.heading = fwd;
+        self.cache.retain(|&k, _| Self::in_window(p.0, k, fwd));
         self.tick(p.0, fwd);
         Ok(p)
     }
@@ -608,6 +619,7 @@ fn cmd_sim(o: &Opts) -> Result<(), String> {
     // Default: every page to the end (spreads count twice), then back to the start.
     let script = o.script.clone().unwrap_or_else(|| "f".repeat(2 * o.pages.len()) + &"b".repeat(2 * o.pages.len()));
     let (mut turns, mut misses, t0) = (0usize, 0usize, Instant::now());
+    let (mut waited, mut worst) = (0f64, 0f64);
     for c in script.chars() {
         // Reading time: background decodes run as in the flip loop's poll.
         let until = Instant::now() + Duration::from_millis(o.pause_ms);
@@ -622,11 +634,16 @@ fn cmd_sim(o: &Opts) -> Result<(), String> {
         };
         let Some(target) = target else { continue };
         let before = (r.cache.contains_key(&target.0), target.0);
+        let ts = Instant::now();
         cur = r.show(&mut d, target, fwd, c == 'r')?;
+        // Time the reader stood waiting for the page, beyond the (simulated) refresh.
+        let w = (ts.elapsed().as_secs_f64() * 1000.0 - o.refresh_ms as f64).max(0.0);
+        (waited, worst) = (waited + w, worst.max(w));
         heading = fwd;
         turns += 1;
         misses += (!before.0) as usize;
     }
-    println!("sim: {turns} turns, {misses} not already cached, {:.1}s, peakRSS={}KB", t0.elapsed().as_secs_f64(), rss_kb());
+    println!("sim: {turns} turns, {misses} not already cached, waited {waited:.0}ms (worst {worst:.0}ms), {:.1}s, peakRSS={}KB",
+        t0.elapsed().as_secs_f64(), rss_kb());
     Ok(())
 }
