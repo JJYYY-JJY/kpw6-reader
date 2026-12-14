@@ -2,7 +2,8 @@
 //!
 //! Subcommands (run on the Kindle; anything that draws should go through dist/kpw6-run.sh):
 //!   kpw6 info                          FBInk state + touch device ranges (no drawing)
-//!   kpw6 bench FILE [-n N] [opts]      decode + pipeline timings only (no drawing)
+//!   kpw6 bench FILE [-n N] [opts]      decode + pipeline timings only (no drawing);
+//!                                      --hash also prints an FNV-1a hash of each decoded page
 //!   kpw6 show FILE [opts] [--hold S]   draw one page, report pipeline + refresh timings
 //!   kpw6 sweep FILE [opts]             refresh the page once per waveform mode, report timings
 //!   kpw6 touch [--secs S] [--no-grab]  print touches, draw a dot at each (DU), report touch→screen latency
@@ -11,6 +12,7 @@
 //!   kpw6 cls                           clear to white (GC16 flash)
 //!
 //! Pipeline opts: --dither bn|bayer|none  --filter tent|box  --gamma G  --no-crop
+//!                --webp-ref (decode WebP with pure-Rust image-webp instead of libwebp)
 //! Refresh opts:  --wfm NAME  --flash  --hwdither  --flash-every N  --ltr
 
 mod hal;
@@ -25,6 +27,7 @@ use std::thread::JoinHandle;
 
 use hal::display::{wfm_by_name, Display};
 use hal::input::{now_monotonic, Phase, TouchDevice};
+use img::decode::WebpDecoder;
 use img::pipeline::{self, Dither, Filter, Gray, Timings};
 
 /// Touchscreen, found by name (never by event number; never grab bd71828-pwrkey).
@@ -37,6 +40,8 @@ struct Opts {
     filter: Filter,
     gamma: f32,
     crop: bool,
+    webp: WebpDecoder,
+    hash: bool,
     wfm: String,
     flash: bool,
     hw_dither: bool,
@@ -55,6 +60,8 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         filter: Filter::Tent,
         gamma: 1.0,
         crop: true,
+        webp: WebpDecoder::Libwebp,
+        hash: false,
         wfm: "GC16".into(),
         flash: false,
         hw_dither: false,
@@ -86,6 +93,8 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             }
             "--gamma" => o.gamma = val(&mut it, a)?.parse().map_err(|_| "bad --gamma")?,
             "--no-crop" => o.crop = false,
+            "--webp-ref" => o.webp = WebpDecoder::ImageWebp,
+            "--hash" => o.hash = true,
             "--wfm" => {
                 o.wfm = val(&mut it, a)?;
                 wfm_by_name(&o.wfm).ok_or(format!("unknown waveform {}", o.wfm))?;
@@ -115,7 +124,7 @@ fn prepare(path: &str, w: usize, h: usize, o: &Opts, t: &mut Timings) -> Result<
     let mut lap = Instant::now();
     let data = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
     t.lap("read", &mut lap);
-    let mut g = img::decode::decode_gray(&data)?;
+    let mut g = img::decode::decode_gray(&data, o.webp)?;
     drop(data);
     t.lap("decode", &mut lap);
     if o.crop {
@@ -209,8 +218,19 @@ fn cmd_bench(o: &Opts) -> Result<(), String> {
             std::hint::black_box(&g);
         }
         println!("{} → {}x{} best of {}: {}  peakRSS={}KB", Path::new(f).file_name().unwrap_or_default().to_string_lossy(), w, h, o.n.max(1), best.unwrap().report(), rss_kb());
+        if o.hash {
+            // Hash the decoder output itself (before crop/resample/quantize can hide a ±1), so
+            // decoders and builds can be compared across machines.
+            let data = std::fs::read(f).map_err(|e| format!("{f}: {e}"))?;
+            let g = img::decode::decode_gray(&data, o.webp)?;
+            println!("  decoded {}x{} fnv1a={:016x}", g.w, g.h, fnv1a(&g.px));
+        }
     }
     Ok(())
+}
+
+fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3))
 }
 
 fn cmd_show(o: &Opts) -> Result<(), String> {

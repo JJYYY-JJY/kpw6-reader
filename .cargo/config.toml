@@ -6,5 +6,13 @@
 # If anything ever dies with SIGILL, use target-cpu=cortex-a7.
 rustflags = ["-C", "target-cpu=cortex-a53"]
 
+[env]
+# C code built by the cc crate (libwebp, FBInk) for the device, appended after cc's defaults.
+# The binary is a static, non-PIE executable, so cc's default -fPIC only costs a register and
+# GOT loads, and zig cc keeps frame pointers. Dropping both made libwebp's VP8 bitstream parser
+# (the critical path of lossy WebP decoding) ~1.5% faster on the PW6: best of 27 decodes of
+# page_tall.webp 198.0 vs 201.3 ms.
+CFLAGS_armv7_unknown_linux_musleabihf = "-fno-pic -fomit-frame-pointer"
+
 [alias]
 kbuild = "zigbuild --release --locked --target armv7-unknown-linux-musleabihf"
