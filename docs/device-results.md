@@ -60,6 +60,37 @@
 - 闪屏策略生效：离开 dark.jpg（898‰）回到 238‰ 的页面时闪屏，另外按计数每 8 页闪一次。
 - 顶部中间点按可正常退出；峰值 RSS 39.9 MB；包装脚本正常恢复主页和状态栏。
 
+### JPEG 解码换成 libjpeg-turbo 3.2.1 + Neon（`kpw6 bench -n 5`，同一次会话先跑 main 的二进制）
+zune-jpeg（无 Arm SIMD）换成 vendored libjpeg-turbo：只把 Y 分量解成像素（色度只做熵解码），
+Neon IDCT，大于 1 Mpx 的单扫描文件由两个核各解一段（下半段的线程先只做熵解码跳过上半段，
+结果与单线程逐位相同）。
+
+| 文件 | zune-jpeg | 新（两线程，默认） | 新（单线程） | 单线程且关 Neon（`JSIMD_FORCENONE=1`） |
+|---|---|---|---|---|
+| page_tall.jpg 1800×2560 | 142 ms | 64 ms（2.2×） | 79 ms | 128 ms |
+| page_big.jpg 2700×3840 | 308 ms | 136 ms（2.3×） | 180 ms | 276 ms |
+| spread.jpg 3600×2560 | 280 ms | 124 ms（2.3×） | 163 ms | — |
+| dark.jpg | 42 ms | 25 ms | 34 ms | — |
+
+- 关掉 Neon 后明显变慢，说明运行时确实走 Neon（`jsimd_idct_islow_neon` 等已链接进二进制；
+  `__ARM_NEON__` 编译期为真，`jpeg_simd_cpu_support()` 直接返回 Neon，不读 /proc/cpuinfo）。
+- 熵解码约占单线程解码时间的 57%，这部分没有 SIMD，所以单核只快约 1.75×。
+- 与 zune-jpeg 全尺寸灰度输出相比：测试页和另外 9 个 PIL 生成的大图（基线/渐进、4:2:0/4:2:2/4:4:4/灰度、
+  奇数尺寸，`tools/gen_jpeg_fixtures.py --corpus`）最大差 1，PSNR 66–77 dB。
+- 二进制（main 同一工具链重编）1 007 180 → 1 074 156 字节（+67 KB，含 12 位有损/16 位无损解码）。
+
+`--dct-scale`（DCT 域缩小，只用 ≤5/8：6/8、7/8 的 IDCT 没有 Neon，比全尺寸解得还慢；
+page_big 在 8/7/6/5/4/3 下分别 135/190/150/134/116/110 ms）：
+
+| 文件 | 比例 | decode | crop | resample | 总计（默认 → `--dct-scale`） |
+|---|---|---|---|---|---|
+| page_big.jpg | 5/8 | 133 ms | 15 ms | 168 ms | 532 → 364 ms |
+| spread.jpg | 4/8 | 101 ms | 7 ms | 103 ms | 422 → 250 ms |
+
+省下的主要是 crop/resample；解码本身最多快约 15%。但网点区的摩尔纹会变：与全尺寸流水线
+（autocrop + tent 缩到 1272×1696）相比 PSNR 只有 23–37 dB，达不到 38 dB；用精确的面积平均先缩到
+同一尺寸再走流水线也只有 22–33 dB，所以这是两步缩放本身的问题，不是 IDCT 的问题。因此默认关闭。
+
 ### 结论与下一步
 - 输入链路和刷新调度已经够快，瓶颈在图像准备：resample（约 180 ms）和有损 WebP 解码（约 650 ms）。
 - 不闪屏的翻页可以改用 GL16 或 REAGL（约 205 ms），比 GC16（约 251 ms）快约 45 ms；残影需要肉眼确认。

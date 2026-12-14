@@ -11,6 +11,9 @@
 //!   kpw6 cls                           clear to white (GC16 flash)
 //!
 //! Pipeline opts: --dither bn|bayer|none  --filter tent|box  --gamma G  --no-crop
+//!                 --dct-scale (decode big JPEGs at the smallest M/8 <= 5/8 that still fills the screen
+//!                 after cropping: less to crop and resample, but screentone moiré comes out different,
+//!                 23-37 dB PSNR vs the full-size pipeline; an exact area pre-reduction gets 22-33 dB)
 //! Refresh opts:  --wfm NAME  --flash  --hwdither  --flash-every N  --ltr
 
 mod hal;
@@ -29,6 +32,8 @@ use img::pipeline::{self, Dither, Filter, Gray, Timings};
 
 /// Touchscreen, found by name (never by event number; never grab bd71828-pwrkey).
 const TOUCH_NAME: &str = "pt_mt";
+/// Autocrop never trims more than this (percent) from any side.
+const CROP_MAX_TRIM_PCT: usize = 12;
 
 #[derive(Clone)]
 struct Opts {
@@ -37,6 +42,7 @@ struct Opts {
     filter: Filter,
     gamma: f32,
     crop: bool,
+    dct_scale: bool,
     wfm: String,
     flash: bool,
     hw_dither: bool,
@@ -55,6 +61,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         filter: Filter::Tent,
         gamma: 1.0,
         crop: true,
+        dct_scale: false,
         wfm: "GC16".into(),
         flash: false,
         hw_dither: false,
@@ -86,6 +93,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             }
             "--gamma" => o.gamma = val(&mut it, a)?.parse().map_err(|_| "bad --gamma")?,
             "--no-crop" => o.crop = false,
+            "--dct-scale" => o.dct_scale = true,
             "--wfm" => {
                 o.wfm = val(&mut it, a)?;
                 wfm_by_name(&o.wfm).ok_or(format!("unknown waveform {}", o.wfm))?;
@@ -115,11 +123,13 @@ fn prepare(path: &str, w: usize, h: usize, o: &Opts, t: &mut Timings) -> Result<
     let mut lap = Instant::now();
     let data = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
     t.lap("read", &mut lap);
-    let mut g = img::decode::decode_gray(&data)?;
+    let max_trim_pct = if o.crop { CROP_MAX_TRIM_PCT } else { 0 };
+    let target = o.dct_scale.then_some(img::decode::Target { w, h, max_trim_pct });
+    let mut g = img::decode::decode_gray(&data, target)?;
     drop(data);
     t.lap("decode", &mut lap);
     if o.crop {
-        let r = pipeline::autocrop(&g, 235, 5, 12);
+        let r = pipeline::autocrop(&g, 235, 5, CROP_MAX_TRIM_PCT);
         if (r.w, r.h) != (g.w, g.h) {
             g = pipeline::crop(&g, r);
         }
