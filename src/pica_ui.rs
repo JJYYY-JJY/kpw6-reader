@@ -1256,7 +1256,15 @@ impl App {
         let items: Vec<Comic> = all
             .into_iter()
             .map(|c| {
-                let meta = format!("完整 {}/{} 话 · {}", c.done, c.eps, pica_cli::human_bytes(c.bytes));
+                // Still coming in, or waiting to.
+                let state = if self.dl.as_ref().is_some_and(|d| d.id == c.comic.id) {
+                    "下载中 · "
+                } else if self.dl_queue.iter().any(|q| q.0 == c.comic.id) {
+                    "排队中 · "
+                } else {
+                    ""
+                };
+                let meta = format!("{state}完整 {}/{} 话 · {}", c.done, c.eps, pica_cli::human_bytes(c.bytes));
                 Comic { id: c.comic.id, title: c.comic.title, thumb: c.comic.thumb, author: meta, ..Comic::default() }
             })
             .collect();
@@ -2165,11 +2173,13 @@ mod tests {
         std::fs::write(cdir.join("1").join("pages.tsv"), "#\n0001.jpg\tx\n").unwrap();
         std::fs::write(cdir.join("eps.tsv"), "1\t第一话\n2\t第二话\n").unwrap();
         a.stack.truncate(1);
+        // Waiting to download its other chapter: marked, and taken out of the queue when deleted.
+        a.dl_queue.push_back(("abc123".into(), vec![2]));
         a.act(Act::Cached).unwrap();
         a.render();
         check_hits(&a);
         match a.stack.last() {
-            Some(View::List(l)) => assert_eq!((l.items.len(), l.items[0].author.as_str()), (1, "完整 1/2 话 · 3 KB")),
+            Some(View::List(l)) => assert_eq!((l.items.len(), l.items[0].author.as_str()), (1, "排队中 · 完整 1/2 话 · 3 KB")),
             _ => panic!("not a list"),
         }
         a.act(Act::Delete(0)).unwrap();
@@ -2177,7 +2187,7 @@ mod tests {
         a.render();
         assert!(a.hits.iter().any(|(_, x)| *x == Act::Delete(0)));
         a.act(Act::Delete(0)).unwrap();
-        assert!(!cdir.exists());
+        assert!(!cdir.exists() && a.dl_queue.is_empty());
         assert!(matches!(a.stack.last(), Some(View::List(l)) if l.items.is_empty()));
         a.render();
         a.act(Act::Back).unwrap();
