@@ -154,6 +154,37 @@ pub enum Filter {
     Box,
     /// Tent filter of width 2×scale. Softer, suppresses screentone moiré better.
     Tent,
+    /// Catmull-Rom cubic of width 4×scale: keeps edges sharper when enlarging (small negative
+    /// lobes; results are clamped to 0..255).
+    Cubic,
+    /// Cubic when enlarging by more than 1.15×, Tent otherwise (the reader's default). Measured
+    /// by `upscale_report` against pages drawn at screen size, with the reader's sharpening:
+    /// enlarging 1.33× / 1.85×, error seen after a light blur 6.6 → 4.6 / 14.9 → 11.8; at 1.07×
+    /// and when shrinking Tent is as good or better (Cubic then over-sharpens).
+    Auto,
+}
+
+impl Filter {
+    /// The filter used to go from `src` samples to `dst`.
+    fn resolve(self, src: usize, dst: usize) -> Filter {
+        match self {
+            Filter::Auto if dst as f64 > src as f64 * 1.15 => Filter::Cubic,
+            Filter::Auto => Filter::Tent,
+            f => f,
+        }
+    }
+}
+
+/// Catmull-Rom: the cubic through the samples with slopes from their neighbours (B = 0, C = ½).
+fn catmull_rom(x: f64) -> f64 {
+    let x = x.abs();
+    if x < 1.0 {
+        1.5 * x * x * x - 2.5 * x * x + 1.0
+    } else if x < 2.0 {
+        -0.5 * x * x * x + 2.5 * x * x - 4.0 * x + 2.0
+    } else {
+        0.0
+    }
 }
 
 const WSHIFT: u32 = 14;
@@ -168,10 +199,13 @@ struct Taps {
 }
 
 fn taps(src: usize, dst: usize, filter: Filter) -> Taps {
+    let filter = filter.resolve(src, dst);
     let scale = src as f64 / dst as f64;
     let support = match filter {
         Filter::Box => 0.5 * scale.max(1.0),
         Filter::Tent => scale.max(1.0),
+        Filter::Cubic => 2.0 * scale.max(1.0),
+        Filter::Auto => unreachable!("resolved above"),
     };
     let fscale = scale.max(1.0);
     let mut t = Taps { start: vec![], len: vec![], w: vec![], off: vec![] };
@@ -187,6 +221,8 @@ fn taps(src: usize, dst: usize, filter: Filter) -> Taps {
                 // Overlap of source pixel [s, s+1) with [center-support, center+support).
                 Filter::Box => ((s as f64 + 1.0).min(center + support) - (s as f64).max(center - support)).max(0.0),
                 Filter::Tent => (1.0 - ((s as f64 + 0.5 - center) / fscale).abs()).max(0.0),
+                Filter::Cubic => catmull_rom((s as f64 + 0.5 - center) / fscale),
+                Filter::Auto => unreachable!("resolved above"),
             };
             tmp.push(v);
             sum += v;
@@ -229,7 +265,7 @@ fn fixed_taps(t: &Taps, src: usize, n: usize) -> Option<FixedTaps> {
         let s2 = s.min(src - n);
         f.start.push(s2 as u32);
         for k in 0..len {
-            // Weights are ≤ 2^14 and non-negative, so they fit i16.
+            // Weights are within ±2^14 (cubic lobes are small), so they fit i16.
             f.w[i * n + (s - s2) + k] = t.w[off + k] as i16;
         }
     }
@@ -684,6 +720,8 @@ pub fn selftest() -> Result<String, String> {
         (2700, 3840, 1193, 1696),
         (3600, 2560, 1272, 904),
         (600, 800, 1272, 1696),
+        (640, 924, 1174, 1696),
+        (853, 1280, 1130, 1696),
         (1272, 1696, 1272, 1696),
         (37, 53, 11, 13),
         (5000, 300, 1272, 76),
@@ -695,7 +733,7 @@ pub fn selftest() -> Result<String, String> {
             if r.w == 0 || r.h == 0 {
                 continue;
             }
-            for f in [Filter::Box, Filter::Tent] {
+            for f in [Filter::Box, Filter::Tent, Filter::Cubic, Filter::Auto] {
                 let (dw, dh) = (dw.min(r.w * 4), dh.min(r.h * 4));
                 let t0 = Instant::now();
                 let a = resample_rect(&g, r, dw, dh, f);
@@ -910,7 +948,7 @@ mod tests {
         ];
         for (i, &(sw, sh, dw, dh)) in cases.iter().enumerate() {
             let g = test_image(sw, sh, i as u32);
-            for f in [Filter::Box, Filter::Tent] {
+            for f in [Filter::Box, Filter::Tent, Filter::Cubic, Filter::Auto] {
                 let a = resample(&g, dw, dh, f);
                 let b = reference::resample(&g, dw, dh, f);
                 assert!(a.px == b.px, "{sw}x{sh}->{dw}x{dh} {f:?}");
@@ -923,7 +961,7 @@ mod tests {
         let g = test_image(1000, 1400, 7);
         for r in [Rect { x: 60, y: 90, w: 880, h: 1220 }, Rect { x: 0, y: 0, w: 1000, h: 1400 }, Rect { x: 999, y: 0, w: 1, h: 1400 }] {
             let (dw, dh) = fit(r.w, r.h, 1272, 1696);
-            for f in [Filter::Box, Filter::Tent] {
+            for f in [Filter::Box, Filter::Tent, Filter::Cubic, Filter::Auto] {
                 let a = resample_rect(&g, r, dw, dh, f);
                 let b = reference::resample(&reference::crop(&g, r), dw, dh, f);
                 assert!(a.px == b.px, "{r:?} {f:?}");
@@ -1015,14 +1053,16 @@ mod tests {
     #[test]
     fn resample_flat_stays_flat_and_sizes_match() {
         let g = Gray::new(1800, 2560, 100);
-        for f in [Filter::Box, Filter::Tent] {
+        for f in [Filter::Box, Filter::Tent, Filter::Cubic, Filter::Auto] {
             let (w, h) = fit(g.w, g.h, 1264, 1680);
             let r = resample(&g, w, h, f);
             assert_eq!((r.w, r.h), (w, h));
             assert!(r.px.iter().all(|&v| v == 100), "{f:?}");
         }
-        let up = resample(&Gray::new(600, 800, 7), 1264, 1680, Filter::Tent);
-        assert!(up.px.iter().all(|&v| v == 7));
+        for f in [Filter::Tent, Filter::Cubic] {
+            let up = resample(&Gray::new(600, 800, 7), 1264, 1680, f);
+            assert!(up.px.iter().all(|&v| v == 7), "{f:?}");
+        }
     }
 
     #[test]
@@ -1167,6 +1207,43 @@ mod tests {
     /// What the eye sees of each dither: RMS of the quantization error after a small blur
     /// (binomial 5x5 ≈ σ 1 px; at 300 ppi and reading distance the eye blurs about that much).
     /// Run with
+    /// How close enlarging a small page comes to the page drawn at screen size:
+    /// `cargo test --release upscale_report -- --ignored --nocapture` after gen_testpages.py.
+    /// A high-resolution page box-filtered to screen size is the truth; the same page made
+    /// smaller by `1/k` (a low-resolution source) is enlarged back with each filter, with and
+    /// without the reader's sharpening, and compared (RMS, and RMS of the error blurred like the
+    /// eye at reading distance).
+    #[test]
+    #[ignore]
+    fn upscale_report() {
+        let gen = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/generated/");
+        for name in ["page_big.jpg", "page_tall.jpg"] {
+            let Ok(data) = std::fs::read(format!("{gen}{name}")) else { continue };
+            let g = crate::img::decode::decode_gray_with(&data, crate::img::decode::WebpDecoder::Libwebp, true).unwrap();
+            let (dw, dh) = fit(g.w, g.h, 1272, 1696);
+            let truth = resample(&g, dw, dh, Filter::Box);
+            for k in [0.5, 0.94, 1.07, 1.33, 1.85] {
+                let small = resample(&g, (dw as f64 / k) as usize, (dh as f64 / k) as usize, Filter::Box);
+                for f in [Filter::Box, Filter::Tent, Filter::Cubic, Filter::Auto] {
+                    for sh in [0.0, 0.5, 1.0] {
+                        let mut up = resample(&small, dw, dh, f);
+                        sharpen(&mut up, sh);
+                        let e: Vec<i32> = up.px.iter().zip(&truth.px).map(|(&a, &b)| a as i32 - b as i32).collect();
+                        let rms = |v: &[i32]| (v.iter().map(|&x| (x * x) as f64).sum::<f64>() / v.len() as f64).sqrt();
+                        let mut be = vec![0i32; e.len()];
+                        for y in 1..dh - 1 {
+                            for x in 1..dw - 1 {
+                                let at = |dx: isize, dy: isize| e[(y as isize + dy) as usize * dw + (x as isize + dx) as usize];
+                                be[y * dw + x] = (4 * at(0, 0) + 2 * (at(-1, 0) + at(1, 0) + at(0, -1) + at(0, 1)) + at(-1, -1) + at(1, -1) + at(-1, 1) + at(1, 1)) / 16;
+                            }
+                        }
+                        println!("{name:14} x{k:<4} {f:6?} sharpen {sh:3.1}: rms {:5.2}  seen {:5.2}", rms(&e), rms(&be));
+                    }
+                }
+            }
+        }
+    }
+
     /// `cargo test --release dither_report -- --ignored --nocapture` after gen_testpages.py.
     #[test]
     #[ignore]

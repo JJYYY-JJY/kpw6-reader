@@ -28,7 +28,8 @@
 //! FILE may be an image (JPEG/WebP/PNG), a directory of images, or a .cbz/.zip archive; directory
 //! and archive pages are read in natural order (p2 before p10).
 //!
-//! Pipeline opts: --dither fs|bn|bayer|none  --filter tent|box  --gamma G  --no-crop  --no-split
+//! Pipeline opts: --dither fs|bn|bayer|none  --filter auto|tent|box|cubic (auto: cubic when
+//!                enlarging over 1.15×, else tent)  --gamma G  --no-crop  --no-split
 //!                --no-strip (long strips are otherwise cut into screens at the screen's width)
 //!                --no-levels (keep a scan's gray paper/ink)  --sharpen A (default 0.5, 0 = off)
 //!                --luma (colour pages as plain luma, not contrast-keeping gray)
@@ -113,7 +114,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         files: vec![],
         pages: vec![],
         dither: Dither::Fs,
-        filter: Filter::Tent,
+        filter: Filter::Auto,
         gamma: 1.0,
         levels: true,
         sharpen: 0.5,
@@ -154,8 +155,10 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             }
             "--filter" => {
                 o.filter = match val(&mut it, a)?.as_str() {
+                    "auto" => Filter::Auto,
                     "tent" => Filter::Tent,
                     "box" => Filter::Box,
+                    "cubic" => Filter::Cubic,
                     v => return Err(format!("unknown filter {v}")),
                 }
             }
