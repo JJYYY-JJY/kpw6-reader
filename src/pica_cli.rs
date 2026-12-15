@@ -37,6 +37,7 @@ kpw6 pica cat 分类名 [--page N] [--sort …]   某个分类的漫画
 kpw6 pica tag 标签 [--page N] [--sort …]     某个标签的漫画
 kpw6 pica author 作者 [--page N] [--sort …]  某个作者的漫画
 kpw6 pica info 漫画               详情和章节列表
+kpw6 pica comments 漫画 [--page N]  评论（每页 20 条，第 1 页先列置顶的）
 kpw6 pica read 漫画 [话] [阅读器选项]   在线阅读（默认上次读到的那话，没有就第 1 话）；
                                   要接管屏幕：sh /mnt/us/kpw6/kpw6-run.sh /mnt/us/kpw6/kpw6 pica read ...
 kpw6 pica sim 漫画 [话] [sim 选项]     同上，但不画屏（测试下载和预取）
@@ -88,6 +89,16 @@ pub fn main(args: &[String]) -> Result<(), String> {
         "ui" => crate::pica_ui::run(&dir, rest),
         "shot" => crate::pica_ui::shot(&dir, rest),
         "info" => info(&dir, rest),
+        "comments" => {
+            let (page, _, words) = page_opt(rest)?;
+            let id = resolve_comic(&dir, words.first().ok_or("用法：kpw6 pica comments 漫画 [--page N]")?)?;
+            let c = client(&dir, true)?.comments(&id, page)?;
+            for m in &c.items {
+                println!("{}{} Lv.{} {} ♥{}：{}", if m.top { "[置顶] " } else { "" }, m.user, m.level, m.date, m.likes, m.content.replace('\n', " / "));
+            }
+            println!("第 {}/{} 页，共 {} 条（这页 {} 条）", c.page, c.pages, c.total, c.items.len());
+            Ok(())
+        }
         "cats" => {
             for (i, c) in client(&dir, true)?.categories()?.iter().enumerate() {
                 println!("{:3}. {c}", i + 1);

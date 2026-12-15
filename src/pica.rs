@@ -156,6 +156,29 @@ pub struct Listing {
     pub total: u64,
 }
 
+/// A comment on a comic.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Comment {
+    pub id: String,
+    pub user: String,
+    pub level: u64,
+    pub content: String,
+    /// "2026-11-03" (the day of `created_at`).
+    pub date: String,
+    pub likes: u64,
+    pub replies: u64,
+    /// Pinned by the uploader.
+    pub top: bool,
+}
+
+/// One page of a comic's comments.
+pub struct Comments {
+    pub items: Vec<Comment>,
+    pub page: u64,
+    pub pages: u64,
+    pub total: u64,
+}
+
 /// A chapter. `order` is what the pages endpoint takes: 1 for the oldest chapter.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Ep {
@@ -233,6 +256,36 @@ pub fn listing_from(data: &Value) -> Result<Listing> {
     }
     let docs = c.get("docs").and_then(Value::as_array).ok_or_else(|| other("响应里没有 comics.docs"))?;
     Ok(Listing { comics: docs.iter().map(comic_from).collect(), page: n(c, "page"), pages: n(c, "pages"), total: n(c, "total") })
+}
+
+/// One `comments?page=` response, newest first; on the first page the pinned ones go first
+/// (and are not repeated). Hidden ones are left out.
+pub fn comments_from(data: &Value) -> Result<Comments> {
+    let c = data.get("comments").ok_or_else(|| other("响应里没有 comments"))?;
+    let docs = c.get("docs").and_then(Value::as_array).ok_or_else(|| other("响应里没有 comments.docs"))?;
+    let page = n(c, "page").max(1);
+    let one = |d: &Value, top: bool| {
+        let u = d.get("_user").unwrap_or(&Value::Null);
+        Comment {
+            id: s(d, "_id"),
+            user: s(u, "name"),
+            level: n(u, "level"),
+            content: s(d, "content").trim().to_string(),
+            date: s(d, "created_at").chars().take(10).collect(),
+            likes: n(d, "likesCount"),
+            replies: n(d, "commentsCount"),
+            top: top || d.get("isTop").and_then(Value::as_bool) == Some(true),
+        }
+    };
+    let pinned = if page == 1 { data.get("topComments").and_then(Value::as_array).cloned().unwrap_or_default() } else { Vec::new() };
+    let mut items: Vec<Comment> = pinned.iter().map(|d| one(d, true)).collect();
+    for d in docs.iter().filter(|d| d.get("hide").and_then(Value::as_bool) != Some(true)) {
+        let c = one(d, false);
+        if !items.iter().any(|t| !t.id.is_empty() && t.id == c.id) {
+            items.push(c);
+        }
+    }
+    Ok(Comments { items, page, pages: n(c, "pages").max(1), total: n(c, "total") })
 }
 
 /// Chapters of one `eps?page=` response. The server lists them newest first, `limit` per page,
@@ -499,6 +552,10 @@ impl Client {
     }
 
     /// All chapters, oldest first.
+    pub fn comments(&self, id: &str, page: u64) -> Result<Comments> {
+        comments_from(&self.call("GET", &format!("comics/{id}/comments?page={page}"), None)?)
+    }
+
     pub fn eps(&self, id: &str) -> Result<Vec<Ep>> {
         check_id(id)?;
         let mut all = Vec::new();
@@ -633,6 +690,28 @@ pub fn parse_reply(status: u16, body: &[u8]) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn comments_pinned_first_hidden_left_out() {
+        let user = |name: &str| serde_json::json!({"name": name, "level": 3});
+        let data = serde_json::json!({
+            "comments": {"docs": [
+                {"_id": "b", "content": " 第二条 \n", "_user": user("乙"), "created_at": "2026-11-03T08:30:00.000Z", "likesCount": 4, "commentsCount": 1},
+                {"_id": "h", "content": "藏起来的", "_user": user("丙"), "hide": true},
+                {"_id": "a", "content": "置顶的", "_user": user("甲"), "isTop": true},
+            ], "page": "1", "pages": 2, "total": 23},
+            "topComments": [{"_id": "a", "content": "置顶的", "_user": user("甲")}],
+        });
+        let c = comments_from(&data).unwrap();
+        assert_eq!((c.page, c.pages, c.total), (1, 2, 23));
+        assert_eq!(c.items.iter().map(|c| (c.id.as_str(), c.top)).collect::<Vec<_>>(), [("a", true), ("b", false)]);
+        assert_eq!((c.items[1].content.as_str(), c.items[1].date.as_str(), c.items[1].user.as_str(), c.items[1].level, c.items[1].likes, c.items[1].replies), ("第二条", "2026-11-03", "乙", 3, 4, 1));
+        // Later pages: no pinned ones.
+        let mut later = data.clone();
+        later["comments"]["page"] = serde_json::json!(2);
+        assert_eq!(comments_from(&later).unwrap().items.len(), 2);
+        assert!(comments_from(&serde_json::json!({})).is_err());
+    }
 
     #[test]
     fn signature_matches_reference() {

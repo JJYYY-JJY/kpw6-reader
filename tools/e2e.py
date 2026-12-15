@@ -250,6 +250,23 @@ def main():
             app.tap_act("Open(6)", "comic")
             time.sleep(1)
             app.shot("comic")
+            # Comments (comic 7: 27, one hidden, the oldest pinned and so on the first page too; two
+            # server pages): a screen at a time to the end, the second page loaded on the way; then
+            # back to the comic.
+            at = app.mark()
+            app.tap_act("Comments", "comments")
+            app.wait(r"^comments c0+7 page 1/2 \(21 of 27\)$", after=at)
+            app.shot("comments")
+            for k in range(20):
+                if "Next" not in app.hits():
+                    break
+                app.tap_act("Next", "comments")
+            else:
+                raise Fail("comments never end")
+            app.wait(r"^comments c0+7 page 2/2 \(5 more\)$", after=at)
+            app.shot("comments-end")
+            app.tap_act("Prev", "comments")
+            app.tap_act("Back", "comic")
 
         def comic_extras():
             # Favourite on, then off again (the fake server keeps the state).

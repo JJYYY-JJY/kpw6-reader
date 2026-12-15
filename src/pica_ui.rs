@@ -38,6 +38,8 @@ const T_HEAD: f32 = 50.0;
 const T_BTN: f32 = 46.0;
 const T_TITLE: f32 = 42.0;
 const T_META: f32 = 32.0;
+/// Running text (comments).
+const T_BODY: f32 = 38.0;
 const EPS_COLS: usize = 3;
 const EPS_ROW: usize = 116;
 
@@ -90,6 +92,8 @@ enum Act {
     CandPage(bool),
     /// Delete the cache of item i of the 已下载 listing (the second tap on the same row).
     Delete(usize),
+    /// The comments on the comic on top.
+    Comments,
 }
 
 #[derive(Clone, Debug)]
@@ -138,6 +142,23 @@ struct ComicView {
     fav: Option<bool>,
     /// Chapters fully in the cache.
     done: HashSet<u64>,
+    /// How many comments it has (as the details say).
+    comments: u64,
+}
+
+/// A comic's comments, a screen at a time (as many as fit: they differ in length).
+struct CommentsView {
+    id: String,
+    items: Vec<pica::Comment>,
+    /// Server pages loaded, of how many; comments in all.
+    page: u64,
+    pages: u64,
+    total: u64,
+    /// Where each screen seen so far starts, and the one on screen.
+    starts: Vec<usize>,
+    screen: usize,
+    /// Where the screen on show ends (set when drawn).
+    end: usize,
 }
 
 struct SearchView {
@@ -158,6 +179,7 @@ enum View {
     List(ListView),
     Cats { names: Vec<String>, screen: usize },
     Comic(ComicView),
+    Comments(CommentsView),
     Settings,
     Calib,
     Message(String),
@@ -420,18 +442,7 @@ impl App {
 
     /// Wrapped text (paragraphs split at '\n'); returns the height used.
     fn para(&mut self, x: usize, y: usize, size: f32, color: u8, s: &str, max_w: usize, max_lines: usize) -> usize {
-        let mut lines = Vec::new();
-        for p in s.split('\n') {
-            let left = max_lines.saturating_sub(lines.len());
-            if left == 0 {
-                break;
-            }
-            if p.trim().is_empty() {
-                lines.push(String::new());
-            } else {
-                lines.extend(self.fonts.wrap(size, p, max_w, left));
-            }
-        }
+        let lines = self.wrap_para(size, s, max_w, max_lines);
         let lh = self.line_h(size);
         for (i, l) in lines.iter().enumerate() {
             let clip = Rect::new(x, 0, max_w, self.canvas.h);
@@ -511,13 +522,17 @@ impl App {
     }
 
     fn footer(&mut self, screen: usize, screens: usize) {
+        self.footer_with(screen > 0, screen + 1 < screens, &format!("{} / {}", screen + 1, screens.max(1)));
+    }
+
+    /// 上一页 / `label` / 下一页.
+    fn footer_with(&mut self, has_prev: bool, has_next: bool, label: &str) {
         let (w, h) = (self.w(), self.h());
         let y = h - FOOT;
         ui::fill(&mut self.canvas, Rect::new(0, y, w, 3), BLACK);
         let third = w / 3;
         let prev = Rect::new(0, y + 3, third, FOOT - 3);
         let next = Rect::new(w - third, y + 3, third, FOOT - 3);
-        let (has_prev, has_next) = (screen > 0, screen + 1 < screens);
         self.centered(prev, T_BTN, if has_prev { BLACK } else { LIGHT }, "上一页");
         self.centered(next, T_BTN, if has_next { BLACK } else { LIGHT }, "下一页");
         if has_prev {
@@ -526,7 +541,7 @@ impl App {
         if has_next {
             self.hits.push((next, Act::Next));
         }
-        self.centered(Rect::new(third, y + 3, third, FOOT - 3), T_META, GRAY, &format!("{} / {}", screen + 1, screens.max(1)));
+        self.centered(Rect::new(third, y + 3, third, FOOT - 3), T_META, GRAY, label);
     }
 
     fn cover(&mut self, id: &str, url: &str, r: Rect) {
@@ -550,8 +565,9 @@ impl App {
         self.slots.clear();
         self.covers.drop_queue();
         self.canvas.px.fill(WHITE);
-        let v = self.stack.pop().unwrap_or(View::Home);
-        match &v {
+        let mut v = self.stack.pop().unwrap_or(View::Home);
+        match &mut v {
+            View::Comments(c) => self.render_comments(c),
             View::Home => self.render_home(),
             View::List(l) => self.render_list(l),
             View::Cats { names, screen } => self.render_cats(names, *screen),
@@ -989,10 +1005,92 @@ impl App {
         self.footer(screen, names.len().div_ceil(per));
     }
 
+    fn render_comments(&mut self, v: &mut CommentsView) {
+        let (w, h) = (self.w(), self.h());
+        self.header("评论", Some("返回"), &format!("共 {} 条", v.total));
+        let (lh, mh) = (self.line_h(T_BODY), self.line_h(T_META));
+        let bottom = h - FOOT - 10;
+        let tw = w - 2 * PAD;
+        let mut y = HEAD + 24;
+        let mut i = v.starts[v.screen];
+        if v.items.is_empty() {
+            self.para(PAD, HEAD + 80, T_BTN, GRAY, "还没有评论。", tw, 2);
+        }
+        while let Some(c) = v.items.get(i) {
+            let room = bottom.saturating_sub(y + mh + 8) / lh;
+            let mut lines = self.wrap_para(T_BODY, &c.content, tw, room.max(1));
+            let all = self.wrap_para(T_BODY, &c.content, tw, room + 1).len();
+            // Does not fit: on the next screen, unless it is first here (then cut short).
+            if (all > room || room == 0) && i > v.starts[v.screen] {
+                break;
+            }
+            if all > room {
+                lines.truncate(room.max(1));
+                if let Some(l) = lines.last_mut() {
+                    l.push('…');
+                }
+            }
+            let mut meta = vec![if c.user.is_empty() { "匿名".to_string() } else { c.user.clone() }];
+            if c.level > 0 {
+                meta.push(format!("Lv.{}", c.level));
+            }
+            if !c.date.is_empty() {
+                meta.push(c.date.clone());
+            }
+            if c.likes > 0 {
+                meta.push(format!("♥{}", c.likes));
+            }
+            if c.replies > 0 {
+                meta.push(format!("{} 条回复", c.replies));
+            }
+            let meta = format!("{}{}", if c.top { "置顶 · " } else { "" }, meta.join(" · "));
+            self.text(PAD, y, T_META, GRAY, &meta, tw);
+            y += mh + 8;
+            for l in &lines {
+                let clip = Rect::new(PAD, 0, tw, self.canvas.h);
+                self.fonts.draw(&mut self.canvas, PAD, y, T_BODY, BLACK, l, clip);
+                y += lh;
+            }
+            y += 18;
+            ui::fill(&mut self.canvas, Rect::new(PAD, y, tw, 1), LIGHT);
+            y += 22;
+            i += 1;
+        }
+        v.end = i;
+        let more = v.end < v.items.len() || v.page < v.pages;
+        let label = if v.items.is_empty() { String::new() } else { format!("第 {}–{} 条", v.starts[v.screen] + 1, v.end) };
+        self.footer_with(v.screen > 0, more, &label);
+    }
+
+    /// The lines `s` wraps to (paragraphs at '\n'), at most `max_lines`.
+    fn wrap_para(&self, size: f32, s: &str, max_w: usize, max_lines: usize) -> Vec<String> {
+        let mut lines = Vec::new();
+        for p in s.split('\n') {
+            let left = max_lines.saturating_sub(lines.len());
+            if left == 0 {
+                break;
+            }
+            if p.trim().is_empty() {
+                lines.push(String::new());
+            } else {
+                lines.extend(self.fonts.wrap(size, p, max_w, left));
+            }
+        }
+        lines
+    }
+
     fn render_comic(&mut self, v: &ComicView) {
         let w = self.w();
         let c = &v.comic;
-        self.header("详情", Some("返回"), if v.offline { "离线（用的是缓存）" } else { "" });
+        let right = if v.offline { "离线（用的是缓存）".to_string() } else if v.comments > 0 { format!("评论 {}", v.comments) } else { "评论".to_string() };
+        self.header("详情", Some("返回"), &right);
+        // Comments (online): a chip on the right of the header.
+        if !v.offline {
+            let rw = self.fonts.width(T_META, &right).min(w / 3);
+            let r = Rect::new(w - PAD - rw - 20, 28, rw + 40, HEAD - 56);
+            ui::frame(&mut self.canvas, r, 2, GRAY);
+            self.hits.push((Rect::new(r.x, 0, w - r.x, HEAD - 4), Act::Comments));
+        }
         let cr = Rect::new(PAD, HEAD + 30, BIG_COVER.0, BIG_COVER.1);
         self.cover(&c.id, &c.thumb, cr);
         let tx = cr.x + cr.w + 36;
@@ -1086,6 +1184,7 @@ impl App {
             Some(View::List(_)) => "list",
             Some(View::Cats { .. }) => "cats",
             Some(View::Comic(_)) => "comic",
+            Some(View::Comments(_)) => "comments",
             Some(View::Settings) => "settings",
             Some(View::Calib) => "calib",
             Some(View::Search(_)) => "search",
@@ -1448,7 +1547,8 @@ impl App {
         let desc = raw.get("description").and_then(|d| d.as_str()).unwrap_or_default().trim().to_string();
         let fav = if offline { None } else { comic.fav };
         let done = pica_cli::complete_eps(&self.dir, id);
-        let mut v = ComicView { comic, desc, eps, screen: 0, offline, fav, done };
+        let comments = ["totalComments", "commentsCount"].iter().find_map(|k| raw.get(*k).and_then(|n| n.as_u64())).unwrap_or(0);
+        let mut v = ComicView { comic, desc, eps, screen: 0, offline, fav, done, comments };
         self.focus_last(&mut v);
         self.stack.push(View::Comic(v));
         Ok(())
@@ -1521,6 +1621,14 @@ impl App {
             }
             Act::Calib => {
                 self.stack.push(View::Calib);
+                Ok(Flow::Redraw(true))
+            }
+            Act::Comments => {
+                let id = self.top_comic()?.id.clone();
+                self.busy("正在加载评论…");
+                let c = self.api()?.comments(&id, 1).map_err(err)?;
+                println!("comments {id} page 1/{} ({} of {})", c.pages, c.items.len(), c.total);
+                self.stack.push(View::Comments(CommentsView { id, items: c.items, page: 1, pages: c.pages, total: c.total, starts: vec![0], screen: 0, end: 0 }));
                 Ok(Flow::Redraw(true))
             }
             Act::ToggleFav => {
@@ -1772,6 +1880,37 @@ impl App {
     fn turn(&mut self, fwd: bool) -> Result<(), String> {
         let (rows, cats, eps) = (self.rows_per_screen(), self.cats_per_screen(), self.eps_per_screen());
         let step = |s: usize, n: usize| if fwd { (s + 1).min(n.saturating_sub(1)) } else { s.saturating_sub(1) };
+        // Comments: the next screen starts where this one ended (the server's next page first,
+        // when this one ran out).
+        if let Some(View::Comments(v)) = self.stack.last() {
+            if !fwd {
+                if let Some(View::Comments(v)) = self.stack.last_mut() {
+                    v.screen = v.screen.saturating_sub(1);
+                }
+                return Ok(());
+            }
+            if v.end >= v.items.len() && v.page < v.pages {
+                let (id, page) = (v.id.clone(), v.page + 1);
+                self.busy("正在加载评论…");
+                let got = self.api()?.comments(&id, page).map_err(err)?;
+                if let Some(View::Comments(v)) = self.stack.last_mut() {
+                    // (The pinned ones came with the first page.)
+                    let seen: HashSet<String> = v.items.iter().map(|c| c.id.clone()).collect();
+                    let before = v.items.len();
+                    v.items.extend(got.items.into_iter().filter(|c| c.id.is_empty() || !seen.contains(&c.id)));
+                    (v.page, v.pages) = (got.page.max(page), got.pages.max(page));
+                    println!("comments {id} page {page}/{} ({} more)", v.pages, v.items.len() - before);
+                }
+            }
+            if let Some(View::Comments(v)) = self.stack.last_mut() {
+                if v.end < v.items.len() && v.end > v.starts[v.screen] {
+                    v.starts.truncate(v.screen + 1);
+                    v.starts.push(v.end);
+                    v.screen += 1;
+                }
+            }
+            return Ok(());
+        }
         // A server-paged list may need its next page first.
         let more = match self.stack.last() {
             Some(View::List(l)) if fwd && (l.screen + 2) * rows > l.items.len() && l.server_page < l.server_pages => Some((l.src.clone(), l.server_page + 1, l.sort)),
@@ -2193,11 +2332,47 @@ mod tests {
         assert_eq!(a.hits.iter().filter(|(_, x)| matches!(x, Act::Cat(_))).count(), a.cats_per_screen());
         a.stack.pop();
         let eps: Vec<Ep> = (1..=30).map(|o| Ep { order: o, title: format!("第{o}話") }).collect();
-        let done = [1, 3].into_iter().collect();
-        a.stack.push(View::Comic(ComicView { comic: comic(7), desc: "简介 ".repeat(80), eps, screen: 0, offline: true, fav: Some(true), done }));
+        let done: HashSet<u64> = [1, 3].into_iter().collect();
+        a.stack.push(View::Comic(ComicView { comic: comic(7), desc: "简介 ".repeat(80), eps: eps.clone(), screen: 0, offline: true, fav: Some(true), done: done.clone(), comments: 12 }));
         a.render();
         check_hits(&a);
         assert!(a.hits.iter().any(|(_, x)| *x == Act::Read(1)));
+        assert!(!a.hits.iter().any(|(_, x)| *x == Act::Comments), "offline: no comments");
+        // Online: a 评论 chip, which needs a login here.
+        a.stack.push(View::Comic(ComicView { comic: comic(7), desc: String::new(), eps: eps.clone(), screen: 0, offline: false, fav: Some(true), done, comments: 12 }));
+        a.render();
+        check_hits(&a);
+        assert!(a.hits.iter().any(|(_, x)| *x == Act::Comments));
+        assert!(a.act(Act::Comments).err().unwrap().contains("pica login"));
+        // Comments: as many to a screen as fit, the next screen from where it ended, and back.
+        let says = |k: usize| ["短。".to_string(), "很长的评论，".repeat(20 + k % 7), "两段。\n第二段。".to_string()][k % 3].clone();
+        let items: Vec<pica::Comment> = (0..30)
+            .map(|k| pica::Comment { id: format!("m{k}"), user: format!("读者{k}"), level: 3, content: says(k), date: "2026-11-03".into(), likes: k as u64, replies: 1, top: k == 0 })
+            .collect();
+        a.stack.push(View::Comments(CommentsView { id: comic(7).id, items, page: 1, pages: 1, total: 30, starts: vec![0], screen: 0, end: 0 }));
+        let mut seen = 0;
+        for k in 0..30 {
+            a.render();
+            check_hits(&a);
+            let Some(View::Comments(v)) = a.stack.last() else { panic!() };
+            assert!(v.end > v.starts[v.screen], "screen {k} shows something");
+            assert_eq!(v.starts[v.screen], seen, "each comment once, in order");
+            seen = v.end;
+            if v.end == 30 {
+                assert!(!a.hits.iter().any(|(_, x)| *x == Act::Next));
+                break;
+            }
+            a.act(Act::Next).unwrap();
+        }
+        assert_eq!(seen, 30);
+        a.act(Act::Prev).unwrap();
+        a.render();
+        assert!(matches!(a.stack.last(), Some(View::Comments(v)) if v.screen + 2 == v.starts.len()));
+        // A comment longer than a screen is cut short rather than skipped.
+        a.stack.push(View::Comments(CommentsView { id: comic(7).id, items: vec![pica::Comment { content: "长".repeat(5000), ..pica::Comment::default() }], page: 1, pages: 1, total: 1, starts: vec![0], screen: 0, end: 0 }));
+        a.render();
+        assert!(matches!(a.stack.last(), Some(View::Comments(v)) if v.end == 1));
+        a.stack.truncate(a.stack.len() - 3);
         a.turn(true).unwrap();
         a.render();
         check_hits(&a);

@@ -49,7 +49,32 @@ def comic(n, base):
         "thumb": {"fileServer": base, "path": f"tobeimg/sig/rs:fill:300:400:0/g:sm/{b64}.jpg", "originalName": "cover.jpg"},
         "likesCount": 100 * n,
         "totalLikes": 100 * n,
+        "totalComments": comments_total(n),
         "description": f"这是第 {n} 号测试漫画的简介。页面是程序生成的测试图，用来在 Kindle 上测试阅读器。" * 2,
+    }
+
+
+def comments_total(n):
+    # Comic 7: two pages of comments (and one pinned); the others a few, comic 2 none.
+    return {7: 27, 2: 0}.get(n, n % 4 + 1)
+
+
+def comment(n, k):
+    """Comment k (1 = oldest) on comic n: short and long ones, one in two paragraphs."""
+    text = [
+        f"第 {k} 条评论。",
+        f"第 {k} 条评论：这一话的分镜很好看，" + "字很多，用来测试换行。" * 6,
+        f"第 {k} 条评论，两段。\n第二段在这里。",
+    ][k % 3]
+    return {
+        "_id": f"m{n:02d}{k:04d}",
+        "content": text,
+        "_user": {"name": f"读者{k}", "level": k % 9 + 1},
+        "created_at": f"2026-11-{k % 28 + 1:02d}T08:30:00.000Z",
+        "likesCount": k * 3 % 17,
+        "commentsCount": k % 4,
+        "isTop": False,
+        "hide": k == 5,
     }
 
 
@@ -195,6 +220,14 @@ class Handler(BaseHTTPRequestHandler):
             c = comic(n, self.base)
             if len(parts) == 2:
                 return self.ok({"comic": dict(c, isFavourite=c["_id"] in FAVS)})
+            if parts[2:] == ["comments"]:
+                # Newest first, 20 a page (page as a string, as the real server sends it); the
+                # pinned one comes separately (and in the list too).
+                docs = [comment(n, k) for k in range(comments_total(n), 0, -1)]
+                listing = paged(docs, page, 20)
+                listing["page"] = str(listing["page"])
+                top = [dict(comment(n, 1), isTop=True, content="置顶：请友善评论。")] if docs and page == 1 else []
+                return self.ok({"comments": listing, "topComments": top})
             if parts[2:] == ["eps"]:
                 total = c["epsCount"]
                 # Newest first, as the real server lists them.
