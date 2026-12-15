@@ -333,6 +333,14 @@ impl App {
         let (w, h) = d.as_ref().map_or((1272, 1696), |d| (d.w(), d.h()));
         let api = pica_cli::client(dir, false)?;
         let fetch: Arc<dyn Fetch> = Arc::new(Images(pica_cli::client(dir, false)?));
+        // The cover thumbnails on disk kept within bounds (in the background: it reads them all).
+        let covers_dir = dir.join("cache").join("covers");
+        std::thread::spawn(move || {
+            let (n, freed) = pica_cli::trim_dir(&covers_dir, pica_cli::COVERS_MAX, pica_cli::COVERS_TO);
+            if n > 0 {
+                println!("covers trimmed: {n} files, {}", pica_cli::human_bytes(freed));
+            }
+        });
         // Account name for the home screen, fetched while the first screen is up.
         let profile_rx = api.logged_in().then(|| {
             let (tx, rx) = mpsc::channel();

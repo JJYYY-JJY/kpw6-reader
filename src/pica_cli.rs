@@ -543,6 +543,38 @@ pub(crate) fn dir_bytes(p: &Path) -> u64 {
         .sum()
 }
 
+/// Keep the files directly in `dir` under `max` bytes: past it, delete the oldest (by
+/// modification time) until `to` bytes are left. Files deleted and bytes freed.
+pub(crate) fn trim_dir(dir: &Path, max: u64, to: u64) -> (usize, u64) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return (0, 0) };
+    let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = rd
+        .flatten()
+        .filter_map(|e| {
+            let m = e.metadata().ok().filter(|m| m.is_file())?;
+            Some((m.modified().ok()?, m.len(), e.path()))
+        })
+        .collect();
+    let mut total: u64 = files.iter().map(|f| f.1).sum();
+    if total <= max {
+        return (0, 0);
+    }
+    files.sort();
+    let (mut n, mut freed) = (0, 0);
+    for (_, len, path) in files {
+        if total <= to {
+            break;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            (total, n, freed) = (total - len, n + 1, freed + len);
+        }
+    }
+    (n, freed)
+}
+
+/// The cover thumbnails kept on disk: at most 48 MB (about 1500 covers), trimmed to 32 MB.
+pub(crate) const COVERS_MAX: u64 = 48 << 20;
+pub(crate) const COVERS_TO: u64 = 32 << 20;
+
 /// A comic with something in the cache.
 pub(crate) struct Cached {
     /// From the saved details (comic.json); just the id when there are none.
@@ -617,7 +649,8 @@ fn cache_cmd(dir: &Path, rest: &[String]) -> Result<(), String> {
     }
     let total: u64 = all.iter().map(|c| c.bytes).sum();
     let free = free_bytes(dir).map(human_bytes).unwrap_or_else(|| "?".into());
-    println!("共 {} 本，{}；剩余空间 {free}", all.len(), human_bytes(total));
+    let covers = dir_bytes(&dir.join("cache").join("covers"));
+    println!("共 {} 本，{}（另有封面缓存 {}，上限 {}）；剩余空间 {free}", all.len(), human_bytes(total), human_bytes(covers), human_bytes(COVERS_MAX));
     Ok(())
 }
 
@@ -1030,6 +1063,20 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         std::fs::write(dir.join("cache").join("categories.txt"), "x").unwrap();
+        // The oldest files go first, down to the size asked for.
+        let t = dir.join("trim");
+        std::fs::create_dir_all(&t).unwrap();
+        for k in 0..5u64 {
+            let f = std::fs::File::create(t.join(format!("{k}"))).unwrap();
+            f.set_len(1000).unwrap();
+            f.set_modified(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000 + [3, 1, 4, 0, 2][k as usize] * 100)).unwrap();
+        }
+        assert_eq!(trim_dir(&t, 5000, 0), (0, 0), "not over");
+        assert_eq!(trim_dir(&t, 4999, 2500), (3, 3000));
+        let mut left: Vec<String> = std::fs::read_dir(&t).unwrap().flatten().map(|e| e.file_name().into_string().unwrap()).collect();
+        left.sort();
+        assert_eq!(left, ["0", "2"], "the newest two stay");
+        std::fs::remove_dir_all(&t).unwrap();
         // Folders that are not comics: cover thumbnails, saved lists.
         for other in ["covers", "lists"] {
             std::fs::create_dir_all(dir.join("cache").join(other)).unwrap();
