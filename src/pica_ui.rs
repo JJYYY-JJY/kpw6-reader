@@ -862,7 +862,7 @@ impl App {
             o.pages = pica_cli::remote_pages(&self.dir, id, order, &list, self.fetch.clone());
             o.from_start = from_start;
             let bm = crate::Bookmark::new(&o, Some(self.state.as_str()));
-            let stop = pica_cli::background(&o.pages, bm.start(&o).0, 2);
+            let stop = pica_cli::background(&o.pages, bm.position(&o).map_or(0, |p| p.0), 2);
             pica_cli::last_ep_store(&self.dir, id).save(order as usize, 0, &title)?;
             self.add_recent(comic, orders.len());
             println!("reading {id} chapter {order} ({} pages)", o.pages.len());

@@ -600,14 +600,16 @@ impl Bookmark {
         Bookmark(o.state.as_deref().or(default).map(|p| progress::Progress::new(Path::new(p), &o.files)))
     }
 
-    /// Where to open the book.
-    fn start(&self, o: &Opts) -> Pos {
-        let Some(p) = &self.0 else { return (0, 0) };
-        if o.from_start {
-            return (0, 0);
-        }
+    /// Where the book opens (saved position, unless --from-start).
+    fn position(&self, o: &Opts) -> Option<Pos> {
+        let p = self.0.as_ref().filter(|_| !o.from_start)?;
         let names: Vec<String> = o.pages.iter().map(book::Page::name).collect();
-        match p.load().and_then(|s| progress::resolve(&s, &names)) {
+        p.load().and_then(|s| progress::resolve(&s, &names))
+    }
+
+    /// Where to open the book, said out loud.
+    fn start(&self, o: &Opts) -> Pos {
+        match self.position(o) {
             Some(pos) => {
                 println!("resuming at file {}/{}", pos.0 + 1, o.pages.len());
                 pos
