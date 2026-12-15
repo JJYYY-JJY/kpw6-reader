@@ -1,3 +1,6 @@
 [submodule "vendor/FBInk"]
 	path = vendor/FBInk
 	url = https://github.com/NiLuJe/FBInk.git
+[submodule "vendor/libjpeg-turbo"]
+	path = vendor/libjpeg-turbo
+	url = https://github.com/libjpeg-turbo/libjpeg-turbo.git

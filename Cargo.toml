@@ -12,10 +12,13 @@ name = "kpw6"
 path = "src/main.rs"
 
 [dependencies]
-zune-jpeg = "=0.5.15"   # pure Rust; scalar on armv7 (LLVM auto-vectorizes with target-cpu)
+# JPEG: vendored libjpeg-turbo (vendor/libjpeg-turbo, IJG + BSD-3-Clause + Zlib), built in build.rs.
 image-webp = "=0.2.5"   # pure Rust
 libc = "=0.2.191"
 miniz_oxide = { version = "=0.9.1", default-features = false, features = ["with-alloc"] }
+
+[dev-dependencies]
+zune-jpeg = "=0.5.15"   # the previous JPEG decoder; reference output for the decode tests
 
 [build-dependencies]
 cc = "1"
