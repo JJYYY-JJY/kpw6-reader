@@ -103,6 +103,18 @@ fn clock() -> Option<(u32, u32)> {
     (!unsafe { libc::localtime_r(&t, &mut tm) }.is_null()).then_some((tm.tm_hour as u32, tm.tm_min as u32))
 }
 
+/// A time as local "12-15 09:30" (month-day hour:minute).
+pub fn day_time(t: std::time::SystemTime) -> String {
+    // (`as _`: libc's time_t is the type localtime_r takes, whatever its width on this target.)
+    let secs = t.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()) as _;
+    // SAFETY: localtime_r writes the tm we pass and nothing else.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_r(&secs, &mut tm) }.is_null() {
+        return String::new();
+    }
+    format!("{:02}-{:02} {:02}:{:02}", tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min)
+}
+
 /// Battery level in percent, and whether it is charging (from /sys/class/power_supply).
 fn battery() -> Option<(u32, bool)> {
     let dirs = std::fs::read_dir("/sys/class/power_supply").ok()?;

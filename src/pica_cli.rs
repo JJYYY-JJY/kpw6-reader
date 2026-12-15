@@ -577,6 +577,10 @@ pub(crate) fn cached(dir: &Path) -> Vec<Cached> {
                 .filter(|c| c.file_name().to_str().is_some_and(|n| n.parse::<u64>().is_ok()))
                 .map(|c| c.path())
                 .collect();
+            // Not a comic (covers, saved lists): no chapters, details or chapter list in it.
+            if chapters.is_empty() && !cdir.join("comic.json").is_file() && !cdir.join("eps.tsv").is_file() {
+                return None;
+            }
             let listed = std::fs::read_to_string(cdir.join("eps.tsv")).map(|t| t.lines().count()).unwrap_or(0);
             let mtime = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
             let at = chapters.iter().filter_map(|p| mtime(p)).chain(mtime(&cdir)).max()?;
@@ -1026,6 +1030,11 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         std::fs::write(dir.join("cache").join("categories.txt"), "x").unwrap();
+        // Folders that are not comics: cover thumbnails, saved lists.
+        for other in ["covers", "lists"] {
+            std::fs::create_dir_all(dir.join("cache").join(other)).unwrap();
+            std::fs::write(dir.join("cache").join(other).join("x.jpg"), "x").unwrap();
+        }
         std::fs::write(dir.join("cache").join("aaa").join("comic.json"), r#"{"_id":"aaa","title":"甲"}"#).unwrap();
         let c = cached(&dir);
         assert_eq!(c.iter().map(|c| (c.comic.id.as_str(), c.comic.title.as_str(), c.bytes, c.eps)).collect::<Vec<_>>(),

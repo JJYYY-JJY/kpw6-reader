@@ -896,13 +896,13 @@ impl App {
     fn render_list(&mut self, l: &ListView) {
         let w = self.w();
         // A list the server can order: the order on the right, tap for the next one.
-        let sorts = Self::sorts(&l.src);
-        let right = match sorts.iter().find(|s| s.0 == l.sort) {
+        let order = Self::sorts(&l.src).iter().find(|s| s.0 == l.sort);
+        let right = match order {
             Some(s) => format!("{} ⇅", s.1),
             None => l.right.clone(),
         };
         self.header(&l.title, Some("返回"), &right);
-        if !sorts.is_empty() {
+        if order.is_some() {
             let rw = self.fonts.width(T_META, &right).min(w / 3);
             let r = Rect::new(w - PAD - rw - 20, 28, rw + 40, HEAD - 56);
             ui::frame(&mut self.canvas, r, 2, GRAY);
@@ -1151,32 +1151,13 @@ impl App {
 
     /// Recently read comics, newest first (id, title, author, cover URL per line).
     fn recent(&self) -> Vec<Comic> {
-        let text = std::fs::read_to_string(self.recent_path()).unwrap_or_default();
-        text.lines()
-            .filter_map(|l| {
-                let f: Vec<&str> = l.split('\t').collect();
-                (f.len() >= 4 && f[0].len() == 24).then(|| Comic {
-                    id: f[0].into(),
-                    title: f[1].into(),
-                    author: f[2].into(),
-                    thumb: f[3].into(),
-                    eps: f.get(4).and_then(|n| n.parse().ok()).unwrap_or(0),
-                    pages: 0,
-                    finished: false,
-                    likes: 0,
-                    categories: vec![],
-                    tags: vec![],
-                    fav: None,
-                })
-            })
-            .collect()
+        comics_from_tsv(&std::fs::read_to_string(self.recent_path()).unwrap_or_default())
     }
 
     fn add_recent(&self, c: &Comic, eps: usize) {
-        let clean = |s: &str| s.replace(['\t', '\n'], " ");
-        let mut text = format!("{}\t{}\t{}\t{}\t{eps}\n", c.id, clean(&c.title), clean(&c.author), c.thumb);
+        let mut text = comic_tsv(&Comic { eps: eps as u64, ..c.clone() });
         for old in self.recent().iter().filter(|o| o.id != c.id).take(99) {
-            text += &format!("{}\t{}\t{}\t{}\t{}\n", old.id, clean(&old.title), clean(&old.author), old.thumb, old.eps);
+            text += &comic_tsv(old);
         }
         if let Err(e) = pica_cli::save(&self.recent_path(), &text) {
             eprintln!("recent: {e}");
@@ -1209,14 +1190,53 @@ impl App {
         }
     }
 
+    /// Where the first page of a list is kept for reading it offline (favourites, rankings,
+    /// newest; the ones worth having without a network).
+    fn saved_list_path(&self, src: &Source) -> Option<PathBuf> {
+        let name = match src {
+            Source::Fav => "fav".to_string(),
+            Source::Rank(tt) => format!("rank-{tt}"),
+            Source::All => "all".to_string(),
+            _ => return None,
+        };
+        Some(self.dir.join("cache").join("lists").join(format!("{name}.tsv")))
+    }
+
+    /// A list saved by `open_list`, and the header text that says it is (when it was saved).
+    fn saved_list(path: &Path, title: &str) -> Option<(Listing, String)> {
+        let comics = comics_from_tsv(&std::fs::read_to_string(path).ok()?);
+        let when = std::fs::metadata(path).and_then(|m| m.modified()).ok().map(crate::menu::day_time).unwrap_or_default();
+        println!("list {title} offline ({} comics, saved {when})", comics.len());
+        let n = comics.len() as u64;
+        Some((Listing { comics, page: 1, pages: 1, total: n }, format!("离线 · {when}")))
+    }
+
     fn open_list(&mut self, title: &str, src: Source) -> Result<Flow, String> {
         if !matches!(src, Source::Recent) {
             self.busy("正在加载…");
         }
         let sort = Self::sorts(&src).first().map_or("", |s| s.0);
-        let l = self.fetch_list(&src, 1, sort)?;
+        let saved = self.saved_list_path(&src);
+        let (l, right) = match (self.fetch_list(&src, 1, sort), saved) {
+            (Ok(l), Some(path)) => {
+                let text: String = l.comics.iter().map(comic_tsv).collect();
+                if let Err(e) = std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string()).and_then(|_| pica_cli::save(&path, &text)) {
+                    eprintln!("save list: {e}");
+                }
+                (l, String::new())
+            }
+            (Ok(l), None) => (l, String::new()),
+            // No network (not a login problem: that needs saying): the list as last seen.
+            (Err(e), Some(path)) if e != LOGIN_HINT => match Self::saved_list(&path, title) {
+                Some(l) => l,
+                None => return Err(e),
+            },
+            (Err(e), _) => return Err(e),
+        };
         let total = (l.total as usize).max(l.comics.len());
-        self.stack.push(View::List(ListView { title: title.into(), src, items: l.comics, total, server_page: l.page.max(1), server_pages: l.pages.max(1), screen: 0, local: Vec::new(), right: String::new(), confirm: None, sort }));
+        // Offline, the order cannot change: no order chip.
+        let sort = if right.is_empty() { sort } else { "" };
+        self.stack.push(View::List(ListView { title: title.into(), src, items: l.comics, total, server_page: l.page.max(1), server_pages: l.pages.max(1), screen: 0, local: Vec::new(), right, confirm: None, sort }));
         Ok(Flow::Redraw(true))
     }
 
@@ -1932,6 +1952,34 @@ impl App {
     }
 }
 
+/// One comic per line, as recent.tsv and the saved lists keep them: id, title, author, cover URL,
+/// chapters, pages, finished (0/1), likes.
+fn comic_tsv(c: &Comic) -> String {
+    let clean = |s: &str| s.replace(['\t', '\n'], " ");
+    format!("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n", c.id, clean(&c.title), clean(&c.author), c.thumb, c.eps, c.pages, c.finished as u8, c.likes)
+}
+
+/// The comics of `comic_tsv` lines (older files have only the first four or five fields).
+fn comics_from_tsv(text: &str) -> Vec<Comic> {
+    text.lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split('\t').collect();
+            let num = |i: usize| f.get(i).and_then(|n| n.parse().ok()).unwrap_or(0);
+            (f.len() >= 4 && f[0].len() == 24).then(|| Comic {
+                id: f[0].into(),
+                title: f[1].into(),
+                author: f[2].into(),
+                thumb: f[3].into(),
+                eps: num(4),
+                pages: num(5),
+                finished: f.get(6) == Some(&"1"),
+                likes: num(7),
+                ..Comic::default()
+            })
+        })
+        .collect()
+}
+
 fn ep_label(e: &Ep) -> String {
     let t = e.title.trim();
     if t.is_empty() {
@@ -2172,6 +2220,19 @@ mod tests {
         std::fs::write(cdir.join("1").join("0001.jpg"), [0u8; 3000]).unwrap();
         std::fs::write(cdir.join("1").join("pages.tsv"), "#\n0001.jpg\tx\n").unwrap();
         std::fs::write(cdir.join("eps.tsv"), "1\t第一话\n2\t第二话\n").unwrap();
+        // Offline (this app is not logged in): favourites as last saved, marked, no order chip.
+        let saved = (0..3).map(comic).map(|c| comic_tsv(&Comic { eps: 4, pages: 48, finished: true, ..c })).collect::<String>();
+        assert_eq!(comics_from_tsv(&saved)[2].pages, 48);
+        let lists = a.dir.join("cache").join("lists");
+        std::fs::create_dir_all(&lists).unwrap();
+        std::fs::write(lists.join("fav.tsv"), &saved).unwrap();
+        let (l, right) = App::saved_list(&a.saved_list_path(&Source::Fav).unwrap(), "我的收藏").unwrap();
+        assert!(l.comics.len() == 3 && l.comics[1].finished && right.starts_with("离线 · "), "{right}");
+        a.stack.truncate(1);
+        a.stack.push(View::List(ListView { title: "我的收藏".into(), src: Source::Fav, items: l.comics, total: 3, server_page: 1, server_pages: 1, screen: 0, local: vec![], right, confirm: None, sort: "" }));
+        a.render();
+        check_hits(&a);
+        assert!(!a.hits.iter().any(|(_, x)| *x == Act::Sort));
         a.stack.truncate(1);
         // Waiting to download its other chapter: marked, and taken out of the queue when deleted.
         a.dl_queue.push_back(("abc123".into(), vec![2]));

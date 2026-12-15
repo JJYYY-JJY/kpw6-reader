@@ -20,6 +20,7 @@ import subprocess
 import sys
 import tarfile
 import time
+import urllib.request
 import zipfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -419,6 +420,20 @@ def main():
             print(f"      idle on the home screen: {idle}", flush=True)
             if idle["cpu_ticks"] > 10 or idle["wakeups_per_s"] > 1:
                 raise Fail(f"busy while idle: {idle}")
+            # No network: favourites as last seen (opened in the chapter step), and a comic in it.
+            urllib.request.urlopen(f"http://{a.host}:{a.port}/__down?on=1", timeout=5).read()
+            try:
+                at = app.mark()
+                app.tap_act("Fav", "list")
+                app.wait(r"^list 我的收藏 offline \(20 comics, saved \d\d-\d\d \d\d:\d\d\)$", after=at)
+                if "Sort" in app.hits() or sum(k.startswith("Open(") for k in app.hits()) < 5:
+                    raise Fail(f"offline favourites: {sorted(app.hits())}")
+                app.shot("fav-offline")
+                app.tap_act("Open(0)", "comic")
+                app.tap_act("Back", "list")
+                app.tap_act("Back", "home")
+            finally:
+                urllib.request.urlopen(f"http://{a.host}:{a.port}/__down?on=0", timeout=5).read()
             # Every comic, newest first (the fake server lists 12 down to 1), then most liked.
             app.tap_act("All", "list")
             if sum(k.startswith("Open(") for k in app.hits()) < 5:

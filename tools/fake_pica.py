@@ -75,6 +75,8 @@ class Handler(BaseHTTPRequestHandler):
     base = ""
     rate = 4_000_000
     stats = {"api": 0, "img": 0, "bytes": 0, "badsig": 0}
+    # GET /__down?on=1 makes every other request fail (503) until /__down?on=0: the app offline.
+    down = False
 
     def log_message(self, *a):
         pass
@@ -111,6 +113,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         n = int(self.headers.get("Content-Length", "0") or 0)
         body = json.loads(self.rfile.read(n) or b"{}")
+        if Handler.down:
+            return self.send(503, b"down", "text/plain")
         if not self.signed("POST"):
             return
         Handler.stats["api"] += 1
@@ -138,6 +142,11 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         p = urllib.parse.urlparse(self.path.lstrip("/"))
         q = urllib.parse.parse_qs(p.query)
+        if p.path == "__down":
+            Handler.down = q.get("on", ["1"])[0] == "1"
+            return self.send(200, b"ok", "text/plain")
+        if Handler.down:
+            return self.send(503, b"down", "text/plain")
         if p.path.startswith("static/"):
             name = p.path.rsplit("/", 1)[-1]
             if name not in IMAGES:
