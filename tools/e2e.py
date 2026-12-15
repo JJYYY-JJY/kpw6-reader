@@ -83,6 +83,20 @@ def upload(path):
             raise Fail(f"upload failed: {e.strip()}")
 
 
+def idle_use(secs):
+    """CPU ticks (1/100 s) and context switches of the running app over `secs`."""
+    def sample():
+        cmd = ("p=$(pgrep -f 'kpw6.e2e pica ui' | head -1); cut -d' ' -f14,15 /proc/$p/stat; "
+               "cat /proc/$p/task/*/status | awk '/ctxt_switches/ {s += $2} END {print s}'; ls /proc/$p/task | wc -l")
+        a, b, n = out(cmd).split("\n")[:3]
+        return sum(map(int, a.split())), int(b), int(n)
+    t0, c0, _ = sample()
+    time.sleep(secs)
+    t1, c1, threads = sample()
+    # One ssh sample costs the app nothing: it only reads /proc.
+    return {"cpu_ticks": t1 - t0, "wakeups_per_s": round((c1 - c0) / secs, 2), "threads": threads}
+
+
 class App:
     def __init__(self, shots):
         self.shots = shots
@@ -288,6 +302,11 @@ def main():
             at = app.mark()
             app.tap(W // 2, H // 2)
             app.wait(r"^page 10/12 ", after=at)
+            # Left alone on a page, the app sleeps: CPU time and wakeups over 20 s.
+            idle = idle_use(20)
+            print(f"      idle on a page: {idle}", flush=True)
+            if idle["cpu_ticks"] > 10 or idle["wakeups_per_s"] > 5:
+                raise Fail(f"busy while idle: {idle}")
             at = app.mark()
             app.tap(W // 2, 40)  # top middle = back
             app.wait(r"^screen comic$", after=at)
