@@ -2,25 +2,26 @@
 //!
 //! Subcommands (run on the Kindle; anything that draws should go through dist/kpw6-run.sh):
 //!   kpw6 info                          FBInk state + touch device ranges (no drawing)
-//!   kpw6 bench FILE [-n N] [opts]      decode + pipeline timings only (no drawing)
-//!
-//! FILE may be an image (JPEG/WebP), a directory of images, or a .cbz/.zip archive; directory and
-//! archive pages are read in natural order (p2 before p10).
-//!
+//!   kpw6 bench FILE [-n N] [opts]      decode + pipeline timings only (no drawing);
+//!                                      --hash also prints an FNV-1a hash of each decoded page
 //!   kpw6 show FILE [opts] [--hold S]   draw one page, report pipeline + refresh timings
 //!   kpw6 sweep FILE [opts]             refresh the page once per waveform mode, report timings
 //!   kpw6 touch [--secs S] [--no-grab]  print touches, draw a dot at each (DU), report touch→screen latency
 //!   kpw6 flip FILE... [opts]           tiny reader: tap/swipe to turn pages, top-centre to quit,
 //!                                      exits after --secs (min 30) without input; SIGUSR1 = redraw
+//!                                      and reopens where the book was left (--from-start, --state F)
 //!   kpw6 cls                           clear to white (GC16 flash)
 //!   kpw6 selftest                      check NEON kernels against scalar oracles (no drawing)
-//!                                      reopens where the book was left (--from-start, --state F)
 //!   kpw6 sim FILE... [--script S]      the flip reader without screen or touch: S is a page-turn
 //!                                      script (f = forward, b = back, r = redraw; default: to the
 //!                                      end and back), --pause-ms between turns, --refresh-ms per page
 //!
+//! FILE may be an image (JPEG/WebP), a directory of images, or a .cbz/.zip archive; directory and
+//! archive pages are read in natural order (p2 before p10).
+//!
 //! Pipeline opts: --dither bn|bayer|none  --filter tent|box  --gamma G  --no-crop  --no-split
 //!                (landscape images are split into two pages at the fold, in reading order)
+//!                --webp-ref (decode WebP with pure-Rust image-webp instead of libwebp)
 //! Refresh opts:  --wfm NAME  --flash  --hwdither  --flash-every N  --ltr
 
 mod book;
@@ -37,6 +38,7 @@ use std::thread::JoinHandle;
 
 use hal::display::{wfm_by_name, Display};
 use hal::input::{now_monotonic, Phase, TouchDevice};
+use img::decode::WebpDecoder;
 use img::pipeline::{self, Dither, Filter, Gray, Timings};
 
 /// Touchscreen, found by name (never by event number; never grab bd71828-pwrkey).
@@ -51,6 +53,8 @@ struct Opts {
     filter: Filter,
     gamma: f32,
     crop: bool,
+    webp: WebpDecoder,
+    hash: bool,
     wfm: String,
     flash: bool,
     hw_dither: bool,
@@ -80,6 +84,8 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         filter: Filter::Tent,
         gamma: 1.0,
         crop: true,
+        webp: WebpDecoder::Libwebp,
+        hash: false,
         wfm: "GC16".into(),
         flash: false,
         hw_dither: false,
@@ -117,6 +123,8 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             }
             "--gamma" => o.gamma = val(&mut it, a)?.parse().map_err(|_| "bad --gamma")?,
             "--no-crop" => o.crop = false,
+            "--webp-ref" => o.webp = WebpDecoder::ImageWebp,
+            "--hash" => o.hash = true,
             "--wfm" => {
                 o.wfm = val(&mut it, a)?;
                 wfm_by_name(&o.wfm).ok_or(format!("unknown waveform {}", o.wfm))?;
@@ -160,7 +168,7 @@ fn prepare(page: &book::Page, w: usize, h: usize, o: &Opts, t: &mut Timings) -> 
     let mut lap = Instant::now();
     let data = page.read()?;
     t.lap("read", &mut lap);
-    let g = img::decode::decode_gray(&data).map_err(|e| format!("{}: {e}", page.name()))?;
+    let g = img::decode::decode_gray_with(&data, o.webp).map_err(|e| format!("{}: {e}", page.name()))?;
     drop(data);
     t.lap("decode", &mut lap);
     let full = pipeline::Rect { x: 0, y: 0, w: g.w, h: g.h };
@@ -269,8 +277,18 @@ fn cmd_bench(o: &Opts) -> Result<(), String> {
             std::hint::black_box(&g);
         }
         println!("{} → {parts}× {}x{} best of {}: {}  peakRSS={}KB", f.name(), w, h, o.n.max(1), best.unwrap().report(), rss_kb());
+        if o.hash {
+            // Hash the decoder output itself (before crop/resample/quantize can hide a ±1), so
+            // decoders and builds can be compared across machines.
+            let g = img::decode::decode_gray_with(&f.read()?, o.webp).map_err(|e| format!("{}: {e}", f.name()))?;
+            println!("  decoded {}x{} fnv1a={:016x}", g.w, g.h, fnv1a(&g.px));
+        }
     }
     Ok(())
+}
+
+fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3))
 }
 
 fn cmd_show(o: &Opts) -> Result<(), String> {

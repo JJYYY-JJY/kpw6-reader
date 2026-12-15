@@ -5,6 +5,8 @@ edition = "2021"
 rust-version = "1.85"
 publish = false
 # FBInk (GPL-3.0-or-later) is linked statically, so the binary is GPLv3 if distributed.
+# libwebp (BSD-3-Clause, GPL-compatible) is linked statically too: a binary distribution must
+# also carry its copyright notice and license (libwebp-sys's vendor/COPYING, plus vendor/PATENTS).
 license = "GPL-3.0-or-later"
 
 [[bin]]
@@ -14,6 +16,9 @@ path = "src/main.rs"
 [dependencies]
 # JPEG: vendored libjpeg-turbo (vendor/libjpeg-turbo, IJG + BSD-3-Clause + Zlib), built in build.rs.
 image-webp = "=0.2.5"   # pure Rust
+# C libwebp 1.6.0 (BSD-3-Clause), built from source with NEON; MIT bindings. Default features:
+# "std" compiles in libwebp's threading (WEBP_USE_THREAD), "parallel" only speeds up the C build.
+libwebp-sys = "=0.14.5"
 libc = "=0.2.191"
 miniz_oxide = { version = "=0.9.1", default-features = false, features = ["with-alloc"] }
 
