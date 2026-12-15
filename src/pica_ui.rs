@@ -68,6 +68,10 @@ enum Act {
     Shelf,
     /// The gray-scale test page.
     Calib,
+    /// What is in the cache (downloads and pages read), with sizes.
+    Cached,
+    /// Delete the cache of item i of the 已下载 listing (the second tap on the same row).
+    Delete(usize),
 }
 
 #[derive(Clone, Debug)]
@@ -80,6 +84,8 @@ enum Source {
     By(&'static str, String),
     /// A folder of the local shelf.
     Shelf(PathBuf),
+    /// Comics in the cache.
+    Cached,
 }
 
 struct ListView {
@@ -92,6 +98,10 @@ struct ListView {
     screen: usize,
     /// For the local shelf: what each item is (same order as `items`).
     local: Vec<shelf::Item>,
+    /// Header text on the right.
+    right: String,
+    /// The 已下载 row whose 删除 was tapped once (the next tap deletes).
+    confirm: Option<usize>,
 }
 
 struct ComicView {
@@ -553,8 +563,9 @@ impl App {
         self.button(Rect::new(PAD, y, half, 150), "分类", T_BTN, Some(Act::Cats), false);
         self.button(Rect::new(PAD + half + 30, y, half, 150), "最近阅读", T_BTN, Some(Act::Recent), false);
         y += 150 + 40;
-        self.button(Rect::new(PAD, y, half, 150), "本地漫画", T_BTN, Some(Act::Shelf), false);
-        self.button(Rect::new(PAD + half + 30, y, half, 150), "设置", T_BTN, Some(Act::Settings), false);
+        for (i, (label, act)) in [("本地漫画", Act::Shelf), ("已下载", Act::Cached), ("设置", Act::Settings)].into_iter().enumerate() {
+            self.button(Rect::new(PAD + i * (third + 30), y, third, 150), label, T_BTN, Some(act), false);
+        }
         // Bottom: how to read, and the way out.
         let fy = h - FOOT;
         ui::fill(&mut self.canvas, Rect::new(0, fy, w, 3), BLACK);
@@ -671,17 +682,25 @@ impl App {
 
     fn render_list(&mut self, l: &ListView) {
         let w = self.w();
-        self.header(&l.title, Some("返回"), "");
+        self.header(&l.title, Some("返回"), &l.right);
         let n = self.rows_per_screen();
         let screens = l.total.max(l.items.len()).div_ceil(n);
         for k in 0..n {
             let i = l.screen * n + k;
             let Some(c) = l.items.get(i) else { break };
-            let r = Rect::new(0, HEAD + k * ROW, w, ROW);
+            let mut r = Rect::new(0, HEAD + k * ROW, w, ROW);
+            // 已下载: a 删除 button on the right (dark 确认删除 after the first tap).
+            if matches!(l.src, Source::Cached) {
+                let (bw, bh) = (220, 100);
+                let b = Rect::new(w - PAD - bw, r.y + (ROW - bh) / 2, bw, bh);
+                let sure = l.confirm == Some(i);
+                self.button(b, if sure { "确认删除" } else { "删除" }, T_META, Some(Act::Delete(i)), sure);
+                r.w = b.x - 20;
+            }
             let cr = Rect::new(PAD, r.y + (ROW - COVER.1) / 2, COVER.0, COVER.1);
             self.cover(&c.id, &c.thumb, cr);
             let tx = cr.x + cr.w + 30;
-            let tw = w - tx - PAD;
+            let tw = r.w.min(w - PAD) - tx;
             self.para(tx, r.y + 22, T_TITLE, BLACK, &c.title, tw, 2);
             let mut meta = Vec::new();
             if !c.author.is_empty() {
@@ -709,6 +728,8 @@ impl App {
             if matches!(l.src, Source::Shelf(_)) {
                 let text = format!("这里还没有漫画。\n\n用 USB 连上电脑，在 Kindle 盘的根目录建一个 comics 文件夹，把 CBZ / ZIP 或者一话一个的图片文件夹拷进去；一个系列可以放在一个文件夹里。\n\n（{}）", shelf::root().display());
                 self.para(PAD, HEAD + 60, T_META, GRAY, &text, w - 2 * PAD, 12);
+            } else if matches!(l.src, Source::Cached) {
+                self.para(PAD, HEAD + 60, T_META, GRAY, "还没有缓存。\n\n读过的页面和“下载全部”下好的漫画会出现在这里，可以看每本占多大，不要的删掉。", w - 2 * PAD, 8);
             } else {
                 self.centered(Rect::new(0, HEAD, w, h - HEAD - FOOT), T_BTN, GRAY, "这里还没有漫画");
             }
@@ -934,7 +955,7 @@ impl App {
             Source::Rank(tt) => self.api()?.ranking(tt).map_err(err),
             Source::Cat(name) => self.api()?.category(name, page).map_err(err),
             Source::By(kind, v) => self.api()?.comics_by(kind, v, page).map_err(err),
-            Source::Shelf(_) => Err("本地书架不分页".into()),
+            Source::Shelf(_) | Source::Cached => Err("本地书架和已下载不分页".into()),
             Source::Recent => {
                 let comics = self.recent();
                 let total = comics.len() as u64;
@@ -949,7 +970,7 @@ impl App {
         }
         let l = self.fetch_list(&src, 1)?;
         let total = (l.total as usize).max(l.comics.len());
-        self.stack.push(View::List(ListView { title: title.into(), src, items: l.comics, total, server_page: l.page.max(1), server_pages: l.pages.max(1), screen: 0, local: Vec::new() }));
+        self.stack.push(View::List(ListView { title: title.into(), src, items: l.comics, total, server_page: l.page.max(1), server_pages: l.pages.max(1), screen: 0, local: Vec::new(), right: String::new(), confirm: None }));
         Ok(Flow::Redraw(true))
     }
 
@@ -977,7 +998,24 @@ impl App {
             })
             .collect();
         let total = items.len();
-        Ok(ListView { title: title.into(), src: Source::Shelf(dir.to_path_buf()), items, total, server_page: 1, server_pages: 1, screen: 0, local })
+        Ok(ListView { title: title.into(), src: Source::Shelf(dir.to_path_buf()), items, total, server_page: 1, server_pages: 1, screen: 0, local, right: String::new(), confirm: None })
+    }
+
+    /// The comics in the cache as a listing: complete chapters and size per comic, the total and
+    /// the space left in the header.
+    fn cached_view(&self) -> ListView {
+        let all = pica_cli::cached(&self.dir);
+        let total: u64 = all.iter().map(|c| c.bytes).sum();
+        let free = pica_cli::free_bytes(&self.dir).map(|f| format!(" · 剩 {}", pica_cli::human_bytes(f))).unwrap_or_default();
+        let items: Vec<Comic> = all
+            .into_iter()
+            .map(|c| {
+                let meta = format!("完整 {}/{} 话 · {}", c.done, c.eps, pica_cli::human_bytes(c.bytes));
+                Comic { id: c.comic.id, title: c.comic.title, thumb: c.comic.thumb, author: meta, ..Comic::default() }
+            })
+            .collect();
+        let right = format!("共 {}{free}", pica_cli::human_bytes(total));
+        ListView { title: "已下载".into(), src: Source::Cached, total: items.len(), items, server_page: 1, server_pages: 1, screen: 0, local: Vec::new(), right, confirm: None }
     }
 
     fn open_shelf(&mut self, dir: &Path, title: &str) -> Result<Flow, String> {
@@ -1187,6 +1225,40 @@ impl App {
             }
             Act::Tag(t) => self.open_list(&format!("标签 · {t}"), Source::By("t", t)),
             Act::Shelf => self.open_shelf(&shelf::root(), "本地漫画"),
+            Act::Cached => {
+                self.busy("正在统计缓存…");
+                let v = self.cached_view();
+                self.stack.push(View::List(v));
+                Ok(Flow::Redraw(true))
+            }
+            Act::Delete(i) => {
+                let Some(View::List(l)) = self.stack.last_mut() else { return Err("没有打开已下载".into()) };
+                if l.confirm != Some(i) {
+                    l.confirm = Some(i);
+                    return Ok(Flow::Redraw(false));
+                }
+                let id = l.items.get(i).map(|c| c.id.clone()).ok_or("列表已经变了")?;
+                if let Some(dl) = self.dl.take_if(|d| d.id == id) {
+                    dl.stop.store(true, Ordering::Relaxed);
+                    // Let the pages in flight land first, so nothing is written after the delete.
+                    let end = Instant::now() + Duration::from_secs(30);
+                    while !dl.status().finished && Instant::now() < end {
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                }
+                self.busy("正在删除…");
+                pica_cli::remove_cached(&self.dir, &id)?;
+                println!("deleted cache {id}");
+                let screen = match self.stack.last() {
+                    Some(View::List(l)) => l.screen,
+                    _ => 0,
+                };
+                let mut v = self.cached_view();
+                v.screen = screen.min(v.items.len().saturating_sub(1) / self.rows_per_screen());
+                self.stack.pop();
+                self.stack.push(View::List(v));
+                Ok(Flow::Redraw(true))
+            }
             Act::Toggle(i) => {
                 self.settings.cycle(i)?;
                 self.settings.apply(&mut self.o);
@@ -1219,6 +1291,12 @@ impl App {
             self.dl = None;
         }
         let on_top = matches!(self.stack.last(), Some(View::Comic(v)) if v.comic.id == id);
+        if st.finished && st.low_space && on_top {
+            let msg = format!("Kindle 剩余空间不到 {}，下载停了（已下完 {} 话）。\n\n可以在主页“已下载”里删掉不看的漫画，再回来点“下载全部”接着下。", pica_cli::human_bytes(pica_cli::MIN_FREE), st.eps_done);
+            self.stack.push(View::Message(msg));
+            self.render();
+            return self.present(false);
+        }
         if !on_top {
             return Ok(());
         }
@@ -1256,7 +1334,10 @@ impl App {
             }
         }
         match self.stack.last_mut() {
-            Some(View::List(l)) => l.screen = step(l.screen, l.total.max(l.items.len()).div_ceil(rows).min(l.items.len().div_ceil(rows))),
+            Some(View::List(l)) => {
+                l.confirm = None;
+                l.screen = step(l.screen, l.total.max(l.items.len()).div_ceil(rows).min(l.items.len().div_ceil(rows)));
+            }
             Some(View::Cats { names, screen }) => *screen = step(*screen, names.len().div_ceil(cats)),
             Some(View::Comic(v)) => v.screen = step(v.screen, v.eps.len().div_ceil(eps)),
             _ => {}
@@ -1439,7 +1520,7 @@ pub fn run(dir: &Path, args: &[String]) -> Result<(), String> {
 /// `kpw6 pica shot VIEW OUT.png [--no-covers]`.
 pub fn shot(dir: &Path, args: &[String]) -> Result<(), String> {
     let (Some(view), Some(out)) = (args.first(), args.get(1)) else {
-        return Err("用法：kpw6 pica shot home|fav|rank|cats|cat:名称|recent|comic:ID|shelf[:子文件夹]|settings|calib|msg 输出.png [--no-covers] [--next N]".into());
+        return Err("用法：kpw6 pica shot home|fav|rank|cats|cat:名称|recent|comic:ID|shelf[:子文件夹]|cached|settings|calib|msg 输出.png [--no-covers] [--next N]".into());
     };
     let mut app = App::new(dir, None, None, crate::parse(&[])?)?;
     app.no_covers = args.iter().any(|a| a == "--no-covers");
@@ -1453,6 +1534,7 @@ pub fn shot(dir: &Path, args: &[String]) -> Result<(), String> {
         "cats" => Some(Act::Cats),
         "recent" => Some(Act::Recent),
         "settings" => Some(Act::Settings),
+        "cached" => Some(Act::Cached),
         "calib" => {
             app.stack.push(View::Settings);
             Some(Act::Calib)
@@ -1549,7 +1631,7 @@ mod tests {
         assert!(a.hits.iter().any(|(_, x)| *x == Act::Fav) && a.hits.iter().any(|(_, x)| *x == Act::Quit));
         // A list of 20 shown 6 at a time, with a second server page of 5 more.
         let items: Vec<Comic> = (0..20).map(comic).collect();
-        a.stack.push(View::List(ListView { title: "测试".into(), src: Source::Recent, items, total: 25, server_page: 1, server_pages: 1, screen: 0, local: vec![] }));
+        a.stack.push(View::List(ListView { title: "测试".into(), src: Source::Recent, items, total: 25, server_page: 1, server_pages: 1, screen: 0, local: vec![], right: String::new(), confirm: None }));
         a.render();
         check_hits(&a);
         assert_eq!(a.hits.iter().filter(|(_, x)| matches!(x, Act::Open(_))).count(), a.rows_per_screen());
@@ -1633,6 +1715,29 @@ mod tests {
         a.act(Act::Back).unwrap();
         a.act(Act::Toggle(dir_i)).unwrap();
         assert!(!a.o.ltr);
+        // 已下载: one cached comic, deleted with two taps on its 删除.
+        let cdir = a.dir.join("cache").join("abc123");
+        std::fs::create_dir_all(cdir.join("1")).unwrap();
+        std::fs::write(cdir.join("1").join("0001.jpg"), [0u8; 3000]).unwrap();
+        std::fs::write(cdir.join("1").join("pages.tsv"), "#\n0001.jpg\tx\n").unwrap();
+        std::fs::write(cdir.join("eps.tsv"), "1\t第一话\n2\t第二话\n").unwrap();
+        a.stack.truncate(1);
+        a.act(Act::Cached).unwrap();
+        a.render();
+        check_hits(&a);
+        match a.stack.last() {
+            Some(View::List(l)) => assert_eq!((l.items.len(), l.items[0].author.as_str()), (1, "完整 1/2 话 · 3 KB")),
+            _ => panic!("not a list"),
+        }
+        a.act(Act::Delete(0)).unwrap();
+        assert!(cdir.exists(), "the first tap only asks");
+        a.render();
+        assert!(a.hits.iter().any(|(_, x)| *x == Act::Delete(0)));
+        a.act(Act::Delete(0)).unwrap();
+        assert!(!cdir.exists());
+        assert!(matches!(a.stack.last(), Some(View::List(l)) if l.items.is_empty()));
+        a.render();
+        a.act(Act::Back).unwrap();
         // Without a token, network screens explain how to log in instead.
         let e = a.act(Act::Fav).err().unwrap();
         assert!(e.contains("pica login"), "{e}");

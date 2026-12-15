@@ -467,6 +467,27 @@ def main():
                 raise Fail(f"settings.txt: {saved!r}")
             app.tap_act("Back", "home")
 
+        def downloads():
+            # 已下载: the comics in the cache with sizes; 删除 asks once, then deletes.
+            app.tap_act("Cached", "list")
+            app.shot("cached")
+            before = out(f"ls {DEV_DIR}/cache").split()
+            if "Delete(0)" not in app.hits():
+                raise Fail(f"no 删除 on 已下载; cache has {before}")
+            at = app.mark()
+            app.tap_act("Delete(0)", "list")
+            if "deleted cache" in app.log()[at:]:
+                raise Fail("deleted on the first tap")
+            app.shot("cached-confirm")
+            at = app.mark()
+            app.tap_act("Delete(0)", "list")
+            text, pos = app.wait(r"^deleted cache (\S+)$", after=at)
+            gone = re.findall(r"^deleted cache (\S+)$", text[at:pos], re.M)[-1]
+            after = out(f"ls {DEV_DIR}/cache").split()
+            if gone not in before or gone in after or len(after) != len(before) - 1:
+                raise Fail(f"cache before {before}, after {after}, deleted {gone}")
+            app.tap_act("Back", "home")
+
         def quit_():
             app.tap_act("Quit")
             end = time.time() + 20
@@ -478,7 +499,7 @@ def main():
 
         for name, fn in [("start", start), ("ranking + swipe", ranking), ("comic", comic_page), ("fav, author, tag, download", comic_extras), ("read + back", read),
                          ("next chapter", next_chapter), ("continue", resume), ("categories", categories), ("local shelf", local_shelf), ("settings", settings),
-                         ("quit", quit_)]:
+                         ("downloads", downloads), ("quit", quit_)]:
             step(name, fn)
     except Fail:
         pass
@@ -496,7 +517,7 @@ def main():
         print(f"{'PASS' if ok else 'FAIL'}  {name:18} {info}")
     peak = max([int(m) for m in re.findall(r"rss=(\d+)KB", open(os.path.join(a.out, "ui.log")).read())] or [0])
     print(f"peak RSS while reading: {peak} KB; screenshots and ui.log in {a.out}")
-    sys.exit(0 if results and all(ok for _, ok, _ in results) and len(results) == 11 else 1)
+    sys.exit(0 if results and all(ok for _, ok, _ in results) and len(results) == 12 else 1)
 
 
 if __name__ == "__main__":

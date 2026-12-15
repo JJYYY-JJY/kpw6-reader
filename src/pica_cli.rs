@@ -41,6 +41,7 @@ kpw6 pica read 漫画 [话] [阅读器选项]   在线阅读（默认上次读�
                                   要接管屏幕：sh /mnt/us/kpw6/kpw6-run.sh /mnt/us/kpw6/kpw6 pica read ...
 kpw6 pica sim 漫画 [话] [sim 选项]     同上，但不画屏（测试下载和预取）
 kpw6 pica get 漫画 [话|A-B|all]   下载到缓存，之后可离线读（默认 all）
+kpw6 pica cache [rm 漫画id]       缓存里的漫画（大小、完整的话数）和剩余空间；rm 删掉一本的缓存
 kpw6 pica net [ip=1|2|地址|off] [proxy=http://…|socks5://…|off] [quality=original|high|medium|low]
                                   查看/修改网络设置；不带参数时测试连通性
 “漫画”可以是 24 位 id，也可以是上一次 search/fav/rank 列表里的序号。";
@@ -116,6 +117,7 @@ pub fn main(args: &[String]) -> Result<(), String> {
         }
         "read" | "sim" => read(&dir, rest, cmd == "sim"),
         "get" => get(&dir, rest),
+        "cache" => cache_cmd(&dir, rest),
         "net" => net(&dir, rest),
         _ => {
             println!("{HELP}");
@@ -458,6 +460,115 @@ pub(crate) fn complete_eps(dir: &Path, id: &str) -> HashSet<u64> {
         .collect()
 }
 
+/// Bytes an ordinary writer may still use on the filesystem holding `path`.
+pub(crate) fn free_bytes(path: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    // SAFETY: statvfs only writes the struct we pass; `c` is a valid C string.
+    let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
+    (unsafe { libc::statvfs(c.as_ptr(), &mut s) } == 0).then(|| s.f_bavail as u64 * s.f_frsize as u64)
+}
+
+/// Whole-comic downloads stop when the Kindle's user storage (which also holds its books) has
+/// less than this left.
+pub(crate) const MIN_FREE: u64 = 300 << 20;
+
+/// "820 KB", "45 MB", "1.3 GB".
+pub(crate) fn human_bytes(b: u64) -> String {
+    match b {
+        b if b >= 1 << 30 => format!("{:.1} GB", b as f64 / (1u64 << 30) as f64),
+        b if b >= 10 << 20 => format!("{} MB", (b + (1 << 19)) >> 20),
+        b if b >= 1 << 20 => format!("{:.1} MB", b as f64 / (1u64 << 20) as f64),
+        b => format!("{} KB", (b + 512) >> 10),
+    }
+}
+
+/// Total size of the files under `p`.
+pub(crate) fn dir_bytes(p: &Path) -> u64 {
+    let Ok(rd) = std::fs::read_dir(p) else { return 0 };
+    rd.flatten()
+        .map(|e| match e.file_type() {
+            Ok(t) if t.is_dir() => dir_bytes(&e.path()),
+            Ok(t) if t.is_file() => e.metadata().map(|m| m.len()).unwrap_or(0),
+            _ => 0,
+        })
+        .sum()
+}
+
+/// A comic with something in the cache.
+pub(crate) struct Cached {
+    /// From the saved details (comic.json); just the id when there are none.
+    pub comic: Comic,
+    /// Chapters it has (eps.tsv), and how many of them are complete in the cache.
+    pub eps: usize,
+    pub done: usize,
+    pub bytes: u64,
+    /// Last change: a chapter or page added.
+    pub at: std::time::SystemTime,
+}
+
+/// The comics in the cache, most recently changed first.
+pub(crate) fn cached(dir: &Path) -> Vec<Cached> {
+    let root = dir.join("cache");
+    let Ok(rd) = std::fs::read_dir(&root) else { return Vec::new() };
+    let mut out: Vec<Cached> = rd
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter_map(|e| {
+            let id = e.file_name().to_str()?.to_string();
+            let cdir = e.path();
+            let comic = std::fs::read_to_string(cdir.join("comic.json"))
+                .ok()
+                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                .map(|v| pica::comic_from(&v))
+                .filter(|c| !c.title.is_empty())
+                .unwrap_or_else(|| Comic { id: id.clone(), title: id.clone(), ..Comic::default() });
+            let chapters: Vec<PathBuf> = std::fs::read_dir(&cdir)
+                .ok()?
+                .flatten()
+                .filter(|c| c.file_name().to_str().is_some_and(|n| n.parse::<u64>().is_ok()))
+                .map(|c| c.path())
+                .collect();
+            let listed = std::fs::read_to_string(cdir.join("eps.tsv")).map(|t| t.lines().count()).unwrap_or(0);
+            let mtime = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+            let at = chapters.iter().filter_map(|p| mtime(p)).chain(mtime(&cdir)).max()?;
+            Some(Cached { comic: Comic { id: id.clone(), ..comic }, eps: listed.max(chapters.len()), done: complete_eps(dir, &id).len(), bytes: dir_bytes(&cdir), at })
+        })
+        .collect();
+    out.sort_by(|a, b| b.at.cmp(&a.at));
+    out
+}
+
+/// Delete everything cached for comic `id` (its pages and saved details).
+pub(crate) fn remove_cached(dir: &Path, id: &str) -> Result<(), String> {
+    if id.is_empty() || id.contains(['/', '.']) {
+        return Err(format!("不是漫画 id：{id}"));
+    }
+    let cdir = dir.join("cache").join(id);
+    std::fs::remove_dir_all(&cdir).map_err(|e| format!("{}: {e}", cdir.display()))
+}
+
+fn cache_cmd(dir: &Path, rest: &[String]) -> Result<(), String> {
+    if let [rm, id] = rest {
+        if rm == "rm" {
+            remove_cached(dir, id)?;
+            println!("已删除 {id} 的缓存");
+            return Ok(());
+        }
+    }
+    if !rest.is_empty() {
+        return Err("用法：kpw6 pica cache [rm 漫画id]".into());
+    }
+    let all = cached(dir);
+    for c in &all {
+        println!("{}  {:>8}  完整 {}/{} 话  {}", c.comic.id, human_bytes(c.bytes), c.done, c.eps, c.comic.title);
+    }
+    let total: u64 = all.iter().map(|c| c.bytes).sum();
+    let free = free_bytes(dir).map(human_bytes).unwrap_or_else(|| "?".into());
+    println!("共 {} 本，{}；剩余空间 {free}", all.len(), human_bytes(total));
+    Ok(())
+}
+
 /// How a whole-comic download is going.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct DlStatus {
@@ -467,6 +578,8 @@ pub(crate) struct DlStatus {
     pub eps_failed: usize,
     pub pages: usize,
     pub finished: bool,
+    /// Stopped because the Kindle's storage ran low (MIN_FREE).
+    pub low_space: bool,
 }
 
 /// Download chapters `orders` of comic `id` in the background, 2 pages at a time, one chapter
@@ -490,6 +603,11 @@ impl Download {
                 let bump = |f: &dyn Fn(&mut DlStatus)| f(&mut st.lock().unwrap_or_else(|e| e.into_inner()));
                 for order in orders {
                     if sp.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if free_bytes(&dir).is_some_and(|f| f < MIN_FREE) {
+                        eprintln!("download {idc}: less than {} free, stopping", human_bytes(MIN_FREE));
+                        bump(&|s| s.low_space = true);
                         break;
                     }
                     let list = match chapter(Some(&c), &dir, &idc, order) {
@@ -830,6 +948,32 @@ mod tests {
         let bad = remote_pages(&dir, id, 9, &[("0001.jpg".into(), format!("{}static/missing.jpg", f.api))], Arc::new(Images(Client::new(net_for(&f), None).unwrap())));
         assert!(bad[0].read().unwrap_err().contains("404"));
         assert!(!dir.join("cache").join(id).join("9").join("0001.jpg").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn cache_listing_sizes_and_removal() {
+        assert_eq!((human_bytes(900), human_bytes(3 << 20), human_bytes(45 << 20), human_bytes(3 << 29)), ("1 KB".into(), "3.0 MB".into(), "45 MB".into(), "1.5 GB".into()));
+        let dir = std::env::temp_dir().join(format!("kpw6-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (id, n) in [("aaa", 2usize), ("bbb", 1)] {
+            let e = dir.join("cache").join(id).join("1");
+            std::fs::create_dir_all(&e).unwrap();
+            for k in 0..n {
+                std::fs::write(e.join(format!("{k:04}.jpg")), vec![0u8; 1000]).unwrap();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        std::fs::write(dir.join("cache").join("categories.txt"), "x").unwrap();
+        std::fs::write(dir.join("cache").join("aaa").join("comic.json"), r#"{"_id":"aaa","title":"甲"}"#).unwrap();
+        let c = cached(&dir);
+        assert_eq!(c.iter().map(|c| (c.comic.id.as_str(), c.comic.title.as_str(), c.bytes, c.eps)).collect::<Vec<_>>(),
+            // aaa changed last (its details were saved after bbb's page).
+            [("aaa", "甲", 2000 + 27, 1), ("bbb", "bbb", 1000, 1)]);
+        assert!(free_bytes(&dir).is_some_and(|f| f > 0));
+        assert!(remove_cached(&dir, "../x").is_err() && remove_cached(&dir, "").is_err());
+        remove_cached(&dir, "aaa").unwrap();
+        assert_eq!(cached(&dir).len(), 1);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
