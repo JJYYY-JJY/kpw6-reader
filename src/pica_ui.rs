@@ -938,12 +938,25 @@ impl App {
             pica_cli::last_ep_store(&self.dir, id).save(order as usize, 0, &title)?;
             self.add_recent(comic, orders.len());
             println!("reading {id} chapter {order} ({} pages)", o.pages.len());
-            let out = crate::flip_loop(d, t, &o, &bm, true);
+            let ctx = crate::ReadCtx {
+                stop_at_end: true,
+                title: &format!("{} · {}", if title.trim().is_empty() { format!("第 {order} 话") } else { title.trim().to_string() }, comic.title),
+                prev_chapter: orders.iter().any(|&n| n < order),
+                next_chapter: orders.iter().any(|&n| n > order),
+            };
+            let out = crate::flip_loop(d, t, &o, &bm, &ctx);
             stop.store(true, Ordering::Relaxed);
             match out? {
                 Outcome::Quit => return Ok(Flow::Redraw(true)),
                 Outcome::Idle => return Ok(Flow::Exit),
-                Outcome::End => match orders.iter().find(|&&n| n > order) {
+                Outcome::End | Outcome::Chapter(true) => match orders.iter().filter(|&&n| n > order).min() {
+                    Some(&n) => {
+                        order = n;
+                        from_start = true;
+                    }
+                    None => return Ok(Flow::Redraw(true)),
+                },
+                Outcome::Chapter(false) => match orders.iter().filter(|&&n| n < order).max() {
                     Some(&n) => {
                         order = n;
                         from_start = true;

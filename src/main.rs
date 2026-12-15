@@ -8,6 +8,7 @@
 //!   kpw6 sweep FILE [opts]             refresh the page once per waveform mode, report timings
 //!   kpw6 touch [--secs S] [--no-grab]  print touches, draw a dot at each (DU), report touch→screen latency
 //!   kpw6 flip FILE... [opts]           tiny reader: tap/swipe to turn pages, top-centre to quit,
+//!                                      centre for the menu (page n/N, jump, front light),
 //!                                      exits after --secs (min 30) without input; SIGUSR1 = redraw
 //!                                      and reopens where the book was left (--from-start, --state F)
 //!   kpw6 cls                           clear to white (GC16 flash)
@@ -36,6 +37,7 @@
 mod book;
 mod hal;
 mod img;
+mod menu;
 mod pica;
 mod pica_cli;
 mod pica_ui;
@@ -718,8 +720,19 @@ fn cmd_flip(o: &Opts) -> Result<(), String> {
     let mut t = open_touch(o)?;
     // Only on the Kindle by default: never drop state files into a host's /mnt/us.
     let bm = Bookmark::new(o, Path::new("/mnt/us/kpw6").is_dir().then_some(DEFAULT_STATE));
-    flip_loop(&mut d, &mut t, o, &bm, false)?;
+    let title = o.files.iter().map(|f| Path::new(f).file_name().map_or(f.clone(), |n| n.to_string_lossy().into_owned())).collect::<Vec<_>>().join(", ");
+    flip_loop(&mut d, &mut t, o, &bm, &ReadCtx { stop_at_end: false, title: &title, prev_chapter: false, next_chapter: false })?;
     Ok(())
+}
+
+/// What `flip_loop` is reading, for its menu.
+struct ReadCtx<'a> {
+    /// A forward turn on the last page ends the loop (Outcome::End) instead of doing nothing.
+    stop_at_end: bool,
+    title: &'a str,
+    /// Offer previous / next chapter in the menu (Outcome::Chapter).
+    prev_chapter: bool,
+    next_chapter: bool,
 }
 
 /// Why `flip_loop` returned.
@@ -731,11 +744,13 @@ enum Outcome {
     Idle,
     /// A forward turn on the last page (only with `stop_at_end`).
     End,
+    /// Previous (false) or next (true) chapter, chosen in the menu.
+    Chapter(bool),
 }
 
 /// The reader on an open screen and touchscreen. A forward turn on the last page returns
 /// `End` when `stop_at_end`, else it does nothing.
-fn flip_loop(d: &mut Display, t: &mut TouchDevice, o: &Opts, bm: &Bookmark, stop_at_end: bool) -> Result<Outcome, String> {
+fn flip_loop(d: &mut Display, t: &mut TouchDevice, o: &Opts, bm: &Bookmark, ctx: &ReadCtx) -> Result<Outcome, String> {
     let (w, h) = (d.w(), d.h());
     let mut r = Reader::new(o, w, h);
     let mut heading = true; // last page turn was forward
@@ -744,6 +759,7 @@ fn flip_loop(d: &mut Display, t: &mut TouchDevice, o: &Opts, bm: &Bookmark, stop
     let idle = Duration::from_secs(o.secs.max(30));
     let mut last_input = Instant::now();
     let mut down_at: Option<(usize, usize)> = None;
+    let mut fonts: Option<ui::Fonts> = None;
     while last_input.elapsed() < idle {
         let evs = t.poll(Duration::from_millis(250)).map_err(|e| e.to_string())?;
         r.tick(cur.0, heading);
@@ -772,6 +788,43 @@ fn flip_loop(d: &mut Display, t: &mut TouchDevice, o: &Opts, bm: &Bookmark, stop
                 println!("quit");
                 return Ok(Outcome::Quit);
             }
+            // The middle of the page (between the turn zones): the menu.
+            if !swipe && mx >= w * 2 / 5 && mx <= w * 3 / 5 {
+                if fonts.is_none() {
+                    fonts = ui::Fonts::load().map_err(|e| eprintln!("menu: {e}")).ok();
+                }
+                let Some(f) = fonts.as_ref() else { continue };
+                let info = menu::Info {
+                    title: ctx.title,
+                    page: cur.0,
+                    pages: o.pages.len(),
+                    prev_chapter: ctx.prev_chapter,
+                    next_chapter: ctx.next_chapter,
+                    rtl: !o.ltr,
+                };
+                match menu::run(d, t, f, &info, &mut last_input, idle)? {
+                    menu::Out::Quit => return Ok(Outcome::Quit),
+                    menu::Out::Chapter(next) => return Ok(Outcome::Chapter(next)),
+                    menu::Out::Close => {
+                        r.show(d, cur, heading, false)?;
+                    }
+                    menu::Out::Jump(p) => {
+                        let fwd = p > cur.0;
+                        match r.show(d, (p, 0), fwd, true) {
+                            Ok(np) => {
+                                (cur, heading) = (np, fwd);
+                                bm.save(o, cur);
+                            }
+                            Err(e) => {
+                                eprintln!("file {}: {e}", p + 1);
+                                r.show(d, cur, heading, false)?;
+                            }
+                        }
+                    }
+                }
+                // Touches during the menu belong to it.
+                break;
+            }
             // Manga (RTL): tap left / swipe right advances. LTR mirrors both.
             let (fwd, back) = if swipe {
                 let right = dx > 0;
@@ -784,7 +837,7 @@ fn flip_loop(d: &mut Display, t: &mut TouchDevice, o: &Opts, bm: &Bookmark, stop
                 continue;
             }
             let Some(target) = r.step(cur, fwd) else {
-                if fwd && stop_at_end {
+                if fwd && ctx.stop_at_end {
                     println!("end");
                     return Ok(Outcome::End);
                 }

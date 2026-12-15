@@ -79,6 +79,24 @@ class App:
     def mark(self):
         return len(self.log())
 
+    def menu_hits(self):
+        text = self.log()
+        last = text.rfind("menu-hit Quit ")
+        return {m.group(1): tuple(map(int, m.group(2, 3, 4, 5))) for m in re.finditer(r"^menu-hit (.+) (\d+) (\d+) (\d+) (\d+)$", text[last:], re.M)}
+
+    def tap_menu(self, name):
+        h = self.menu_hits()
+        if name not in h:
+            raise Fail(f"no {name} in the menu; have {sorted(h)}")
+        x, y, w, hh = h[name]
+        self.tap(x + w // 2, y + hh // 2)
+
+    def open_menu(self):
+        at = self.mark()
+        self.tap(W // 2, H // 2)
+        self.wait(r"^menu page ", after=at)
+        time.sleep(0.2)
+
     def hits(self):
         text = self.log()
         last = text.rfind("screen ")
@@ -143,6 +161,7 @@ def main():
         if out("lipc-get-prop com.lab126.powerd state").strip() != "active":
             raise Fail("Kindle is not awake")
         upload(a.bin)
+        light0 = out("lipc-get-prop com.lab126.powerd flIntensity").strip()
         out(f"rm -rf {DEV_DIR} && mkdir -p {DEV_DIR} && printf TOKEN > {DEV_DIR}/token && rm -f {FIFO} && mkfifo {FIFO}")
         env = f"KPW6_PICA_DIR={DEV_DIR} KPW6_PICA_API=http://{a.host}:{a.port}/ KPW6_TAP_FIFO={FIFO} APP_SIGNALS=1"
         out(f"cd / && {env} setsid sh /mnt/us/kpw6/kpw6-run.sh {DEV_BIN} pica ui --state {DEV_DIR}/progress.txt --secs 600 > {DEV_DIR}/ui.log 2>&1 < /dev/null &")
@@ -181,6 +200,18 @@ def main():
                 app.wait(r"^page \d+(\.\d)?/12 ", after=at)
                 time.sleep(0.3)
             app.shot("page-after-3")
+            # Menu: jump to page 10 with the progress bar (manga order: page 1 at the right).
+            app.open_menu()
+            app.shot("menu")
+            bx, by, bw, bh = app.menu_hits()["Bar"]
+            at = app.mark()
+            app.tap(round(40 + (1 - 9 / 11) * (W - 80 - 1)), by + bh // 2)
+            app.wait(r"^page 10/12 ", after=at)
+            # A tap between the bars just closes it.
+            app.open_menu()
+            at = app.mark()
+            app.tap(W // 2, H // 2)
+            app.wait(r"^page 10/12 ", after=at)
             at = app.mark()
             app.tap(W // 2, 40)  # top middle = back
             app.wait(r"^screen comic$", after=at)
@@ -204,8 +235,31 @@ def main():
             _, pos = app.wait(r"^reading c0\S+ chapter 2 ", after=at, timeout=40)
             app.wait(r"^page 1/12 ", after=pos)
             app.shot("chapter2")
+            # Menu: previous chapter, then next again.
+            app.open_menu()
             at = app.mark()
-            app.tap(W // 2, 40)
+            app.tap_menu("Chapter(false)")
+            _, pos = app.wait(r"^reading c0\S+ chapter 1 ", after=at)
+            app.wait(r"^page 1/12 ", after=pos)
+            app.open_menu()
+            at = app.mark()
+            app.tap_menu("Chapter(true)")
+            _, pos = app.wait(r"^reading c0\S+ chapter 2 ", after=at)
+            app.wait(r"^page 1/12 ", after=pos)
+            # Front light: one step up and back down (left as it was).
+            app.open_menu()
+            m = app.menu_hits()
+            if "Light(1)" in m:
+                at = app.mark()
+                app.tap_menu("Light(1)")
+                app.wait(r"^light (\d+) -> ", after=at)
+                time.sleep(0.5)
+                at = app.mark()
+                app.tap_menu("Light(-1)")
+                app.wait(r"^light (\d+) -> ", after=at)
+            # Back from the menu leaves the reader.
+            at = app.mark()
+            app.tap_menu("Quit")
             app.wait(r"^screen comic$", after=at)
 
         def resume():
@@ -282,6 +336,8 @@ def main():
         # Never leave the screen taken over.
         if "lock" in out("ls /var/tmp/kpw6/ 2>/dev/null || true").split():
             ssh("sh /var/tmp/kpw6/rescue.sh")
+        if "light0" in locals() and light0.isdigit():
+            ssh(f"lipc-set-prop -i com.lab126.powerd flIntensity {light0}")
         server.terminate()
         log = App(a.out).log()
         open(os.path.join(a.out, "ui.log"), "w").write(log)
