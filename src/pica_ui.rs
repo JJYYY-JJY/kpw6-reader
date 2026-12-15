@@ -2569,9 +2569,8 @@ impl App {
 
     // ------------------------------------------------------------------ main loop
 
+    /// The event loop (the first screen is up).
     fn run(&mut self) -> Result<(), String> {
-        self.render();
-        self.present(true)?;
         let idle = Duration::from_secs(self.o.secs.max(60));
         let mut last_input = Instant::now();
         let mut down: Option<(usize, usize, Duration)> = None;
@@ -2733,13 +2732,21 @@ fn ep_label(e: &Ep) -> String {
 /// `kpw6 pica ui [reader options]`: run under kpw6-run.sh (it takes the screen over).
 pub fn run(dir: &Path, args: &[String]) -> Result<(), String> {
     crate::install_redraw_handler();
+    let t0 = Instant::now();
     let mut o = crate::parse(args)?;
     if !args.iter().any(|a| a == "--secs") {
         o.secs = 900;
     }
     let d = Display::open(false)?;
     let t = crate::open_touch(&o)?;
+    let t1 = t0.elapsed();
     let mut app = App::new(dir, Some(d), Some(t), o)?;
+    let t2 = t0.elapsed();
+    app.render();
+    let t3 = t0.elapsed();
+    app.present(true)?;
+    let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+    println!("start: devices {:.0} ms, app {:.0} ms, drawn {:.0} ms, on screen {:.0} ms", ms(t1), ms(t2 - t1), ms(t3 - t2), ms(t0.elapsed() - t3));
     app.run()
 }
 

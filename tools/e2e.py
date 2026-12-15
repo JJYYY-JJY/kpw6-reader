@@ -198,7 +198,7 @@ def main():
     ap.add_argument("--host", default="192.168.15.201")
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--out", default=os.path.join(ROOT, "target", "e2e"))
-    ap.add_argument("--only", choices=["idle"], help="idle: with --secs 60, a slow download keeps the app up past it (about 4 min)")
+    ap.add_argument("--only", choices=["idle", "start"], help="idle: with --secs 60, a slow download keeps the app up past it (about 4 min); start: start and quit (startup timing)")
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
     for f in os.listdir(a.out):
@@ -908,7 +908,20 @@ def main():
                 time.sleep(0.5)
             raise Fail("kpw6-run.sh did not finish after the idle timeout")
 
-        steps = [("start", start), ("idle waits for a download", idle_download)] if a.only == "idle" else [("start", start), ("ranking + swipe", ranking), ("comic", comic_page), ("fav, author, tag, download", comic_extras), ("read + back", read),
+        def just_quit():
+            app.tap_act("Quit")
+            end = time.time() + 20
+            while "lock" in out("ls /var/tmp/kpw6/ 2>/dev/null || true").split():
+                if time.time() > end:
+                    raise Fail("kpw6-run.sh did not finish after Quit")
+                time.sleep(0.5)
+
+        if a.only == "start":
+            steps = [("start", start), ("quit", just_quit)]
+        elif a.only == "idle":
+            steps = [("start", start), ("idle waits for a download", idle_download)]
+        else:
+            steps = [("start", start), ("ranking + swipe", ranking), ("comic", comic_page), ("fav, author, tag, download", comic_extras), ("read + back", read),
                          ("next chapter", next_chapter), ("continue", resume), ("categories", categories), ("local shelf", local_shelf), ("settings", settings),
                          ("downloads", downloads), ("search", search), ("login screen", login), ("quit", quit_)]
         for name, fn in steps:
