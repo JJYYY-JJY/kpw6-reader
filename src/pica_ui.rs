@@ -12,7 +12,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
-use crate::book::{Fetch, Remote};
+use crate::book::{self, Fetch, Remote};
 use crate::hal::display::{wfm_by_name, Display};
 use crate::hal::input::{Phase, TouchDevice};
 use crate::img::decode::{decode_gray_with, WebpDecoder};
@@ -20,6 +20,7 @@ use crate::img::pipeline::{self, Filter, Gray};
 use crate::pica::{self, Client, Comic, Ep, Listing};
 use crate::pica_cli::{self, DlStatus, Download, Images};
 use crate::settings::{Settings, ITEMS};
+use crate::shelf;
 use crate::ui::{self, Fonts, Rect, BLACK, GRAY, LIGHT, WHITE};
 use crate::{Opts, Outcome};
 
@@ -62,6 +63,8 @@ enum Act {
     /// The author's comics.
     Author,
     Tag(String),
+    /// The local shelf (comics copied onto the Kindle).
+    Shelf,
 }
 
 #[derive(Clone, Debug)]
@@ -72,6 +75,8 @@ enum Source {
     Recent,
     /// A server filter: "a" (author) or "t" (tag), and its value.
     By(&'static str, String),
+    /// A folder of the local shelf.
+    Shelf(PathBuf),
 }
 
 struct ListView {
@@ -82,6 +87,8 @@ struct ListView {
     server_page: u64,
     server_pages: u64,
     screen: usize,
+    /// For the local shelf: what each item is (same order as `items`).
+    local: Vec<shelf::Item>,
 }
 
 struct ComicView {
@@ -177,10 +184,16 @@ impl Covers {
         while self.running < Self::THREADS {
             let Some((id, url)) = self.queue.pop_front() else { break };
             self.running += 1;
+            // A local book's cover is its first page (read where it is; not copied to the cache).
+            let local = url.strip_prefix("local:").map(|p| p.to_string());
             let r = Remote { name: format!("cover {id}"), url, cache: self.dir.join(&id), fetch: self.fetch.clone() };
             let tx = self.tx.clone();
             std::thread::spawn(move || {
-                let g = r.read().and_then(|b| decode_gray_with(&b, WebpDecoder::Libwebp, true)).map(|g| {
+                let bytes = match &local {
+                    Some(p) => book::open(std::slice::from_ref(p)).and_then(|pages| pages.first().ok_or("没有图片".to_string())?.read()),
+                    None => r.read(),
+                };
+                let g = bytes.and_then(|b| decode_gray_with(&b, WebpDecoder::Libwebp, true)).map(|g| {
                     let (w, h) = pipeline::fit(g.w, g.h, 400, 540);
                     if w < g.w { pipeline::resample_rect(&g, pipeline::Rect { x: 0, y: 0, w: g.w, h: g.h }, w, h, Filter::Tent) } else { g }
                 });
@@ -535,7 +548,8 @@ impl App {
         self.button(Rect::new(PAD, y, half, 150), "分类", T_BTN, Some(Act::Cats), false);
         self.button(Rect::new(PAD + half + 30, y, half, 150), "最近阅读", T_BTN, Some(Act::Recent), false);
         y += 150 + 40;
-        self.button(Rect::new(PAD, y, bw, 150), "设置（画质、翻页方向）", T_BTN, Some(Act::Settings), false);
+        self.button(Rect::new(PAD, y, half, 150), "本地漫画", T_BTN, Some(Act::Shelf), false);
+        self.button(Rect::new(PAD + half + 30, y, half, 150), "设置", T_BTN, Some(Act::Settings), false);
         // Bottom: how to read, and the way out.
         let fy = h - FOOT;
         ui::fill(&mut self.canvas, Rect::new(0, fy, w, 3), BLACK);
@@ -610,7 +624,12 @@ impl App {
         }
         if l.items.is_empty() {
             let h = self.h();
-            self.centered(Rect::new(0, HEAD, w, h - HEAD - FOOT), T_BTN, GRAY, "这里还没有漫画");
+            if matches!(l.src, Source::Shelf(_)) {
+                let text = format!("这里还没有漫画。\n\n用 USB 连上电脑，在 Kindle 盘的根目录建一个 comics 文件夹，把 CBZ / ZIP 或者一话一个的图片文件夹拷进去；一个系列可以放在一个文件夹里。\n\n（{}）", shelf::root().display());
+                self.para(PAD, HEAD + 60, T_META, GRAY, &text, w - 2 * PAD, 12);
+            } else {
+                self.centered(Rect::new(0, HEAD, w, h - HEAD - FOOT), T_BTN, GRAY, "这里还没有漫画");
+            }
         }
         self.footer(l.screen, screens);
     }
@@ -832,6 +851,7 @@ impl App {
             Source::Rank(tt) => self.api()?.ranking(tt).map_err(err),
             Source::Cat(name) => self.api()?.category(name, page).map_err(err),
             Source::By(kind, v) => self.api()?.comics_by(kind, v, page).map_err(err),
+            Source::Shelf(_) => Err("本地书架不分页".into()),
             Source::Recent => {
                 let comics = self.recent();
                 let total = comics.len() as u64;
@@ -846,8 +866,87 @@ impl App {
         }
         let l = self.fetch_list(&src, 1)?;
         let total = (l.total as usize).max(l.comics.len());
-        self.stack.push(View::List(ListView { title: title.into(), src, items: l.comics, total, server_page: l.page.max(1), server_pages: l.pages.max(1), screen: 0 }));
+        self.stack.push(View::List(ListView { title: title.into(), src, items: l.comics, total, server_page: l.page.max(1), server_pages: l.pages.max(1), screen: 0, local: Vec::new() }));
         Ok(Flow::Redraw(true))
+    }
+
+    /// A folder of the local shelf as a listing (the shelf's root may not exist yet: then empty).
+    fn shelf_view(&self, dir: &Path, title: &str) -> Result<ListView, String> {
+        let local = match shelf::scan(dir) {
+            Ok(v) => v,
+            Err(_) if dir == shelf::root() => Vec::new(),
+            Err(e) => return Err(e),
+        };
+        let state = Path::new(&self.state);
+        let items: Vec<Comic> = local
+            .iter()
+            .map(|it| {
+                let (meta, thumb) = match it.kind {
+                    shelf::Kind::Folder(n) => (format!("文件夹 · {n} 本"), shelf::first_book(&it.path).map(|p| format!("local:{}", p.display())).unwrap_or_default()),
+                    shelf::Kind::Book(0) => ("打不开（没有图片，或者不是 ZIP）".to_string(), String::new()),
+                    shelf::Kind::Book(n) => {
+                        let what = if it.path.is_dir() { "图片" } else { "CBZ" };
+                        let at = it.progress(state).map(|(p, _)| format!(" · 读到 {p}")).unwrap_or_default();
+                        (format!("{what} · {n} 页{at}"), format!("local:{}", it.arg()))
+                    }
+                };
+                Comic { id: format!("local:{}", it.arg()), title: it.name.clone(), author: meta, thumb, ..Comic::default() }
+            })
+            .collect();
+        let total = items.len();
+        Ok(ListView { title: title.into(), src: Source::Shelf(dir.to_path_buf()), items, total, server_page: 1, server_pages: 1, screen: 0, local })
+    }
+
+    fn open_shelf(&mut self, dir: &Path, title: &str) -> Result<Flow, String> {
+        let v = self.shelf_view(dir, title)?;
+        self.stack.push(View::List(v));
+        Ok(Flow::Redraw(true))
+    }
+
+    /// Read local book `i` of the shelf listing on top; at its end go on to the next book there.
+    fn read_local(&mut self, i: usize) -> Result<Flow, String> {
+        let (books, dir, title, screen) = match self.stack.last() {
+            Some(View::List(l)) => (l.local.clone(), l.src.clone(), l.title.clone(), l.screen),
+            _ => return Err("没有打开书架".into()),
+        };
+        let only: Vec<shelf::Item> = books.iter().filter(|b| matches!(b.kind, shelf::Kind::Book(_))).cloned().collect();
+        let k = only.iter().position(|b| b.path == books[i].path).ok_or("书架已经变了")?;
+        let (Some(mut d), Some(mut t)) = (self.d.take(), self.t.take()) else { return Err("没有屏幕（shot 模式不能阅读）".into()) };
+        let r = self.local_loop(&mut d, &mut t, &only, k);
+        self.d = Some(d);
+        self.t = Some(t);
+        self.since_flash = 99;
+        // Progress changed: list the folder again, on the same screen.
+        if let (Source::Shelf(dir), Some(View::List(_))) = (dir, self.stack.last()) {
+            if let Ok(mut v) = self.shelf_view(&dir, &title) {
+                v.screen = screen;
+                self.stack.pop();
+                self.stack.push(View::List(v));
+            }
+        }
+        r
+    }
+
+    fn local_loop(&mut self, d: &mut Display, t: &mut TouchDevice, books: &[shelf::Item], mut i: usize) -> Result<Flow, String> {
+        let mut from_start = false;
+        loop {
+            let b = &books[i];
+            let mut o = self.o.clone();
+            o.files = vec![b.arg()];
+            o.pages = book::open(&o.files)?;
+            o.from_start = from_start;
+            let bm = crate::Bookmark::new(&o, Some(self.state.as_str()));
+            println!("reading local {} ({} files)", b.name, o.pages.len());
+            let ctx = crate::ReadCtx { stop_at_end: i + 1 < books.len(), title: &b.name, prev_chapter: i > 0, next_chapter: i + 1 < books.len() };
+            match crate::flip_loop(d, t, &o, &bm, &ctx)? {
+                Outcome::Quit => return Ok(Flow::Redraw(true)),
+                Outcome::Idle => return Ok(Flow::Exit),
+                Outcome::End | Outcome::Chapter(true) if i + 1 < books.len() => i += 1,
+                Outcome::Chapter(false) if i > 0 => i -= 1,
+                _ => return Ok(Flow::Redraw(true)),
+            }
+            from_start = true;
+        }
     }
 
     fn categories(&mut self) -> Result<Vec<String>, String> {
@@ -934,6 +1033,16 @@ impl App {
                 Ok(Flow::Redraw(true))
             }
             Act::Open(i) => {
+                let local = match self.stack.last() {
+                    Some(View::List(l)) => l.local.get(i).cloned(),
+                    _ => None,
+                };
+                if let Some(it) = local {
+                    return match it.kind {
+                        shelf::Kind::Folder(_) => self.open_shelf(&it.path, &it.name),
+                        shelf::Kind::Book(_) => self.read_local(i),
+                    };
+                }
                 let id = match self.stack.last() {
                     Some(View::List(l)) => l.items.get(i).map(|c| c.id.clone()),
                     _ => None,
@@ -988,6 +1097,7 @@ impl App {
                 self.open_list(&format!("作者 · {a}"), Source::By("a", a))
             }
             Act::Tag(t) => self.open_list(&format!("标签 · {t}"), Source::By("t", t)),
+            Act::Shelf => self.open_shelf(&shelf::root(), "本地漫画"),
             Act::Toggle(i) => {
                 self.settings.cycle(i)?;
                 self.settings.apply(&mut self.o);
@@ -1232,7 +1342,7 @@ pub fn run(dir: &Path, args: &[String]) -> Result<(), String> {
 /// `kpw6 pica shot VIEW OUT.png [--no-covers]`.
 pub fn shot(dir: &Path, args: &[String]) -> Result<(), String> {
     let (Some(view), Some(out)) = (args.first(), args.get(1)) else {
-        return Err("用法：kpw6 pica shot home|fav|rank|cats|cat:名称|recent|comic:ID|settings|msg 输出.png [--no-covers] [--next N]".into());
+        return Err("用法：kpw6 pica shot home|fav|rank|cats|cat:名称|recent|comic:ID|shelf[:子文件夹]|settings|msg 输出.png [--no-covers] [--next N]".into());
     };
     let mut app = App::new(dir, None, None, crate::parse(&[])?)?;
     app.no_covers = args.iter().any(|a| a == "--no-covers");
@@ -1255,6 +1365,11 @@ pub fn shot(dir: &Path, args: &[String]) -> Result<(), String> {
                 Some(Act::Cat(name.into()))
             } else if let Some(id) = v.strip_prefix("comic:") {
                 app.open_comic(id).map_err(|e| e.to_string())?;
+                None
+            } else if v == "shelf" {
+                Some(Act::Shelf)
+            } else if let Some(sub) = v.strip_prefix("shelf:") {
+                app.open_shelf(&shelf::root().join(sub), sub)?;
                 None
             } else {
                 return Err(format!("不认识的画面 {v}"));
@@ -1333,7 +1448,7 @@ mod tests {
         assert!(a.hits.iter().any(|(_, x)| *x == Act::Fav) && a.hits.iter().any(|(_, x)| *x == Act::Quit));
         // A list of 20 shown 6 at a time, with a second server page of 5 more.
         let items: Vec<Comic> = (0..20).map(comic).collect();
-        a.stack.push(View::List(ListView { title: "测试".into(), src: Source::Recent, items, total: 25, server_page: 1, server_pages: 1, screen: 0 }));
+        a.stack.push(View::List(ListView { title: "测试".into(), src: Source::Recent, items, total: 25, server_page: 1, server_pages: 1, screen: 0, local: vec![] }));
         a.render();
         check_hits(&a);
         assert_eq!(a.hits.iter().filter(|(_, x)| matches!(x, Act::Open(_))).count(), a.rows_per_screen());
@@ -1368,6 +1483,17 @@ mod tests {
         a.stack.push(View::Message(LOGIN_HINT.into()));
         a.render();
         check_hits(&a);
+        // A shelf folder that does not exist is an error; an empty one shows the how-to.
+        assert!(a.shelf_view(Path::new("/nonexistent/kpw6-shelf"), "x").is_err());
+        let empty = std::env::temp_dir().join(format!("kpw6-shelf-ui-{}", std::process::id()));
+        std::fs::create_dir_all(&empty).unwrap();
+        let v = a.shelf_view(&empty, "本地漫画").unwrap();
+        assert!(v.items.is_empty() && v.local.is_empty());
+        a.stack.push(View::List(v));
+        a.render();
+        check_hits(&a);
+        a.stack.pop();
+        let _ = std::fs::remove_dir_all(&empty);
         // Recently read: newest first, no duplicates, survives a reload.
         a.add_recent(&comic(1), 3);
         a.add_recent(&comic(2), 3);

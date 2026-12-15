@@ -129,7 +129,7 @@ fn hex(b: &[u8]) -> String {
 }
 
 /// A comic in a listing.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Comic {
     pub id: String,
     pub title: String,

@@ -13,11 +13,14 @@ never touched.
 """
 import argparse
 import hashlib
+import io
 import os
 import re
 import subprocess
 import sys
+import tarfile
 import time
+import zipfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEV_BIN = "/mnt/us/kpw6/opt-main/kpw6.e2e"
@@ -44,6 +47,29 @@ def out(cmd, timeout=120):
     if rc != 0:
         raise Fail(f"{cmd!r} failed ({rc}): {e.strip()}")
     return o.decode(errors="replace")
+
+
+def shelf_tar(gen):
+    """A test shelf (as a tar): a series folder of three CBZ volumes, an image folder, a broken
+    file. Built from the generated test pages."""
+    pages = ["page_tall.jpg", "dark.jpg", "spread.jpg", "scan.jpg", "color.jpg", "page_tall.webp"]
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as t:
+        def add(name, data):
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            t.addfile(info, io.BytesIO(data))
+        for vol, n in (("第 1 卷", 6), ("第 2 卷", 4), ("第 10 卷", 3)):
+            z = io.BytesIO()
+            with zipfile.ZipFile(z, "w", zipfile.ZIP_STORED) as zf:
+                for k in range(n):
+                    p = pages[k % len(pages)]
+                    zf.write(os.path.join(gen, p), f"{k + 1:03d}.{p.rsplit('.', 1)[1]}")
+            add(f"系列 A/{vol}.cbz", z.getvalue())
+        for k, p in enumerate(pages[:5]):
+            add(f"图片书 第1话/{k + 1:02d}.{p.rsplit('.', 1)[1]}", open(os.path.join(gen, p), "rb").read())
+        add("坏的.cbz", b"not a zip")
+    return buf.getvalue()
 
 
 def upload(path):
@@ -162,8 +188,11 @@ def main():
             raise Fail("Kindle is not awake")
         upload(a.bin)
         light0 = out("lipc-get-prop com.lab126.powerd flIntensity").strip()
-        out(f"rm -rf {DEV_DIR} && mkdir -p {DEV_DIR} && printf TOKEN > {DEV_DIR}/token && rm -f {FIFO} && mkfifo {FIFO}")
-        env = f"KPW6_PICA_DIR={DEV_DIR} KPW6_PICA_API=http://{a.host}:{a.port}/ KPW6_TAP_FIFO={FIFO} APP_SIGNALS=1"
+        out(f"rm -rf {DEV_DIR} && mkdir -p {DEV_DIR}/shelf && printf TOKEN > {DEV_DIR}/token && rm -f {FIFO} && mkfifo {FIFO}")
+        rc, _, e = ssh(f"tar -C {DEV_DIR}/shelf -xf -", data=shelf_tar(os.path.join(ROOT, "testdata", "generated")), timeout=300)
+        if rc != 0:
+            raise Fail(f"shelf upload: {e.strip()}")
+        env = f"KPW6_PICA_DIR={DEV_DIR} KPW6_PICA_API=http://{a.host}:{a.port}/ KPW6_TAP_FIFO={FIFO} KPW6_SHELF={DEV_DIR}/shelf APP_SIGNALS=1"
         out(f"cd / && {env} setsid sh /mnt/us/kpw6/kpw6-run.sh {DEV_BIN} pica ui --state {DEV_DIR}/progress.txt --secs 600 > {DEV_DIR}/ui.log 2>&1 < /dev/null &")
 
         def start():
@@ -313,6 +342,47 @@ def main():
             app.tap_act("Back", "cats")
             app.tap_act("Back", "home")
 
+        def local_shelf():
+            app.tap_act("Shelf", "list")
+            time.sleep(1)
+            app.shot("shelf")
+            h = app.hits()
+            if sorted(k for k in h if k.startswith("Open(")) != ["Open(0)", "Open(1)", "Open(2)"]:
+                raise Fail(f"shelf rows: {sorted(h)}")
+            app.tap_act("Open(0)", "list")  # the series folder
+            time.sleep(1)
+            app.shot("shelf-series")
+            # Volume 1 (6 files, one a spread), then on to volume 2 from the menu.
+            at = app.mark()
+            app.tap_act("Open(0)")
+            _, pos = app.wait(r"^reading local 第 1 卷 \(6 files\)$", after=at)
+            app.wait(r"^page 1/6 ", after=pos)
+            for _ in range(2):
+                at = app.mark()
+                app.tap(150, 900)
+                app.wait(r"^page \d+(\.\d)?/6 ", after=at)
+            app.open_menu()
+            at = app.mark()
+            app.tap_menu("Chapter(true)")
+            _, pos = app.wait(r"^reading local 第 2 卷 \(4 files\)$", after=at)
+            app.wait(r"^page 1/4 ", after=pos)
+            app.open_menu()
+            at = app.mark()
+            app.tap_menu("Quit")
+            app.wait(r"^screen list$", after=at)
+            time.sleep(0.5)
+            app.shot("shelf-after-read")
+            prog = out(f"cat {DEV_DIR}/progress.txt")
+            if "第 1 卷.cbz" not in prog or "第 2 卷.cbz" not in prog:
+                raise Fail("no shelf progress saved")
+            # A broken file says so instead of crashing.
+            app.tap_act("Back", "list")
+            at = app.mark()
+            app.tap_act("Open(2)")
+            app.wait(r"^screen message$", after=at)
+            app.tap_act("Back", "list")
+            app.tap_act("Back", "home")
+
         def settings():
             # Switch to left-to-right: the home hint changes and a right-side tap turns forward.
             app.tap_act("Settings", "settings")
@@ -356,7 +426,7 @@ def main():
             raise Fail("kpw6-run.sh did not finish after Quit")
 
         for name, fn in [("start", start), ("ranking + swipe", ranking), ("comic", comic_page), ("fav, author, tag, download", comic_extras), ("read + back", read),
-                         ("next chapter", next_chapter), ("continue", resume), ("categories", categories), ("settings", settings),
+                         ("next chapter", next_chapter), ("continue", resume), ("categories", categories), ("local shelf", local_shelf), ("settings", settings),
                          ("quit", quit_)]:
             step(name, fn)
     except Fail:
@@ -375,7 +445,7 @@ def main():
         print(f"{'PASS' if ok else 'FAIL'}  {name:18} {info}")
     peak = max([int(m) for m in re.findall(r"rss=(\d+)KB", open(os.path.join(a.out, "ui.log")).read())] or [0])
     print(f"peak RSS while reading: {peak} KB; screenshots and ui.log in {a.out}")
-    sys.exit(0 if results and all(ok for _, ok, _ in results) and len(results) == 10 else 1)
+    sys.exit(0 if results and all(ok for _, ok, _ in results) and len(results) == 11 else 1)
 
 
 if __name__ == "__main__":

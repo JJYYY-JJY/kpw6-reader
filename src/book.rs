@@ -176,11 +176,11 @@ pub fn open(args: &[String]) -> Result<Vec<Page>, String> {
     Ok(pages)
 }
 
-fn has_ext(name: &str, exts: &[&str]) -> bool {
+pub fn has_ext(name: &str, exts: &[&str]) -> bool {
     name.rsplit_once('.').is_some_and(|(_, e)| exts.iter().any(|x| e.eq_ignore_ascii_case(x)))
 }
 
-fn is_image(name: &str) -> bool {
+pub fn is_image(name: &str) -> bool {
     // Skip macOS resource forks and dotfiles that archives often carry.
     let base = name.rsplit('/').next().unwrap_or(name);
     !base.starts_with('.') && !name.contains("__MACOSX/") && has_ext(name, &IMAGE_EXT)
