@@ -1,0 +1,1137 @@
+//! `kpw6 pica ui`: the on-screen PicACG app, started from the Kindle library (dist/PicACG.sh →
+//! kpw6-run.sh). Taps only: favourites, leaderboards, categories, recently read, a comic's
+//! chapters, and the reader, which goes on to the next chapter after the last page.
+//! Logging in stays on the computer (`kpw6 pica login`): there is no keyboard here.
+//!
+//! `kpw6 pica shot VIEW OUT.png [--no-covers]` renders one screen into a PNG instead (no screen,
+//! no touch): VIEW is home, fav, rank, cats, cat:NAME, recent, comic:ID or msg.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::{mpsc, Arc};
+use std::time::{Duration, Instant};
+
+use crate::book::{Fetch, Remote};
+use crate::hal::display::{wfm_by_name, Display};
+use crate::hal::input::{Phase, TouchDevice};
+use crate::img::decode::{decode_gray_with, WebpDecoder};
+use crate::img::pipeline::{self, Filter, Gray};
+use crate::pica::{self, Client, Comic, Ep, Listing};
+use crate::pica_cli::{self, Images};
+use crate::ui::{self, Fonts, Rect, BLACK, GRAY, LIGHT, WHITE};
+use crate::{Opts, Outcome};
+
+const LOGIN_HINT: &str = "还没有登录，或者登录已过期。\n请在电脑上运行：\nssh -t kindle /mnt/us/kpw6/kpw6 pica login\n然后重新打开哔咔。";
+const READ_HINT: &str = "阅读时：点左侧下一页，点右侧上一页，点顶部中间返回";
+
+const HEAD: usize = 130;
+const FOOT: usize = 140;
+const PAD: usize = 36;
+const ROW: usize = 230;
+const COVER: (usize, usize) = (156, 208);
+const BIG_COVER: (usize, usize) = (330, 440);
+const T_HEAD: f32 = 50.0;
+const T_BTN: f32 = 46.0;
+const T_TITLE: f32 = 42.0;
+const T_META: f32 = 32.0;
+const EPS_COLS: usize = 3;
+const EPS_ROW: usize = 116;
+
+#[derive(Clone, Debug, PartialEq)]
+enum Act {
+    Back,
+    Quit,
+    Fav,
+    Rank(&'static str),
+    Cats,
+    Cat(String),
+    Recent,
+    Continue,
+    Open(usize),
+    Prev,
+    Next,
+    Read(u64),
+}
+
+#[derive(Clone, Debug)]
+enum Source {
+    Fav,
+    Rank(&'static str),
+    Cat(String),
+    Recent,
+}
+
+struct ListView {
+    title: String,
+    src: Source,
+    items: Vec<Comic>,
+    total: usize,
+    server_page: u64,
+    server_pages: u64,
+    screen: usize,
+}
+
+struct ComicView {
+    comic: Comic,
+    desc: String,
+    eps: Vec<Ep>,
+    screen: usize,
+    offline: bool,
+}
+
+enum View {
+    Home,
+    List(ListView),
+    Cats { names: Vec<String>, screen: usize },
+    Comic(ComicView),
+    Message(String),
+}
+
+enum Flow {
+    Redraw(bool),
+    Exit,
+}
+
+fn rank_title(tt: &str) -> &'static str {
+    match tt {
+        "D7" => "排行榜 · 7 天",
+        "D30" => "排行榜 · 30 天",
+        _ => "排行榜 · 24 小时",
+    }
+}
+
+fn err(e: pica::Error) -> String {
+    match e {
+        pica::Error::Auth(_) => LOGIN_HINT.into(),
+        pica::Error::Other(m) => m,
+    }
+}
+
+/// Copy rectangle `r` of the canvas to the screen and refresh just that.
+fn push_rect(d: &mut Display, canvas: &Gray, r: Rect, wfm: &str, flash: bool) -> Result<(), String> {
+    let r = Rect::new(r.x.min(canvas.w), r.y.min(canvas.h), r.w.min(canvas.w - r.x.min(canvas.w)), r.h.min(canvas.h - r.y.min(canvas.h)));
+    if r.w < 2 || r.h < 2 {
+        return Ok(());
+    }
+    let mut sub = Gray::new(r.w, r.h, WHITE);
+    for y in 0..r.h {
+        sub.px[y * r.w..(y + 1) * r.w].copy_from_slice(&canvas.px[(r.y + y) * canvas.w + r.x..(r.y + y) * canvas.w + r.x + r.w]);
+    }
+    d.blit(&sub, r.x, r.y);
+    d.refresh(r.x, r.y, r.w, r.h, wfm_by_name(wfm).unwrap(), flash, false).map(|_| ())
+}
+
+/// Covers: downloaded once into cache/covers (3 at a time, in the background), decoded, kept
+/// small in memory for the screens that show them.
+struct Covers {
+    dir: PathBuf,
+    fetch: Arc<dyn Fetch>,
+    mem: HashMap<String, Arc<Gray>>,
+    order: VecDeque<String>,
+    queue: VecDeque<(String, String)>,
+    pending: HashSet<String>,
+    failed: HashSet<String>,
+    running: usize,
+    tx: mpsc::Sender<(String, Option<Gray>)>,
+    rx: mpsc::Receiver<(String, Option<Gray>)>,
+}
+
+impl Covers {
+    const KEEP: usize = 60;
+    /// Each decode of a large cover peaks at ~27 MB on the PW6.
+    const THREADS: usize = 2;
+
+    fn new(dir: PathBuf, fetch: Arc<dyn Fetch>) -> Self {
+        let (tx, rx) = mpsc::channel();
+        Covers { dir, fetch, mem: HashMap::new(), order: VecDeque::new(), queue: VecDeque::new(), pending: HashSet::new(), failed: HashSet::new(), running: 0, tx, rx }
+    }
+
+    fn want(&mut self, id: &str, url: &str) {
+        if url.is_empty() || self.mem.contains_key(id) || self.pending.contains(id) || self.failed.contains(id) {
+            return;
+        }
+        self.pending.insert(id.to_string());
+        self.queue.push_back((id.to_string(), url.to_string()));
+        self.pump();
+    }
+
+    fn pump(&mut self) {
+        while self.running < Self::THREADS {
+            let Some((id, url)) = self.queue.pop_front() else { break };
+            self.running += 1;
+            let r = Remote { name: format!("cover {id}"), url, cache: self.dir.join(&id), fetch: self.fetch.clone() };
+            let tx = self.tx.clone();
+            std::thread::spawn(move || {
+                let g = r.read().and_then(|b| decode_gray_with(&b, WebpDecoder::Libwebp)).map(|g| {
+                    let (w, h) = pipeline::fit(g.w, g.h, 400, 540);
+                    if w < g.w { pipeline::resample_rect(&g, pipeline::Rect { x: 0, y: 0, w: g.w, h: g.h }, w, h, Filter::Tent) } else { g }
+                });
+                if let Err(e) = &g {
+                    eprintln!("{}: {e}", r.name);
+                }
+                let _ = tx.send((id, g.ok()));
+            });
+        }
+    }
+
+    /// Covers that arrived since the last call.
+    fn poll(&mut self) -> Vec<String> {
+        let mut got = Vec::new();
+        while let Ok((id, g)) = self.rx.try_recv() {
+            self.running -= 1;
+            self.pending.remove(&id);
+            match g {
+                Some(g) => {
+                    self.mem.insert(id.clone(), Arc::new(g));
+                    self.order.push_back(id.clone());
+                    while self.order.len() > Self::KEEP {
+                        if let Some(old) = self.order.pop_front() {
+                            self.mem.remove(&old);
+                        }
+                    }
+                    got.push(id);
+                }
+                None => {
+                    self.failed.insert(id);
+                }
+            }
+        }
+        self.pump();
+        got
+    }
+
+    /// Forget queued (not yet started) downloads: the screen they were for is gone.
+    fn drop_queue(&mut self) {
+        for (id, _) in self.queue.drain(..) {
+            self.pending.remove(&id);
+        }
+    }
+
+    fn busy(&self) -> bool {
+        self.running > 0 || !self.queue.is_empty()
+    }
+}
+
+struct App {
+    dir: PathBuf,
+    state: String,
+    o: Opts,
+    fonts: Fonts,
+    canvas: Gray,
+    stack: Vec<View>,
+    hits: Vec<(Rect, Act)>,
+    slots: Vec<(String, String, Rect)>,
+    api: Client,
+    fetch: Arc<dyn Fetch>,
+    covers: Covers,
+    no_covers: bool,
+    user: Option<String>,
+    profile_rx: Option<mpsc::Receiver<String>>,
+    d: Option<Display>,
+    t: Option<TouchDevice>,
+    since_flash: u32,
+}
+
+impl App {
+    fn new(dir: &Path, d: Option<Display>, t: Option<TouchDevice>, o: Opts) -> Result<Self, String> {
+        let (w, h) = d.as_ref().map_or((1272, 1696), |d| (d.w(), d.h()));
+        let api = pica_cli::client(dir, false)?;
+        let fetch: Arc<dyn Fetch> = Arc::new(Images(pica_cli::client(dir, false)?));
+        // Account name for the home screen, fetched while the first screen is up.
+        let profile_rx = api.logged_in().then(|| {
+            let (tx, rx) = mpsc::channel();
+            let c = pica_cli::client(dir, false);
+            std::thread::spawn(move || {
+                let s = match c.map_err(pica::Error::Other).and_then(|c| c.profile()) {
+                    Ok(u) => {
+                        let g = |k: &str| u.get(k).map(|v| v.as_str().map(String::from).unwrap_or_else(|| v.to_string())).unwrap_or_default();
+                        format!("{}  Lv.{}", g("name"), g("level"))
+                    }
+                    Err(pica::Error::Auth(_)) => "登录已过期".into(),
+                    Err(_) => "离线".into(),
+                };
+                let _ = tx.send(s);
+            });
+            rx
+        });
+        let state = if Path::new("/mnt/us/kpw6").is_dir() { crate::DEFAULT_STATE.to_string() } else { dir.join("progress.txt").to_string_lossy().into_owned() };
+        Ok(App {
+            dir: dir.to_path_buf(),
+            state,
+            o,
+            fonts: Fonts::load()?,
+            canvas: Gray::new(w, h, WHITE),
+            stack: vec![View::Home],
+            hits: Vec::new(),
+            slots: Vec::new(),
+            user: (!api.logged_in()).then(|| "未登录".to_string()),
+            api,
+            covers: Covers::new(dir.join("cache").join("covers"), fetch.clone()),
+            fetch,
+            no_covers: false,
+            profile_rx,
+            d,
+            t,
+            since_flash: 0,
+        })
+    }
+
+    fn w(&self) -> usize {
+        self.canvas.w
+    }
+    fn h(&self) -> usize {
+        self.canvas.h
+    }
+
+    fn api(&self) -> Result<&Client, String> {
+        if self.api.logged_in() {
+            Ok(&self.api)
+        } else {
+            Err(LOGIN_HINT.into())
+        }
+    }
+
+    // ------------------------------------------------------------------ drawing primitives
+
+    fn line_h(&self, size: f32) -> usize {
+        (size * 1.32).round() as usize
+    }
+
+    /// One line at (x, y top), shortened to `max_w`.
+    fn text(&mut self, x: usize, y: usize, size: f32, color: u8, s: &str, max_w: usize) -> usize {
+        let line = self.fonts.fit(size, s, max_w);
+        let clip = Rect::new(x, 0, max_w, self.canvas.h);
+        self.fonts.draw(&mut self.canvas, x, y, size, color, &line, clip)
+    }
+
+    /// Wrapped text (paragraphs split at '\n'); returns the height used.
+    fn para(&mut self, x: usize, y: usize, size: f32, color: u8, s: &str, max_w: usize, max_lines: usize) -> usize {
+        let mut lines = Vec::new();
+        for p in s.split('\n') {
+            let left = max_lines.saturating_sub(lines.len());
+            if left == 0 {
+                break;
+            }
+            if p.trim().is_empty() {
+                lines.push(String::new());
+            } else {
+                lines.extend(self.fonts.wrap(size, p, max_w, left));
+            }
+        }
+        let lh = self.line_h(size);
+        for (i, l) in lines.iter().enumerate() {
+            let clip = Rect::new(x, 0, max_w, self.canvas.h);
+            self.fonts.draw(&mut self.canvas, x, y + i * lh, size, color, l, clip);
+        }
+        lines.len() * lh
+    }
+
+    /// One line centred in `r`.
+    fn centered(&mut self, r: Rect, size: f32, color: u8, s: &str) {
+        let line = self.fonts.fit(size, s, r.w.saturating_sub(24));
+        let tw = self.fonts.width(size, &line);
+        let x = r.x + r.w.saturating_sub(tw) / 2;
+        let em = self.fonts.ascent(size) - self.fonts.descent(size);
+        let y = (r.y as f32 + (r.h as f32 - em) / 2.0).max(0.0) as usize;
+        self.fonts.draw(&mut self.canvas, x, y, size, color, &line, r);
+    }
+
+    fn button(&mut self, r: Rect, label: &str, size: f32, act: Option<Act>, dark: bool) {
+        if dark {
+            ui::fill(&mut self.canvas, r, BLACK);
+            self.centered(r, size, WHITE, label);
+        } else {
+            ui::fill(&mut self.canvas, r, WHITE);
+            ui::frame(&mut self.canvas, r, 3, if act.is_some() { BLACK } else { LIGHT });
+            self.centered(r, size, if act.is_some() { BLACK } else { LIGHT }, label);
+        }
+        if let Some(a) = act {
+            self.hits.push((r, a));
+        }
+    }
+
+    fn header(&mut self, title: &str, back: Option<&str>, right: &str) {
+        let w = self.w();
+        let mut x = PAD;
+        if let Some(b) = back {
+            let r = Rect::new(0, 0, 250, HEAD);
+            self.centered(r, T_HEAD, BLACK, b);
+            self.hits.push((r, Act::Back));
+            ui::fill(&mut self.canvas, Rect::new(250, 30, 2, HEAD - 60), LIGHT);
+            x = 280;
+        }
+        let rw = if right.is_empty() { 0 } else { self.fonts.width(T_META, right).min(w / 3) };
+        if rw > 0 {
+            self.text(w - PAD - rw, (HEAD - self.line_h(T_META)) / 2 + 4, T_META, GRAY, right, rw);
+        }
+        let tw = w - x - PAD - if rw > 0 { rw + 30 } else { 0 };
+        self.text(x, (HEAD - self.line_h(T_HEAD)) / 2 + 6, T_HEAD, BLACK, title, tw);
+        ui::fill(&mut self.canvas, Rect::new(0, HEAD - 4, w, 4), BLACK);
+    }
+
+    fn footer(&mut self, screen: usize, screens: usize) {
+        let (w, h) = (self.w(), self.h());
+        let y = h - FOOT;
+        ui::fill(&mut self.canvas, Rect::new(0, y, w, 3), BLACK);
+        let third = w / 3;
+        let prev = Rect::new(0, y + 3, third, FOOT - 3);
+        let next = Rect::new(w - third, y + 3, third, FOOT - 3);
+        let (has_prev, has_next) = (screen > 0, screen + 1 < screens);
+        self.centered(prev, T_BTN, if has_prev { BLACK } else { LIGHT }, "上一页");
+        self.centered(next, T_BTN, if has_next { BLACK } else { LIGHT }, "下一页");
+        if has_prev {
+            self.hits.push((prev, Act::Prev));
+        }
+        if has_next {
+            self.hits.push((next, Act::Next));
+        }
+        self.centered(Rect::new(third, y + 3, third, FOOT - 3), T_META, GRAY, &format!("{} / {}", screen + 1, screens.max(1)));
+    }
+
+    fn cover(&mut self, id: &str, url: &str, r: Rect) {
+        match self.covers.mem.get(id).cloned() {
+            Some(img) => ui::blit(&mut self.canvas, &ui::cover_fit(&img, r.w, r.h), r.x, r.y),
+            None => {
+                ui::fill(&mut self.canvas, r, 0xDD);
+                ui::frame(&mut self.canvas, r, 2, LIGHT);
+                if !self.no_covers {
+                    self.covers.want(id, url);
+                }
+            }
+        }
+        self.slots.push((id.to_string(), url.to_string(), r));
+    }
+
+    // ------------------------------------------------------------------ screens
+
+    fn render(&mut self) {
+        self.hits.clear();
+        self.slots.clear();
+        self.covers.drop_queue();
+        self.canvas.px.fill(WHITE);
+        let v = self.stack.pop().unwrap_or(View::Home);
+        match &v {
+            View::Home => self.render_home(),
+            View::List(l) => self.render_list(l),
+            View::Cats { names, screen } => self.render_cats(names, *screen),
+            View::Comic(c) => self.render_comic(c),
+            View::Message(m) => {
+                self.header("提示", Some("返回"), "");
+                let w = self.w();
+                self.para(PAD + 20, HEAD + 80, T_BTN, BLACK, m, w - 2 * PAD - 40, 20);
+            }
+        }
+        self.stack.push(v);
+    }
+
+    fn rows_per_screen(&self) -> usize {
+        ((self.h() - HEAD - FOOT) / ROW).max(1)
+    }
+
+    fn cats_per_screen(&self) -> usize {
+        3 * ((self.h() - HEAD - FOOT - 40) / 144).max(1)
+    }
+
+    fn eps_per_screen(&self) -> usize {
+        let top = HEAD + 30 + BIG_COVER.1 + 30 + 3 * self.line_h(T_META) + 20 + 130 + 30 + self.line_h(T_META) + 16;
+        EPS_COLS * ((self.h() - FOOT - 20).saturating_sub(top) / EPS_ROW).max(1)
+    }
+
+    fn render_home(&mut self) {
+        let (w, h) = (self.w(), self.h());
+        let user = self.user.clone().unwrap_or_default();
+        self.header("哔咔漫画", None, &user);
+        let bw = w - 2 * PAD;
+        let mut y = HEAD + 40;
+        if !self.api.logged_in() {
+            y += self.para(PAD, y, T_META, BLACK, LOGIN_HINT, bw, 6) + 30;
+        }
+        if let Some((c, order)) = self.recent().into_iter().next().map(|c| {
+            let o = pica_cli::last_ep(&self.dir, &c.id).unwrap_or(1);
+            (c, o)
+        }) {
+            let r = Rect::new(PAD, y, bw, 200);
+            ui::fill(&mut self.canvas, r, BLACK);
+            let cr = Rect::new(r.x + 20, r.y + 20, 120, 160);
+            self.cover(&c.id, &c.thumb, cr);
+            let tx = cr.x + cr.w + 30;
+            self.text(tx, r.y + 28, T_BTN, WHITE, "继续阅读", r.x + r.w - tx - 20);
+            self.text(tx, r.y + 28 + self.line_h(T_BTN) + 10, T_META, LIGHT, &format!("{} · 第 {order} 话", c.title), r.x + r.w - tx - 20);
+            self.hits.push((r, Act::Continue));
+            y += 200 + 40;
+        }
+        self.button(Rect::new(PAD, y, bw, 150), "我的收藏", T_BTN, Some(Act::Fav), false);
+        y += 150 + 40;
+        self.text(PAD, y, T_META, GRAY, "排行榜", bw);
+        y += self.line_h(T_META) + 12;
+        let third = (bw - 2 * 30) / 3;
+        for (i, (label, tt)) in [("24 小时", "H24"), ("7 天", "D7"), ("30 天", "D30")].into_iter().enumerate() {
+            self.button(Rect::new(PAD + i * (third + 30), y, third, 150), label, T_BTN, Some(Act::Rank(tt)), false);
+        }
+        y += 150 + 40;
+        let half = (bw - 30) / 2;
+        self.button(Rect::new(PAD, y, half, 150), "分类", T_BTN, Some(Act::Cats), false);
+        self.button(Rect::new(PAD + half + 30, y, half, 150), "最近阅读", T_BTN, Some(Act::Recent), false);
+        // Bottom: how to read, and the way out.
+        let fy = h - FOOT;
+        ui::fill(&mut self.canvas, Rect::new(0, fy, w, 3), BLACK);
+        self.button(Rect::new(PAD, fy + 25, 300, FOOT - 50), "退出", T_BTN, Some(Act::Quit), false);
+        let hint_w = w - PAD * 2 - 340;
+        let lines = self.fonts.wrap(T_META, READ_HINT, hint_w, 2).len();
+        self.para(PAD + 340, fy + (FOOT - lines * self.line_h(T_META)) / 2, T_META, GRAY, READ_HINT, hint_w, 2);
+    }
+
+    fn render_list(&mut self, l: &ListView) {
+        let w = self.w();
+        self.header(&l.title, Some("返回"), "");
+        let n = self.rows_per_screen();
+        let screens = l.total.max(l.items.len()).div_ceil(n);
+        for k in 0..n {
+            let i = l.screen * n + k;
+            let Some(c) = l.items.get(i) else { break };
+            let r = Rect::new(0, HEAD + k * ROW, w, ROW);
+            let cr = Rect::new(PAD, r.y + (ROW - COVER.1) / 2, COVER.0, COVER.1);
+            self.cover(&c.id, &c.thumb, cr);
+            let tx = cr.x + cr.w + 30;
+            let tw = w - tx - PAD;
+            self.para(tx, r.y + 22, T_TITLE, BLACK, &c.title, tw, 2);
+            let mut meta = Vec::new();
+            if !c.author.is_empty() {
+                meta.push(c.author.clone());
+            }
+            if c.eps > 0 {
+                meta.push(format!("{} 话", c.eps));
+            }
+            if c.pages > 0 {
+                meta.push(format!("{} 页", c.pages));
+            }
+            if c.finished {
+                meta.push("完结".into());
+            }
+            if c.likes > 0 {
+                meta.push(format!("♥{}", c.likes));
+            }
+            let mh = self.line_h(T_META);
+            self.text(tx, r.y + ROW - 22 - mh, T_META, GRAY, &meta.join(" · "), tw);
+            ui::fill(&mut self.canvas, Rect::new(PAD, r.y + ROW - 1, w - 2 * PAD, 1), LIGHT);
+            self.hits.push((r, Act::Open(i)));
+        }
+        if l.items.is_empty() {
+            let h = self.h();
+            self.centered(Rect::new(0, HEAD, w, h - HEAD - FOOT), T_BTN, GRAY, "这里还没有漫画");
+        }
+        self.footer(l.screen, screens);
+    }
+
+    fn render_cats(&mut self, names: &[String], screen: usize) {
+        let w = self.w();
+        self.header("分类", Some("返回"), "");
+        let per = self.cats_per_screen();
+        let cw = (w - 2 * PAD - 2 * 24) / 3;
+        for (k, name) in names.iter().skip(screen * per).take(per).enumerate() {
+            let r = Rect::new(PAD + (k % 3) * (cw + 24), HEAD + 40 + (k / 3) * 144, cw, 120);
+            self.button(r, name, T_META + 4.0, Some(Act::Cat(name.clone())), false);
+        }
+        self.footer(screen, names.len().div_ceil(per));
+    }
+
+    fn render_comic(&mut self, v: &ComicView) {
+        let w = self.w();
+        let c = &v.comic;
+        self.header("详情", Some("返回"), if v.offline { "离线（用的是缓存）" } else { "" });
+        let cr = Rect::new(PAD, HEAD + 30, BIG_COVER.0, BIG_COVER.1);
+        self.cover(&c.id, &c.thumb, cr);
+        let tx = cr.x + cr.w + 36;
+        let tw = w - tx - PAD;
+        let mut y = cr.y;
+        y += self.para(tx, y, T_TITLE + 2.0, BLACK, &c.title, tw, 4) + 16;
+        if !c.author.is_empty() {
+            y += self.para(tx, y, T_META, GRAY, &c.author, tw, 2) + 10;
+        }
+        let mut meta = vec![format!("{} 话", v.eps.len().max(c.eps as usize))];
+        if c.pages > 0 {
+            meta.push(format!("{} 页", c.pages));
+        }
+        meta.push(if c.finished { "完结".into() } else { "连载中".into() });
+        y += self.para(tx, y, T_META, GRAY, &meta.join(" · "), tw, 1) + 10;
+        if !c.categories.is_empty() {
+            self.para(tx, y, T_META - 2.0, GRAY, &c.categories.join("  "), tw, (cr.y + cr.h).saturating_sub(y) / self.line_h(T_META - 2.0));
+        }
+        let mut y = cr.y + cr.h + 30;
+        let desc_h = 3 * self.line_h(T_META);
+        if !v.desc.is_empty() {
+            self.para(PAD, y, T_META, BLACK, &v.desc, w - 2 * PAD, 3);
+        }
+        y += desc_h + 20;
+        let last = pica_cli::last_ep(&self.dir, &c.id);
+        let (label, order) = match last.and_then(|o| v.eps.iter().find(|e| e.order == o)) {
+            Some(e) => (format!("继续阅读 · {}", ep_label(e)), e.order),
+            None => match v.eps.first() {
+                Some(e) => (format!("开始阅读 · {}", ep_label(e)), e.order),
+                None => ("没有章节".to_string(), 0),
+            },
+        };
+        self.button(Rect::new(PAD, y, w - 2 * PAD, 130), &label, T_BTN, (order > 0).then_some(Act::Read(order)), order > 0);
+        y += 130 + 30;
+        self.text(PAD, y, T_META, GRAY, &format!("章节（共 {} 话）    {READ_HINT}", v.eps.len()), w - 2 * PAD);
+        y += self.line_h(T_META) + 16;
+        let per = self.eps_per_screen();
+        let cw = (w - 2 * PAD - (EPS_COLS - 1) * 20) / EPS_COLS;
+        for (k, e) in v.eps.iter().skip(v.screen * per).take(per).enumerate() {
+            let r = Rect::new(PAD + (k % EPS_COLS) * (cw + 20), y + (k / EPS_COLS) * EPS_ROW, cw, EPS_ROW - 20);
+            self.button(r, &ep_label(e), T_META, Some(Act::Read(e.order)), Some(e.order) == last);
+        }
+        self.footer(v.screen, v.eps.len().div_ceil(per));
+    }
+
+    // ------------------------------------------------------------------ screen output
+
+    fn present(&mut self, flash: bool) -> Result<(), String> {
+        let flash = flash || self.since_flash >= 5;
+        self.since_flash = if flash { 0 } else { self.since_flash + 1 };
+        let Some(d) = self.d.as_mut() else { return Ok(()) };
+        d.blit(&self.canvas, 0, 0);
+        d.refresh(0, 0, 0, 0, wfm_by_name("GC16").unwrap(), flash, false).map(|_| ())
+    }
+
+    /// Feedback for a tap: the button turns black at once (DU is the fastest waveform).
+    fn highlight(&mut self, r: Rect) -> Result<(), String> {
+        ui::invert(&mut self.canvas, r);
+        match self.d.as_mut() {
+            Some(d) => push_rect(d, &self.canvas, r, "DU", false),
+            None => Ok(()),
+        }
+    }
+
+    /// A "loading" box in the middle of the screen (left there until the next full redraw).
+    fn draw_busy(&mut self, text: &str) -> Rect {
+        let (w, h) = (self.w(), self.h());
+        let r = Rect::new(w / 6, h / 2 - 110, w * 2 / 3, 220);
+        ui::fill(&mut self.canvas, r, WHITE);
+        ui::frame(&mut self.canvas, r, 5, BLACK);
+        self.centered(r, T_BTN, BLACK, text);
+        r
+    }
+
+    fn busy(&mut self, text: &str) {
+        let r = self.draw_busy(text);
+        if let Some(d) = self.d.as_mut() {
+            let _ = push_rect(d, &self.canvas, r, "DU", false);
+        }
+    }
+
+    /// Draw covers that have arrived into their places on the current screen.
+    fn update_covers(&mut self) -> Result<(), String> {
+        let fresh = self.covers.poll();
+        if fresh.is_empty() {
+            return Ok(());
+        }
+        let mut dirty = Rect::default();
+        for (id, url, r) in self.slots.clone() {
+            if fresh.contains(&id) {
+                self.cover(&id, &url, r);
+                dirty = dirty.union(&r);
+            }
+        }
+        match self.d.as_mut() {
+            Some(d) if dirty.w > 0 => push_rect(d, &self.canvas, dirty, "GC16", false),
+            _ => Ok(()),
+        }
+    }
+
+    // ------------------------------------------------------------------ data
+
+    fn recent_path(&self) -> PathBuf {
+        self.dir.join("recent.tsv")
+    }
+
+    /// Recently read comics, newest first (id, title, author, cover URL per line).
+    fn recent(&self) -> Vec<Comic> {
+        let text = std::fs::read_to_string(self.recent_path()).unwrap_or_default();
+        text.lines()
+            .filter_map(|l| {
+                let f: Vec<&str> = l.split('\t').collect();
+                (f.len() >= 4 && f[0].len() == 24).then(|| Comic {
+                    id: f[0].into(),
+                    title: f[1].into(),
+                    author: f[2].into(),
+                    thumb: f[3].into(),
+                    eps: f.get(4).and_then(|n| n.parse().ok()).unwrap_or(0),
+                    pages: 0,
+                    finished: false,
+                    likes: 0,
+                    categories: vec![],
+                })
+            })
+            .collect()
+    }
+
+    fn add_recent(&self, c: &Comic, eps: usize) {
+        let clean = |s: &str| s.replace(['\t', '\n'], " ");
+        let mut text = format!("{}\t{}\t{}\t{}\t{eps}\n", c.id, clean(&c.title), clean(&c.author), c.thumb);
+        for old in self.recent().iter().filter(|o| o.id != c.id).take(99) {
+            text += &format!("{}\t{}\t{}\t{}\t{}\n", old.id, clean(&old.title), clean(&old.author), old.thumb, old.eps);
+        }
+        if let Err(e) = pica_cli::save(&self.recent_path(), &text) {
+            eprintln!("recent: {e}");
+        }
+    }
+
+    fn fetch_list(&self, src: &Source, page: u64) -> Result<Listing, String> {
+        match src {
+            Source::Fav => self.api()?.favourites(page).map_err(err),
+            Source::Rank(tt) => self.api()?.ranking(tt).map_err(err),
+            Source::Cat(name) => self.api()?.category(name, page).map_err(err),
+            Source::Recent => {
+                let comics = self.recent();
+                let total = comics.len() as u64;
+                Ok(Listing { comics, page: 1, pages: 1, total })
+            }
+        }
+    }
+
+    fn open_list(&mut self, title: &str, src: Source) -> Result<Flow, String> {
+        if !matches!(src, Source::Recent) {
+            self.busy("正在加载…");
+        }
+        let l = self.fetch_list(&src, 1)?;
+        let total = (l.total as usize).max(l.comics.len());
+        self.stack.push(View::List(ListView { title: title.into(), src, items: l.comics, total, server_page: l.page.max(1), server_pages: l.pages.max(1), screen: 0 }));
+        Ok(Flow::Redraw(true))
+    }
+
+    fn categories(&mut self) -> Result<Vec<String>, String> {
+        let path = self.dir.join("cache").join("categories.txt");
+        match self.api().and_then(|c| c.categories().map_err(err)) {
+            Ok(names) => {
+                let _ = pica_cli::save(&path, &names.join("\n"));
+                Ok(names)
+            }
+            Err(e) => match std::fs::read_to_string(&path) {
+                Ok(t) if !t.trim().is_empty() => Ok(t.lines().map(String::from).collect()),
+                _ => Err(e),
+            },
+        }
+    }
+
+    /// A comic's details and chapters: from the server (saved for later), or from what was saved
+    /// when the server cannot be reached.
+    fn open_comic(&mut self, id: &str) -> Result<(), String> {
+        self.busy("正在加载漫画…");
+        let cdir = self.dir.join("cache").join(id);
+        let online = self.api().and_then(|c| {
+            let (comic, raw) = c.comic(id).map_err(err)?;
+            let eps = c.eps(id).map_err(err)?;
+            Ok((comic, raw, eps))
+        });
+        let (comic, raw, eps, offline) = match online {
+            Ok((comic, raw, eps)) => {
+                let _ = pica_cli::save(&cdir.join("comic.json"), &raw.to_string());
+                let text: String = eps.iter().map(|e| format!("{}\t{}\n", e.order, e.title.replace(['\t', '\n'], " "))).collect();
+                let _ = pica_cli::save(&cdir.join("eps.tsv"), &text);
+                (comic, raw, eps, false)
+            }
+            Err(e) => {
+                let raw: serde_json::Value = std::fs::read_to_string(cdir.join("comic.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).ok_or(e.clone())?;
+                let eps: Vec<Ep> = std::fs::read_to_string(cdir.join("eps.tsv"))
+                    .unwrap_or_default()
+                    .lines()
+                    .filter_map(|l| l.split_once('\t').and_then(|(o, t)| Some(Ep { order: o.parse().ok()?, title: t.into() })))
+                    .collect();
+                if eps.is_empty() {
+                    return Err(e);
+                }
+                (pica::comic_from(&raw), raw, eps, true)
+            }
+        };
+        let desc = raw.get("description").and_then(|d| d.as_str()).unwrap_or_default().trim().to_string();
+        let mut v = ComicView { comic, desc, eps, screen: 0, offline };
+        self.focus_last(&mut v);
+        self.stack.push(View::Comic(v));
+        Ok(())
+    }
+
+    /// Show the page of chapters that holds the one last read.
+    fn focus_last(&self, v: &mut ComicView) {
+        if let Some(i) = pica_cli::last_ep(&self.dir, &v.comic.id).and_then(|o| v.eps.iter().position(|e| e.order == o)) {
+            v.screen = i / self.eps_per_screen();
+        }
+    }
+
+    // ------------------------------------------------------------------ actions
+
+    fn act(&mut self, a: Act) -> Result<Flow, String> {
+        match a {
+            Act::Quit => Ok(Flow::Exit),
+            Act::Back => {
+                if self.stack.len() > 1 {
+                    self.stack.pop();
+                    Ok(Flow::Redraw(true))
+                } else {
+                    Ok(Flow::Exit)
+                }
+            }
+            Act::Fav => self.open_list("我的收藏", Source::Fav),
+            Act::Rank(tt) => self.open_list(rank_title(tt), Source::Rank(tt)),
+            Act::Cat(name) => self.open_list(&format!("分类 · {name}"), Source::Cat(name)),
+            Act::Recent => self.open_list("最近阅读", Source::Recent),
+            Act::Cats => {
+                self.busy("正在加载分类…");
+                let names = self.categories()?;
+                self.stack.push(View::Cats { names, screen: 0 });
+                Ok(Flow::Redraw(true))
+            }
+            Act::Open(i) => {
+                let id = match self.stack.last() {
+                    Some(View::List(l)) => l.items.get(i).map(|c| c.id.clone()),
+                    _ => None,
+                };
+                self.open_comic(&id.ok_or("列表已经变了")?)?;
+                Ok(Flow::Redraw(true))
+            }
+            Act::Continue => {
+                let c = self.recent().into_iter().next().ok_or("还没有读过漫画")?;
+                self.open_comic(&c.id)?;
+                let order = pica_cli::last_ep(&self.dir, &c.id).unwrap_or(1);
+                self.read(order)
+            }
+            Act::Prev | Act::Next => {
+                let fwd = a == Act::Next;
+                self.turn(fwd)?;
+                Ok(Flow::Redraw(false))
+            }
+            Act::Read(order) => self.read(order),
+        }
+    }
+
+    /// Next/previous screen of the current list, categories or chapters.
+    fn turn(&mut self, fwd: bool) -> Result<(), String> {
+        let (rows, cats, eps) = (self.rows_per_screen(), self.cats_per_screen(), self.eps_per_screen());
+        let step = |s: usize, n: usize| if fwd { (s + 1).min(n.saturating_sub(1)) } else { s.saturating_sub(1) };
+        // A server-paged list may need its next page first.
+        let more = match self.stack.last() {
+            Some(View::List(l)) if fwd && (l.screen + 2) * rows > l.items.len() && l.server_page < l.server_pages => Some((l.src.clone(), l.server_page + 1)),
+            _ => None,
+        };
+        if let Some((src, page)) = more {
+            self.busy("正在加载…");
+            let got = self.fetch_list(&src, page)?;
+            if let Some(View::List(l)) = self.stack.last_mut() {
+                l.items.extend(got.comics);
+                l.server_page = page;
+                l.server_pages = got.pages.max(page);
+            }
+        }
+        match self.stack.last_mut() {
+            Some(View::List(l)) => l.screen = step(l.screen, l.total.max(l.items.len()).div_ceil(rows).min(l.items.len().div_ceil(rows))),
+            Some(View::Cats { names, screen }) => *screen = step(*screen, names.len().div_ceil(cats)),
+            Some(View::Comic(v)) => v.screen = step(v.screen, v.eps.len().div_ceil(eps)),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Read from chapter `order` of the comic on top; at the end of a chapter go on to the next.
+    fn read(&mut self, order: u64) -> Result<Flow, String> {
+        let (comic, orders) = match self.stack.last() {
+            Some(View::Comic(v)) => (v.comic.clone(), v.eps.iter().map(|e| e.order).collect::<Vec<_>>()),
+            _ => return Err("没有打开漫画".into()),
+        };
+        let (Some(mut d), Some(mut t)) = (self.d.take(), self.t.take()) else { return Err("没有屏幕（shot 模式不能阅读）".into()) };
+        let r = self.read_loop(&mut d, &mut t, &comic, &orders, order);
+        self.d = Some(d);
+        self.t = Some(t);
+        self.since_flash = 99;
+        if let Some(View::Comic(mut v)) = self.stack.pop() {
+            self.focus_last(&mut v);
+            self.stack.push(View::Comic(v));
+        }
+        r
+    }
+
+    fn read_loop(&mut self, d: &mut Display, t: &mut TouchDevice, comic: &Comic, orders: &[u64], mut order: u64) -> Result<Flow, String> {
+        let id = &comic.id;
+        let mut from_start = false;
+        loop {
+            let r = self.draw_busy(&format!("正在打开第 {order} 话…"));
+            let _ = push_rect(d, &self.canvas, r, "DU", false);
+            let (title, list) = pica_cli::chapter(self.api().ok(), &self.dir, id, order).map_err(|e| if self.api.logged_in() { e } else { format!("{e}\n\n{LOGIN_HINT}") })?;
+            let mut o = self.o.clone();
+            o.files = vec![format!("pica:{id}:{order}")];
+            o.pages = pica_cli::remote_pages(&self.dir, id, order, &list, self.fetch.clone());
+            o.from_start = from_start;
+            let bm = crate::Bookmark::new(&o, Some(self.state.as_str()));
+            let stop = pica_cli::background(&o.pages, bm.start(&o).0, 2);
+            pica_cli::last_ep_store(&self.dir, id).save(order as usize, 0, &title)?;
+            self.add_recent(comic, orders.len());
+            println!("reading {id} chapter {order} ({} pages)", o.pages.len());
+            let out = crate::flip_loop(d, t, &o, &bm, true);
+            stop.store(true, Ordering::Relaxed);
+            match out? {
+                Outcome::Quit => return Ok(Flow::Redraw(true)),
+                Outcome::Idle => return Ok(Flow::Exit),
+                Outcome::End => match orders.iter().find(|&&n| n > order) {
+                    Some(&n) => {
+                        order = n;
+                        from_start = true;
+                    }
+                    None => return Ok(Flow::Redraw(true)),
+                },
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ main loop
+
+    fn run(&mut self) -> Result<(), String> {
+        self.render();
+        self.present(true)?;
+        let idle = Duration::from_secs(self.o.secs.max(60));
+        let mut last_input = Instant::now();
+        let mut down: Option<(usize, usize)> = None;
+        loop {
+            if last_input.elapsed() >= idle {
+                println!("idle timeout ({}s)", idle.as_secs());
+                return Ok(());
+            }
+            let evs = self.t.as_mut().ok_or("no touch")?.poll(Duration::from_millis(100)).map_err(|e| e.to_string())?;
+            if crate::REDRAW.swap(false, Ordering::Relaxed) {
+                println!("redraw (SIGUSR1)");
+                self.render();
+                self.present(true)?;
+            }
+            if let Some(u) = self.profile_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+                self.user = Some(u);
+                if matches!(self.stack.last(), Some(View::Home)) {
+                    self.render();
+                    self.present(false)?;
+                }
+            }
+            self.update_covers()?;
+            for ev in evs {
+                let (mx, my) = match (self.t.as_ref(), self.d.as_ref()) {
+                    (Some(t), Some(d)) => crate::map_touch(t, d, ev.x, ev.y),
+                    _ => continue,
+                };
+                match ev.phase {
+                    Phase::Down => {
+                        down = Some((mx, my));
+                        continue;
+                    }
+                    Phase::Move => continue,
+                    Phase::Up => {}
+                }
+                let Some((x0, y0)) = down.take() else { continue };
+                let (dx, dy) = (mx as i64 - x0 as i64, my as i64 - y0 as i64);
+                let swipe = dx.abs() > (self.w() / 8) as i64 && dx.abs() > 2 * dy.abs();
+                let hit = if swipe {
+                    // Swipe left = next screen, like turning a page.
+                    let a = if dx < 0 { Act::Next } else { Act::Prev };
+                    self.hits.iter().any(|(_, h)| *h == a).then_some((None, a))
+                } else {
+                    self.hits.iter().find(|(r, _)| r.contains(mx, my) && r.contains(x0, y0)).map(|(r, a)| (Some(*r), a.clone()))
+                };
+                let Some((rect, a)) = hit else { continue };
+                if !crate::accept_tap(&mut last_input) {
+                    continue;
+                }
+                println!("tap {a:?}");
+                if let Some(r) = rect {
+                    self.highlight(r)?;
+                }
+                let flow = self.act(a).unwrap_or_else(|e| {
+                    eprintln!("error: {e}");
+                    self.stack.push(View::Message(e));
+                    Flow::Redraw(true)
+                });
+                match flow {
+                    Flow::Exit => return Ok(()),
+                    Flow::Redraw(flash) => {
+                        self.render();
+                        self.present(flash)?;
+                    }
+                }
+                last_input = Instant::now();
+                // The screen changed: the rest of this batch was aimed at the old one.
+                break;
+            }
+        }
+    }
+}
+
+fn ep_label(e: &Ep) -> String {
+    let t = e.title.trim();
+    if t.is_empty() {
+        format!("第 {} 话", e.order)
+    } else {
+        t.to_string()
+    }
+}
+
+/// `kpw6 pica ui [reader options]`: run under kpw6-run.sh (it takes the screen over).
+pub fn run(dir: &Path, args: &[String]) -> Result<(), String> {
+    crate::install_redraw_handler();
+    let mut o = crate::parse(args)?;
+    if !args.iter().any(|a| a == "--secs") {
+        o.secs = 900;
+    }
+    let d = Display::open(false)?;
+    let t = crate::open_touch(&o)?;
+    let mut app = App::new(dir, Some(d), Some(t), o)?;
+    app.run()
+}
+
+/// `kpw6 pica shot VIEW OUT.png [--no-covers]`.
+pub fn shot(dir: &Path, args: &[String]) -> Result<(), String> {
+    let (Some(view), Some(out)) = (args.first(), args.get(1)) else {
+        return Err("用法：kpw6 pica shot home|fav|rank|cats|cat:名称|recent|comic:ID|msg 输出.png [--no-covers] [--next N]".into());
+    };
+    let mut app = App::new(dir, None, None, crate::parse(&[])?)?;
+    app.no_covers = args.iter().any(|a| a == "--no-covers");
+    if let Some(rx) = app.profile_rx.take() {
+        app.user = rx.recv_timeout(Duration::from_secs(20)).ok();
+    }
+    let a = match view.as_str() {
+        "home" => None,
+        "fav" => Some(Act::Fav),
+        "rank" => Some(Act::Rank("H24")),
+        "cats" => Some(Act::Cats),
+        "recent" => Some(Act::Recent),
+        "msg" => {
+            app.stack.push(View::Message(LOGIN_HINT.into()));
+            None
+        }
+        v => {
+            if let Some(name) = v.strip_prefix("cat:") {
+                Some(Act::Cat(name.into()))
+            } else if let Some(id) = v.strip_prefix("comic:") {
+                app.open_comic(id).map_err(|e| e.to_string())?;
+                None
+            } else {
+                return Err(format!("不认识的画面 {v}"));
+            }
+        }
+    };
+    if let Some(a) = a {
+        if let Err(e) = app.act(a) {
+            app.stack.push(View::Message(e));
+        }
+    }
+    let next: usize = args.iter().position(|a| a == "--next").and_then(|i| args.get(i + 1)?.parse().ok()).unwrap_or(0);
+    for _ in 0..next {
+        app.turn(true)?;
+    }
+    app.render();
+    let until = Instant::now() + Duration::from_secs(30);
+    while app.covers.busy() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(100));
+        app.update_covers()?;
+    }
+    app.update_covers()?;
+    ui::write_png(&app.canvas, out)?;
+    println!("{out}: {} 个可点区域", app.hits.len());
+    for (r, a) in &app.hits {
+        println!("  {a:?} @ {},{} {}x{}", r.x, r.y, r.w, r.h);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn comic(i: usize) -> Comic {
+        Comic {
+            id: format!("{i:024x}"),
+            title: format!("第{i}本 很长很长的标题 with some Latin words 和日本語のタイトルも入っています {i}"),
+            author: "作者".into(),
+            eps: 3,
+            pages: 60,
+            finished: i % 2 == 0,
+            likes: 10 * i as u64,
+            categories: vec!["長篇".into(), "全彩".into()],
+            thumb: String::new(),
+        }
+    }
+
+    fn app() -> Option<App> {
+        Fonts::load().ok()?;
+        let dir = std::env::temp_dir().join(format!("kpw6-pica-ui-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
+        a.no_covers = true;
+        Some(a)
+    }
+
+    /// Every tappable area lies on the canvas, and buttons do not overlap.
+    fn check_hits(a: &App) {
+        for (i, (r, act)) in a.hits.iter().enumerate() {
+            assert!(r.w > 0 && r.h > 0 && r.x + r.w <= a.w() && r.y + r.h <= a.h(), "{act:?} {r:?}");
+            for (q, b) in &a.hits[i + 1..] {
+                let apart = r.x + r.w <= q.x || q.x + q.w <= r.x || r.y + r.h <= q.y || q.y + q.h <= r.y;
+                assert!(apart, "{act:?} {r:?} overlaps {b:?} {q:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn screens_render_and_page() {
+        let Some(mut a) = app() else { return };
+        a.render();
+        check_hits(&a);
+        assert!(a.hits.iter().any(|(_, x)| *x == Act::Fav) && a.hits.iter().any(|(_, x)| *x == Act::Quit));
+        // A list of 20 shown 6 at a time, with a second server page of 5 more.
+        let items: Vec<Comic> = (0..20).map(comic).collect();
+        a.stack.push(View::List(ListView { title: "测试".into(), src: Source::Recent, items, total: 25, server_page: 1, server_pages: 1, screen: 0 }));
+        a.render();
+        check_hits(&a);
+        assert_eq!(a.hits.iter().filter(|(_, x)| matches!(x, Act::Open(_))).count(), a.rows_per_screen());
+        assert!(a.hits.iter().any(|(_, x)| *x == Act::Next) && !a.hits.iter().any(|(_, x)| *x == Act::Prev));
+        for _ in 0..10 {
+            a.turn(true).unwrap();
+        }
+        a.render();
+        check_hits(&a);
+        let Some(View::List(l)) = a.stack.last() else { panic!() };
+        // Only 20 items exist locally (the server has no page 2 here): the last screen holds them.
+        assert_eq!(l.screen, 20usize.div_ceil(a.rows_per_screen()) - 1);
+        assert!(a.hits.iter().any(|(_, x)| *x == Act::Open(19)));
+        a.act(Act::Back).unwrap();
+        // Categories and a comic with many chapters.
+        a.stack.push(View::Cats { names: (0..40).map(|i| format!("分类{i}")).collect(), screen: 0 });
+        a.render();
+        check_hits(&a);
+        assert_eq!(a.hits.iter().filter(|(_, x)| matches!(x, Act::Cat(_))).count(), a.cats_per_screen());
+        a.stack.pop();
+        let eps: Vec<Ep> = (1..=30).map(|o| Ep { order: o, title: format!("第{o}話") }).collect();
+        a.stack.push(View::Comic(ComicView { comic: comic(7), desc: "简介 ".repeat(80), eps, screen: 0, offline: true }));
+        a.render();
+        check_hits(&a);
+        assert!(a.hits.iter().any(|(_, x)| *x == Act::Read(1)));
+        a.turn(true).unwrap();
+        a.render();
+        check_hits(&a);
+        let per = a.eps_per_screen();
+        assert!(a.hits.iter().any(|(_, x)| *x == Act::Read(per as u64 + 1)));
+        a.stack.push(View::Message(LOGIN_HINT.into()));
+        a.render();
+        check_hits(&a);
+        // Recently read: newest first, no duplicates, survives a reload.
+        a.add_recent(&comic(1), 3);
+        a.add_recent(&comic(2), 3);
+        a.add_recent(&comic(1), 3);
+        let r = a.recent();
+        assert_eq!(r.iter().map(|c| c.id.clone()).collect::<Vec<_>>(), vec![comic(1).id, comic(2).id]);
+        assert_eq!(r[0].title, comic(1).title);
+        a.stack.truncate(1);
+        a.render();
+        check_hits(&a);
+        assert!(a.hits.iter().any(|(_, x)| *x == Act::Continue));
+        // Without a token, network screens explain how to log in instead.
+        let e = a.act(Act::Fav).err().unwrap();
+        assert!(e.contains("pica login"), "{e}");
+        std::fs::remove_dir_all(&a.dir).unwrap();
+    }
+}
+

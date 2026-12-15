@@ -25,7 +25,7 @@
 #   DISABLE_PASSCODE=1  remove the device passcode while running (KOReader always does this) [KO 210-216]
 #   STOP_RAM_JOBS=1     also stop KOReader's RAM-reclaim job list (default: only "statusbar")
 #   APP_SIGNALS=1       app handles SIGUSR1 (= "do a full-screen flashing redraw now") [OWN protocol]
-#                       (only `kpw6 flip` installs the handler; other subcommands would be killed)
+#                       (only `kpw6 flip` and `kpw6 pica ui` install the handler; others would be killed)
 #   KEEP_AWAKE=1        reset powerd's t1 (screensaver) timer every 240 s       [KO autosuspend.koplugin]
 #   KPW6_STATE, KPW6_FB, KPW6_PASSCODE_FILE   override paths (testing only)
 

@@ -93,7 +93,7 @@ impl Remote {
         got.map(Some).map_err(|e| format!("{}: {e}", self.name))
     }
 
-    fn read(&self) -> Result<Vec<u8>, String> {
+    pub fn read(&self) -> Result<Vec<u8>, String> {
         match self.ensure_cached()? {
             Some(b) => Ok(b),
             None => read_file(&self.cache),

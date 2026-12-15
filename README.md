@@ -14,21 +14,23 @@ Kindle Paperwhite 6（Bellatrix4 / MTK HWTCON）上的独立漫画阅读引擎�
 
 ## 读哔咔（PicACG，用自己的账号）
 
-在电脑上通过 SSH 操作，接口和签名与 [picacg-qt](https://github.com/tonquer/picacg-qt) 一致：
+接口和签名与 [picacg-qt](https://github.com/tonquer/picacg-qt) 一致。
 
-```sh
-ssh -t kindle /mnt/us/kpw6/kpw6 pica login 你的邮箱     # 输入密码（不回显），只保存令牌
-ssh kindle /mnt/us/kpw6/kpw6 pica search 关键词          # 也可以 fav（收藏）、rank 24h|7d|30d
-ssh kindle /mnt/us/kpw6/kpw6 pica info 1                 # 列表里的第 1 本：详情和章节
-ssh kindle sh /mnt/us/kpw6/kpw6-run.sh /mnt/us/kpw6/kpw6 pica read 1 3 --secs 1800   # 读第 3 话
-```
-
-- 边读边下：页面下载到 `/mnt/us/kpw6/pica/cache/漫画id/话/`，阅读器提前处理后面两页，后台另有两个线程按顺序下载。
-  下载完的章节可以离线读；`pica get 漫画 [话|A-B|all]` 可以先整本下载。
-- `read` 不写话号时，接着读上次那一话；同一话会回到上次的页。
-- 网络：`pica net` 测试连通性；连不上时可以用 `pica net ip=1`（或 `ip=2`）走 picacg-qt 的分流 IP，
-  也可以用 `pica net proxy=socks5://电脑IP:端口`（例如在通过 USB 连接的电脑上跑代理）。
-- 密码不会保存；令牌存在 `/mnt/us/kpw6/pica/token`（USB 存储区，插电脑时可见），`pica logout` 删除。
+1. 在电脑上登录一次（Kindle 上没有键盘）：`ssh -t kindle /mnt/us/kpw6/kpw6 pica login`。
+   密码不回显、不保存，只保存令牌（`/mnt/us/kpw6/pica/token`，`pica logout` 删除）。
+2. 把 `dist/PicACG.sh` 放进 `/mnt/us/documents/`，图书馆里会出现“哔咔漫画”（需要 KMC 的脚本入口，
+   和 kTerm、Jobman 的入口一样）。点开后：
+   - 主页：继续阅读、我的收藏、排行榜（24 小时 / 7 天 / 30 天）、分类、最近阅读、退出；
+   - 列表带封面，点一本看详情和章节；上一页/下一页，或左右滑动；
+   - 阅读时点左侧下一页、右侧上一页、顶部中间返回；读完一话自动接下一话；
+   - 15 分钟不操作自动退出，回到 Kindle 主页。
+- 边读边下：页面存到 `/mnt/us/kpw6/pica/cache/漫画id/话/`，下载过的章节和漫画详情可以离线看。
+- 命令行（SSH）也能用：`pica search 关键词`、`fav`、`rank 24h|7d|30d`、`cats`、`cat 分类`、`info 1`、
+  `get 漫画 [话|A-B|all]`（先下载），以及
+  `sh /mnt/us/kpw6/kpw6-run.sh /mnt/us/kpw6/kpw6 pica read 1 3`。
+- 网络：`pica net` 测试连通性；连不上时 `pica net ip=1`（或 `ip=2`）走 picacg-qt 的分流 IP，
+  或 `pica net proxy=socks5://电脑IP:端口`。
+- 菜单文字用 Kindle 自带字体（STHeiti、TBGothic、code2000），程序里不带字体。
 - 支持 JPEG、WebP、PNG 页面。
 
 ## 构建
@@ -40,7 +42,7 @@ ssh kindle sh /mnt/us/kpw6/kpw6-run.sh /mnt/us/kpw6/kpw6 pica read 1 3 --secs 18
 
 ## 第三方代码
 
-- rustls + ring（Apache-2.0/ISC/MIT）、ureq、serde_json、png（MIT/Apache-2.0）、webpki-roots（Mozilla 根证书，CDLA-Permissive-2.0）
+- rustls + ring（Apache-2.0/ISC/MIT）、ureq、serde_json、png、ab_glyph（MIT/Apache-2.0）、webpki-roots（Mozilla 根证书，CDLA-Permissive-2.0）
 - FBInk：GPL-3.0-or-later（静态链接，因此整个二进制按 GPLv3 分发）
 - libjpeg-turbo：IJG License + BSD-3-Clause + zlib（见 vendor/libjpeg-turbo/LICENSE.md）。
   This software is based in part on the work of the Independent JPEG Group.

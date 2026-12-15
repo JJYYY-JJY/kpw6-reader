@@ -28,6 +28,8 @@ rustls = { version = "=0.23.49", default-features = false, features = ["ring", "
 ring = "=0.17.14"   # also HMAC-SHA256 request signatures and nonces
 serde_json = "=1.0.157"
 png = { version = "=0.18.1", default-features = false }   # PicACG also serves PNG pages
+# Text for the on-screen menus, drawn with the Kindle's own fonts (STHeiti etc., loaded at run time)
+ab_glyph = { version = "=0.2.33", default-features = false, features = ["std"] }
 miniz_oxide = { version = "=0.9.1", default-features = false, features = ["with-alloc"] }
 
 [dev-dependencies]

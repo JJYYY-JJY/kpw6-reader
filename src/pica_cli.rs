@@ -13,7 +13,7 @@
 use std::io::{BufRead, IsTerminal, Write};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use crate::book::{Fetch, Page, Remote};
@@ -21,6 +21,9 @@ use crate::pica::{self, Client, Comic, Error, Listing, Net};
 use crate::progress::Progress;
 
 const HELP: &str = "\
+kpw6 pica ui                      屏幕上的哔咔（从 Kindle 图书馆里的“哔咔漫画”打开；
+                                  手动：sh /mnt/us/kpw6/kpw6-run.sh /mnt/us/kpw6/kpw6 pica ui）
+kpw6 pica shot 画面 输出.png      把 ui 的一个画面画进 PNG（不画屏，调试用）
 kpw6 pica login [邮箱]            输入密码登录（密码不回显、不保存，只保存令牌；SSH 请加 -t）
 kpw6 pica logout                  删除保存的令牌
 kpw6 pica me                      账号信息（顺便检查登录是否有效）
@@ -28,6 +31,8 @@ kpw6 pica punch                   打卡
 kpw6 pica search 关键词... [--page N]
 kpw6 pica fav [--page N]          我的收藏
 kpw6 pica rank [24h|7d|30d]       排行榜
+kpw6 pica cats                    分类列表
+kpw6 pica cat 分类名 [--page N]   某个分类的漫画
 kpw6 pica info 漫画               详情和章节列表
 kpw6 pica read 漫画 [话] [阅读器选项]   在线阅读（默认上次读到的那话，没有就第 1 话）；
                                   要接管屏幕：sh /mnt/us/kpw6/kpw6-run.sh /mnt/us/kpw6/kpw6 pica read ...
@@ -76,7 +81,28 @@ pub fn main(args: &[String]) -> Result<(), String> {
             };
             show_listing(&dir, &client(&dir, true)?.ranking(tt)?)
         }
+        "ui" => crate::pica_ui::run(&dir, rest),
+        "shot" => crate::pica_ui::shot(&dir, rest),
         "info" => info(&dir, rest),
+        "cats" => {
+            for (i, c) in client(&dir, true)?.categories()?.iter().enumerate() {
+                println!("{:3}. {c}", i + 1);
+            }
+            Ok(())
+        }
+        "cat" => {
+            let (page, words) = page_opt(rest)?;
+            let name = words.first().ok_or("用法：kpw6 pica cat 分类名 [--page N]")?;
+            show_listing(&dir, &client(&dir, true)?.category(name, page)?)
+        }
+        // Debugging: the raw JSON of a GET endpoint.
+        "api" => {
+            let path = rest.first().ok_or("用法：kpw6 pica api 路径")?;
+            let v = client(&dir, true)?.call("GET", path, None)?;
+            let text = serde_json::to_string_pretty(&v).unwrap_or_default();
+            println!("{}", text.chars().take(rest.get(1).and_then(|n| n.parse().ok()).unwrap_or(4000)).collect::<String>());
+            Ok(())
+        }
         "read" | "sim" => read(&dir, rest, cmd == "sim"),
         "get" => get(&dir, rest),
         "net" => net(&dir, rest),
@@ -87,7 +113,7 @@ pub fn main(args: &[String]) -> Result<(), String> {
     }
 }
 
-fn data_dir() -> PathBuf {
+pub(crate) fn data_dir() -> PathBuf {
     if let Some(d) = std::env::var_os("KPW6_PICA_DIR") {
         return PathBuf::from(d);
     }
@@ -99,7 +125,7 @@ fn data_dir() -> PathBuf {
 }
 
 /// Replace a small state file whole (temp file, fsync, rename).
-fn save(path: &Path, text: &str) -> Result<(), String> {
+pub(crate) fn save(path: &Path, text: &str) -> Result<(), String> {
     let err = |e: std::io::Error| format!("{}: {e}", path.display());
     if let Some(d) = path.parent() {
         std::fs::create_dir_all(d).map_err(err)?;
@@ -110,7 +136,7 @@ fn save(path: &Path, text: &str) -> Result<(), String> {
     std::fs::rename(&tmp, path).map_err(err)
 }
 
-fn load_net(dir: &Path) -> Result<Net, String> {
+pub(crate) fn load_net(dir: &Path) -> Result<Net, String> {
     let mut net = Net::default();
     if let Ok(text) = std::fs::read_to_string(dir.join("net.conf")) {
         for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
@@ -163,7 +189,7 @@ fn net_text(net: &Net) -> String {
     )
 }
 
-fn client(dir: &Path, need_login: bool) -> Result<Client, String> {
+pub(crate) fn client(dir: &Path, need_login: bool) -> Result<Client, String> {
     let token = std::fs::read_to_string(dir.join("token")).ok().map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
     if need_login && token.is_none() {
         return Err(Error::Auth("没有保存的令牌".into()).to_string());
@@ -310,16 +336,16 @@ fn info(dir: &Path, rest: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn last_ep_store(dir: &Path, id: &str) -> Progress {
+pub(crate) fn last_ep_store(dir: &Path, id: &str) -> Progress {
     Progress::new(&dir.join("last-ep.txt"), &[format!("pica:{id}")])
 }
 
-fn last_ep(dir: &Path, id: &str) -> Option<u64> {
+pub(crate) fn last_ep(dir: &Path, id: &str) -> Option<u64> {
     last_ep_store(dir, id).load().map(|(order, _, _)| order as u64)
 }
 
 /// The fetcher behind remote pages.
-struct Images(Client);
+pub(crate) struct Images(pub(crate) Client);
 
 impl Fetch for Images {
     fn fetch(&self, url: &str) -> Result<Vec<u8>, String> {
@@ -339,7 +365,7 @@ fn ext_of(name: &str) -> &'static str {
 
 /// The chapter's page list: from its pages.tsv if it was fetched before (works offline), else
 /// from the API (then saved). Returns the chapter title and (file name, URL) per page.
-fn chapter(c: Option<&Client>, dir: &Path, id: &str, order: u64) -> Result<(String, Vec<(String, String)>), String> {
+pub(crate) fn chapter(c: Option<&Client>, dir: &Path, id: &str, order: u64) -> Result<(String, Vec<(String, String)>), String> {
     let cdir = dir.join("cache").join(id).join(order.to_string());
     let manifest = cdir.join("pages.tsv");
     if let Ok(text) = std::fs::read_to_string(&manifest) {
@@ -375,7 +401,7 @@ fn clean_stale_tmp(cdir: &Path) {
     }
 }
 
-fn remote_pages(dir: &Path, id: &str, order: u64, list: &[(String, String)], fetch: Arc<dyn Fetch>) -> Vec<Page> {
+pub(crate) fn remote_pages(dir: &Path, id: &str, order: u64, list: &[(String, String)], fetch: Arc<dyn Fetch>) -> Vec<Page> {
     let cdir = dir.join("cache").join(id).join(order.to_string());
     clean_stale_tmp(&cdir);
     list.iter()
@@ -384,15 +410,17 @@ fn remote_pages(dir: &Path, id: &str, order: u64, list: &[(String, String)], fet
 }
 
 /// Download pages in the background, `threads` at a time, starting at `from` and wrapping
-/// around, so the reader finds them cached. Detached: the process exiting ends them.
-fn background(pages: &[Page], from: usize, threads: usize) {
+/// around, so the reader finds them cached. Detached: the process exiting ends them, and so
+/// does setting the returned flag (after the page each thread is on).
+pub(crate) fn background(pages: &[Page], from: usize, threads: usize) -> Arc<AtomicBool> {
+    let stop = Arc::new(AtomicBool::new(false));
     let remotes: Arc<Vec<Arc<Remote>>> = Arc::new(pages.iter().filter_map(|p| if let Page::Remote(r) = p { Some(r.clone()) } else { None }).collect());
     let next = Arc::new(AtomicUsize::new(0));
     for _ in 0..threads {
-        let (remotes, next) = (remotes.clone(), next.clone());
+        let (remotes, next, stop) = (remotes.clone(), next.clone(), stop.clone());
         let _ = std::thread::Builder::new().name("pica-dl".into()).spawn(move || loop {
             let k = next.fetch_add(1, Ordering::Relaxed);
-            if k >= remotes.len() {
+            if k >= remotes.len() || stop.load(Ordering::Relaxed) {
                 return;
             }
             let r = &remotes[(from + k) % remotes.len()];
@@ -401,6 +429,7 @@ fn background(pages: &[Page], from: usize, threads: usize) {
             }
         });
     }
+    stop
 }
 
 fn parse_ep(arg: &str) -> Option<u64> {
@@ -441,7 +470,7 @@ fn read(dir: &Path, rest: &[String], sim: bool) -> Result<(), String> {
     let state = o.state.clone().unwrap_or_else(|| crate::DEFAULT_STATE.into());
     let names: Vec<String> = o.pages.iter().map(Page::name).collect();
     let from = if o.from_start { 0 } else { Progress::new(Path::new(&state), &o.files).load().and_then(|s| crate::progress::resolve(&s, &names)).map_or(0, |p| p.0) };
-    background(&o.pages, from, 2);
+    let _ = background(&o.pages, from, 2);
     last_ep_store(dir, &id).save(order as usize, 0, &title)?;
     if sim {
         crate::cmd_sim(&o)

@@ -1,0 +1,356 @@
+//! Drawing for the on-screen menus: a grayscale canvas, rectangles, pictures and text.
+//!
+//! Text uses the Kindle's own fonts, read at run time (nothing is bundled): STHeiti for Chinese,
+//! then TBGothic (Japanese) and code2000 for characters STHeiti lacks. `$KPW6_FONTS` overrides
+//! the list (colon-separated; `file.ttc#N` picks face N of a collection).
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::os::fd::AsRawFd;
+use std::rc::Rc;
+
+use ab_glyph::{point, Font, FontRef, GlyphId, PxScale, ScaleFont};
+
+use crate::img::pipeline::{self, Dither, Filter, Gray};
+
+pub const WHITE: u8 = 0xFF;
+pub const BLACK: u8 = 0x00;
+pub const GRAY: u8 = 0x55;
+pub const LIGHT: u8 = 0xBB;
+
+const KINDLE_FONTS: &[&str] = &["/usr/java/lib/fonts/STHeitiMedium.ttf", "/usr/java/lib/fonts/TBGothicMed_213.ttf", "/usr/java/lib/fonts/code2000.ttf"];
+/// For previews on a desktop Linux (index 2 of Noto Sans CJK is the Simplified Chinese face).
+const DESKTOP_FONTS: &[&str] = &["/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc#2", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Rect {
+    pub x: usize,
+    pub y: usize,
+    pub w: usize,
+    pub h: usize,
+}
+
+impl Rect {
+    pub const fn new(x: usize, y: usize, w: usize, h: usize) -> Self {
+        Rect { x, y, w, h }
+    }
+    pub fn contains(&self, x: usize, y: usize) -> bool {
+        x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
+    }
+    pub fn union(&self, o: &Rect) -> Rect {
+        if self.w == 0 || self.h == 0 {
+            return *o;
+        }
+        let (x, y) = (self.x.min(o.x), self.y.min(o.y));
+        Rect { x, y, w: (self.x + self.w).max(o.x + o.w) - x, h: (self.y + self.h).max(o.y + o.h) - y }
+    }
+}
+
+pub fn fill(g: &mut Gray, r: Rect, v: u8) {
+    let x1 = (r.x + r.w).min(g.w);
+    if r.x >= x1 {
+        return;
+    }
+    for y in r.y..(r.y + r.h).min(g.h) {
+        g.px[y * g.w + r.x..y * g.w + x1].fill(v);
+    }
+}
+
+/// A `t`-pixel border inside `r`.
+pub fn frame(g: &mut Gray, r: Rect, t: usize, v: u8) {
+    fill(g, Rect::new(r.x, r.y, r.w, t), v);
+    fill(g, Rect::new(r.x, (r.y + r.h).saturating_sub(t), r.w, t), v);
+    fill(g, Rect::new(r.x, r.y, t, r.h), v);
+    fill(g, Rect::new((r.x + r.w).saturating_sub(t), r.y, t, r.h), v);
+}
+
+pub fn invert(g: &mut Gray, r: Rect) {
+    for y in r.y..(r.y + r.h).min(g.h) {
+        for p in &mut g.px[y * g.w + r.x.min(g.w)..y * g.w + (r.x + r.w).min(g.w)] {
+            *p = !*p;
+        }
+    }
+}
+
+/// Copy `img` with its top-left at (x, y), clipped.
+pub fn blit(g: &mut Gray, img: &Gray, x: usize, y: usize) {
+    let cw = img.w.min(g.w.saturating_sub(x));
+    for r in 0..img.h.min(g.h.saturating_sub(y)) {
+        g.px[(y + r) * g.w + x..(y + r) * g.w + x + cw].copy_from_slice(&img.row(r)[..cw]);
+    }
+}
+
+/// `img` scaled to fill `box_` (cropping the overflow, centred), dithered to the panel's 16 grays.
+pub fn cover_fit(img: &Gray, bw: usize, bh: usize) -> Gray {
+    if img.w == 0 || img.h == 0 || bw == 0 || bh == 0 {
+        return Gray::new(bw, bh, LIGHT);
+    }
+    // Source window with the box's aspect ratio.
+    let (sw, sh) = if img.w * bh > img.h * bw { (img.h * bw / bh, img.h) } else { (img.w, img.w * bh / bw) };
+    let (sw, sh) = (sw.clamp(1, img.w), sh.clamp(1, img.h));
+    let r = pipeline::Rect { x: (img.w - sw) / 2, y: (img.h - sh) / 2, w: sw, h: sh };
+    let mut s = pipeline::resample_rect(img, r, bw, bh, Filter::Tent);
+    pipeline::quantize16(&mut s, Dither::BlueNoise);
+    s
+}
+
+/// Map a font file for the life of the process (the CJK font is 10 MB: only the glyphs used
+/// are ever paged in).
+fn map_file(path: &str) -> Option<&'static [u8]> {
+    let f = std::fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len() as usize;
+    if len == 0 {
+        return None;
+    }
+    // SAFETY: read-only private mapping of a regular file, never unmapped (leaked on purpose);
+    // system font files are not modified while we run.
+    unsafe {
+        let p = libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ, libc::MAP_PRIVATE, f.as_raw_fd(), 0);
+        if p == libc::MAP_FAILED {
+            return None;
+        }
+        Some(std::slice::from_raw_parts(p as *const u8, len))
+    }
+}
+
+struct Glyph {
+    /// Offset of the bitmap from the pen position (top is relative to the baseline).
+    left: i32,
+    top: i32,
+    w: usize,
+    h: usize,
+    cov: Vec<u8>,
+    advance: f32,
+}
+
+pub struct Fonts {
+    faces: Vec<FontRef<'static>>,
+    cache: RefCell<HashMap<(usize, u16, u32), Rc<Glyph>>>,
+}
+
+impl Fonts {
+    pub fn load() -> Result<Self, String> {
+        let list: Vec<String> = match std::env::var("KPW6_FONTS") {
+            Ok(v) if !v.is_empty() => v.split(':').map(String::from).collect(),
+            _ => KINDLE_FONTS.iter().chain(DESKTOP_FONTS).map(|s| s.to_string()).collect(),
+        };
+        let mut faces = Vec::new();
+        for spec in &list {
+            let (path, index) = match spec.rsplit_once('#') {
+                Some((p, i)) => (p, i.parse().unwrap_or(0)),
+                None => (spec.as_str(), 0),
+            };
+            if let Some(data) = map_file(path) {
+                if let Ok(f) = FontRef::try_from_slice_and_index(data, index) {
+                    faces.push(f);
+                }
+            }
+        }
+        if faces.is_empty() {
+            return Err(format!("找不到中文字体（试过 {}）", list.join("、")));
+        }
+        Ok(Fonts { faces, cache: RefCell::new(HashMap::new()) })
+    }
+
+    /// The first face that has `c`, and its glyph.
+    fn face_for(&self, c: char) -> (usize, GlyphId) {
+        for (i, f) in self.faces.iter().enumerate() {
+            let id = f.glyph_id(c);
+            if id.0 != 0 {
+                return (i, id);
+            }
+        }
+        (0, self.faces[0].glyph_id(c))
+    }
+
+    fn glyph(&self, c: char, size: f32) -> Rc<Glyph> {
+        let (fi, id) = self.face_for(c);
+        let key = (fi, id.0, size.to_bits());
+        if let Some(g) = self.cache.borrow().get(&key) {
+            return g.clone();
+        }
+        let font = &self.faces[fi];
+        let scale = PxScale::from(size);
+        let advance = font.as_scaled(scale).h_advance(id);
+        let mut g = Glyph { left: 0, top: 0, w: 0, h: 0, cov: Vec::new(), advance };
+        if let Some(og) = font.outline_glyph(id.with_scale_and_position(scale, point(0.0, 0.0))) {
+            let b = og.px_bounds();
+            g.left = b.min.x as i32;
+            g.top = b.min.y as i32;
+            g.w = b.width() as usize;
+            g.h = b.height() as usize;
+            g.cov = vec![0; g.w * g.h];
+            let (w, h) = (g.w, g.h);
+            let cov = &mut g.cov;
+            og.draw(|x, y, a| {
+                if (x as usize) < w && (y as usize) < h {
+                    cov[y as usize * w + x as usize] = (a.clamp(0.0, 1.0) * 255.0) as u8;
+                }
+            });
+        }
+        let g = Rc::new(g);
+        self.cache.borrow_mut().insert(key, g.clone());
+        g
+    }
+
+    /// Distance from the top of a line to its baseline.
+    pub fn ascent(&self, size: f32) -> f32 {
+        self.faces[0].as_scaled(PxScale::from(size)).ascent()
+    }
+
+    /// Distance from the baseline to the bottom of a line (negative).
+    pub fn descent(&self, size: f32) -> f32 {
+        self.faces[0].as_scaled(PxScale::from(size)).descent()
+    }
+
+    pub fn width(&self, size: f32, s: &str) -> usize {
+        s.chars().map(|c| self.glyph(c, size).advance).sum::<f32>().ceil() as usize
+    }
+
+    /// Draw one line with its top at `y`, clipped to `clip`; returns the width drawn.
+    pub fn draw(&self, g: &mut Gray, x: usize, y: usize, size: f32, color: u8, s: &str, clip: Rect) -> usize {
+        let base = y as f32 + self.ascent(size);
+        let mut pen = x as f32;
+        for c in s.chars() {
+            let gl = self.glyph(c, size);
+            let ox = pen.round() as i32 + gl.left;
+            let oy = base.round() as i32 + gl.top;
+            for r in 0..gl.h {
+                let py = oy + r as i32;
+                if py < clip.y as i32 || py >= (clip.y + clip.h).min(g.h) as i32 {
+                    continue;
+                }
+                for col in 0..gl.w {
+                    let px = ox + col as i32;
+                    if px < clip.x as i32 || px >= (clip.x + clip.w).min(g.w) as i32 {
+                        continue;
+                    }
+                    let a = gl.cov[r * gl.w + col] as i32;
+                    if a == 0 {
+                        continue;
+                    }
+                    let d = &mut g.px[py as usize * g.w + px as usize];
+                    *d = (*d as i32 + (color as i32 - *d as i32) * a / 255) as u8;
+                }
+            }
+            pen += gl.advance;
+        }
+        (pen - x as f32).ceil() as usize
+    }
+
+    /// Break `s` into at most `max_lines` lines of at most `max_w` pixels (anywhere: CJK has no
+    /// spaces; Latin words are kept whole when they fit). An overflowing last line ends in "…".
+    pub fn wrap(&self, size: f32, s: &str, max_w: usize, max_lines: usize) -> Vec<String> {
+        let max_w = max_w as f32;
+        let mut lines: Vec<String> = Vec::new();
+        let mut cur = String::new();
+        let mut w = 0.0;
+        let chars: Vec<char> = s.chars().map(|c| if c == '\n' || c == '\t' { ' ' } else { c }).collect();
+        let mut i = 0;
+        while i < chars.len() {
+            let c = chars[i];
+            if cur.is_empty() && c == ' ' {
+                i += 1;
+                continue;
+            }
+            let a = self.glyph(c, size).advance;
+            if w + a > max_w && !cur.is_empty() {
+                // Move a partial Latin word to the next line when it fits there.
+                if c.is_ascii_alphanumeric() {
+                    if let Some(sp) = cur.rfind(' ') {
+                        let tail: String = cur[sp + 1..].to_string();
+                        if !tail.is_empty() && self.width(size, &tail) as f32 + a <= max_w * 0.6 {
+                            cur.truncate(sp);
+                            lines.push(std::mem::take(&mut cur));
+                            w = self.width(size, &tail) as f32;
+                            cur = tail;
+                            continue;
+                        }
+                    }
+                }
+                lines.push(std::mem::take(&mut cur));
+                w = 0.0;
+                if lines.len() == max_lines {
+                    break;
+                }
+                continue;
+            }
+            cur.push(c);
+            w += a;
+            i += 1;
+        }
+        if !cur.is_empty() && lines.len() < max_lines {
+            lines.push(cur);
+        }
+        if i < chars.len() {
+            // Truncated: end the last line with an ellipsis that fits.
+            if let Some(last) = lines.last_mut() {
+                let ell = self.glyph('…', size).advance;
+                while !last.is_empty() && self.width(size, last) as f32 + ell > max_w {
+                    last.pop();
+                }
+                *last = last.trim_end().to_string() + "…";
+            }
+        }
+        lines
+    }
+
+    /// One line, shortened with "…" to fit.
+    pub fn fit(&self, size: f32, s: &str, max_w: usize) -> String {
+        self.wrap(size, s, max_w, 1).pop().unwrap_or_default()
+    }
+}
+
+pub fn write_png(g: &Gray, path: &str) -> Result<(), String> {
+    let f = std::fs::File::create(path).map_err(|e| format!("{path}: {e}"))?;
+    let mut e = png::Encoder::new(std::io::BufWriter::new(f), g.w as u32, g.h as u32);
+    e.set_color(png::ColorType::Grayscale);
+    e.set_depth(png::BitDepth::Eight);
+    e.write_header().and_then(|mut w| w.write_image_data(&g.px)).map_err(|e| format!("{path}: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rects() {
+        let r = Rect::new(10, 20, 30, 40);
+        assert!(r.contains(10, 20) && r.contains(39, 59) && !r.contains(40, 20) && !r.contains(10, 60));
+        assert_eq!(r.union(&Rect::new(0, 0, 5, 5)), Rect::new(0, 0, 40, 60));
+        assert_eq!(Rect::default().union(&r), r);
+        let mut g = Gray::new(8, 8, WHITE);
+        frame(&mut g, Rect::new(1, 1, 6, 6), 1, BLACK);
+        assert_eq!(g.px.iter().filter(|&&p| p == BLACK).count(), 20);
+        invert(&mut g, Rect::new(0, 0, 100, 1));
+        assert!(g.row(0).iter().all(|&p| p == BLACK));
+        let c = cover_fit(&Gray::new(300, 400, 0x80), 50, 100);
+        assert_eq!((c.w, c.h), (50, 100));
+    }
+
+    /// Needs a CJK font on the machine (the Kindle's, via $KPW6_FONTS, or Noto Sans CJK).
+    #[test]
+    fn text_wraps_and_draws() {
+        let Ok(f) = Fonts::load() else { return };
+        let s = 40.0;
+        let one = f.width(s, "漫");
+        assert!(one > 20 && one <= 48, "{one}");
+        let lines = f.wrap(s, "一二三四五六七八九十", one * 4 + 2, 2);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].chars().count(), 4);
+        assert!(lines[1].ends_with('…'), "{lines:?}");
+        assert!(f.width(s, &lines[1]) <= one * 4 + 2);
+        assert_eq!(f.wrap(s, "短", 500, 3), vec!["短".to_string()]);
+        let w = f.width(s, "hello world");
+        let l = f.wrap(s, "hello world", w - 5, 2);
+        assert_eq!(l, vec!["hello".to_string(), "world".to_string()]);
+        let mut g = Gray::new(200, 60, WHITE);
+        let drawn = f.draw(&mut g, 4, 4, s, BLACK, "漫画", Rect::new(0, 0, 200, 60));
+        assert!(drawn >= 2 * one - 1);
+        assert!(g.px.iter().filter(|&&p| p < 0x80).count() > 100);
+        // Clipped: nothing outside the clip rectangle changes.
+        let mut g = Gray::new(200, 60, WHITE);
+        f.draw(&mut g, 4, 4, s, BLACK, "漫画漫画", Rect::new(0, 0, 50, 60));
+        assert!((0..60).all(|y| g.px[y * 200 + 50..y * 200 + 200].iter().all(|&p| p == WHITE)));
+    }
+}

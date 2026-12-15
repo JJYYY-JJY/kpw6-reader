@@ -139,6 +139,8 @@ pub struct Comic {
     pub finished: bool,
     pub likes: u64,
     pub categories: Vec<String>,
+    /// Cover image URL ("" when the listing has none).
+    pub thumb: String,
 }
 
 /// One page of a paged listing.
@@ -186,7 +188,21 @@ pub fn comic_from(v: &Value) -> Comic {
             .and_then(Value::as_array)
             .map(|a| a.iter().filter_map(|c| c.as_str().map(String::from)).collect())
             .unwrap_or_default(),
+        thumb: v.get("thumb").map(|t| (s(t, "fileServer"), s(t, "path"))).filter(|(f, p)| !f.is_empty() && !p.is_empty()).map(|(f, p)| image_url(&f, &p)).unwrap_or_default(),
     }
+}
+
+/// Percent-encode a query value (UTF-8; unreserved characters stay).
+pub fn url_encode(v: &str) -> String {
+    v.bytes()
+        .map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") })
+        .collect()
+}
+
+/// `data.categories`: the browsable categories (web links such as the forum are left out).
+pub fn categories_from(data: &Value) -> Result<Vec<String>> {
+    let a = data.get("categories").and_then(Value::as_array).ok_or_else(|| other("响应里没有 categories"))?;
+    Ok(a.iter().filter(|c| c.get("isWeb").and_then(Value::as_bool) != Some(true)).map(|c| s(c, "title")).filter(|t| !t.is_empty()).collect())
 }
 
 /// `data.comics`: either a paged object (`docs`, `page`, `pages`, `total`) or a plain array
@@ -223,6 +239,15 @@ pub fn eps_from(data: &Value) -> Result<(Vec<Ep>, u64)> {
 /// applies (the API sometimes doubles "static" or adds a "tobeimg"/"tobs" prefix that the image
 /// servers no longer serve).
 pub fn image_url(file_server: &str, path: &str) -> String {
+    // Covers come as image-proxy paths, tobeimg/SIG/OPTIONS/BASE64URL(original URL).EXT; the
+    // proxy refuses our requests, the original (served like chapter pages) does not.
+    if let Some(rest) = path.strip_prefix("tobeimg/") {
+        let last = rest.rsplit('/').next().unwrap_or_default();
+        let stem = last.rsplit_once('.').map_or(last, |(s, _)| s);
+        if let Some(u) = base64url(stem).and_then(|b| String::from_utf8(b).ok()).filter(|u| u.starts_with("https://") || u.starts_with("http://")) {
+            return u;
+        }
+    }
     let u = if file_server.ends_with("static/") { format!("{file_server}{path}") } else { format!("{}/static/{path}", file_server.trim_end_matches('/')) };
     u.replace("static/static", "static").replace("static/tobeimg/", "static/").replace("static/tobs/", "static/")
 }
@@ -411,6 +436,15 @@ impl Client {
         listing_from(&self.call("GET", &format!("users/favourite?s=dd&page={page}"), None)?)
     }
 
+    pub fn categories(&self) -> Result<Vec<String>> {
+        categories_from(&self.call("GET", "categories", None)?)
+    }
+
+    /// Comics of one category, newest first.
+    pub fn category(&self, name: &str, page: u64) -> Result<Listing> {
+        listing_from(&self.call("GET", &format!("comics?page={page}&c={}&s=dd", url_encode(name)), None)?)
+    }
+
     /// `tt`: H24, D7 or D30.
     pub fn ranking(&self, tt: &str) -> Result<Listing> {
         listing_from(&self.call("GET", &format!("comics/leaderboard?tt={tt}&ct=VC"), None)?)
@@ -571,6 +605,9 @@ mod tests {
         assert_eq!(image_url("https://s3.picacomic.com/", "tobeimg/x.jpg"), "https://s3.picacomic.com/static/x.jpg");
         assert_eq!(image_url("https://s3.picacomic.com/static/", "static/x.jpg"), "https://s3.picacomic.com/static/x.jpg");
         assert_eq!(image_url("https://a.b", "tobs/y.png"), "https://a.b/static/y.png");
+        // A cover from a real listing: the proxied original.
+        let p = "tobeimg/9yT3YaEGN2lihrwqUNqmPlUrlxr80OYlyExP1DsJous/rs:fill:300:400:0/g:sm/aHR0cHM6Ly9zdG9yYWdlLWIucGljYWNvbWljLmNvbS9zdGF0aWMvc3ViX3N0b3JhZ2VfMS9iNy9hNS9iN2E1MzRjYS0zZGE4LTRkNjItYWI4MC1jMjEyMDg2YWU5ZmIuanBn.jpg";
+        assert_eq!(image_url("https://storage-b.picacomic.com", p), "https://storage-b.picacomic.com/static/sub_storage_1/b7/a5/b7a534ca-3da8-4d62-ab80-c212086ae9fb.jpg");
     }
 
     #[test]

@@ -17,7 +17,8 @@
 //!                                      end and back), --pause-ms between turns, --refresh-ms per page
 //!
 //!   kpw6 pica ...                      PicACG (哔咔) with your own account: login, search, fav,
-//!                                      rank, info, read (online, cached), get; `kpw6 pica` for help
+//!                                      rank, info, read (online, cached), get, and `pica ui`, the
+//!                                      on-screen app (library entry: dist/PicACG.sh); `kpw6 pica` for help
 //!
 //! FILE may be an image (JPEG/WebP/PNG), a directory of images, or a .cbz/.zip archive; directory
 //! and archive pages are read in natural order (p2 before p10).
@@ -32,7 +33,9 @@ mod hal;
 mod img;
 mod pica;
 mod pica_cli;
+mod pica_ui;
 mod progress;
+mod ui;
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -401,7 +404,7 @@ fn cmd_cls() -> Result<(), String> {
     Ok(())
 }
 
-static REDRAW: AtomicBool = AtomicBool::new(false);
+pub(crate) static REDRAW: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn on_usr1(_: libc::c_int) {
     REDRAW.store(true, Ordering::Relaxed);
@@ -630,12 +633,30 @@ fn cmd_flip(o: &Opts) -> Result<(), String> {
     install_redraw_handler();
     let mut d = Display::open(false)?;
     let mut t = open_touch(o)?;
+    // Only on the Kindle by default: never drop state files into a host's /mnt/us.
+    let bm = Bookmark::new(o, Path::new("/mnt/us/kpw6").is_dir().then_some(DEFAULT_STATE));
+    flip_loop(&mut d, &mut t, o, &bm, false)?;
+    Ok(())
+}
+
+/// Why `flip_loop` returned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Outcome {
+    /// Tap on the top middle.
+    Quit,
+    /// No taps for `--secs`.
+    Idle,
+    /// A forward turn on the last page (only with `stop_at_end`).
+    End,
+}
+
+/// The reader on an open screen and touchscreen. A forward turn on the last page returns
+/// `End` when `stop_at_end`, else it does nothing.
+fn flip_loop(d: &mut Display, t: &mut TouchDevice, o: &Opts, bm: &Bookmark, stop_at_end: bool) -> Result<Outcome, String> {
     let (w, h) = (d.w(), d.h());
     let mut r = Reader::new(o, w, h);
     let mut heading = true; // last page turn was forward
-    // Only on the Kindle by default: never drop state files into a host's /mnt/us.
-    let bm = Bookmark::new(o, Path::new("/mnt/us/kpw6").is_dir().then_some(DEFAULT_STATE));
-    let mut cur = r.show(&mut d, bm.start(o), heading, false)?;
+    let mut cur = r.show(d, bm.start(o), heading, false)?;
     bm.save(o, cur);
     let idle = Duration::from_secs(o.secs.max(30));
     let mut last_input = Instant::now();
@@ -645,11 +666,10 @@ fn cmd_flip(o: &Opts) -> Result<(), String> {
         r.tick(cur.0, heading);
         if REDRAW.swap(false, Ordering::Relaxed) {
             println!("redraw (SIGUSR1)");
-            r.show(&mut d, cur, heading, true)?;
+            r.show(d, cur, heading, true)?;
         }
         for ev in evs {
-            last_input = Instant::now();
-            let (mx, my) = map_touch(&t, &d, ev.x, ev.y);
+            let (mx, my) = map_touch(t, d, ev.x, ev.y);
             match ev.phase {
                 Phase::Down => {
                     down_at = Some((mx, my));
@@ -659,12 +679,15 @@ fn cmd_flip(o: &Opts) -> Result<(), String> {
                 Phase::Up => {}
             }
             let Some((dx0, dy0)) = down_at.take() else { continue };
+            if !accept_tap(&mut last_input) {
+                continue;
+            }
             let dx = mx as i64 - dx0 as i64;
             let dy = my as i64 - dy0 as i64;
             let swipe = dx.abs() > (w / 8) as i64 && dx.abs() > 2 * dy.abs();
             if !swipe && my < h / 10 && mx > w * 3 / 10 && mx < w * 7 / 10 {
                 println!("quit");
-                return Ok(());
+                return Ok(Outcome::Quit);
             }
             // Manga (RTL): tap left / swipe right advances. LTR mirrors both.
             let (fwd, back) = if swipe {
@@ -674,8 +697,17 @@ fn cmd_flip(o: &Opts) -> Result<(), String> {
                 let (left, right) = (mx < w * 2 / 5, mx > w * 3 / 5);
                 if o.ltr { (right, left) } else { (left, right) }
             };
-            let Some(target) = (if fwd || back { r.step(cur, fwd) } else { None }) else { continue };
-            match r.show(&mut d, target, fwd, false) {
+            if !(fwd || back) {
+                continue;
+            }
+            let Some(target) = r.step(cur, fwd) else {
+                if fwd && stop_at_end {
+                    println!("end");
+                    return Ok(Outcome::End);
+                }
+                continue;
+            };
+            match r.show(d, target, fwd, false) {
                 Ok(p) => {
                     (cur, heading) = (p, fwd);
                     bm.save(o, cur);
@@ -685,7 +717,45 @@ fn cmd_flip(o: &Opts) -> Result<(), String> {
         }
     }
     println!("idle timeout ({}s)", idle.as_secs());
-    Ok(())
+    Ok(Outcome::Idle)
+}
+
+/// Taps that reach us never reach powerd (the touchscreen is grabbed), so its idle timer would
+/// start the screensaver ~10 minutes after the launch tap however much the user reads. Report
+/// activity like a touch would, at most once a minute (as KOReader does).
+fn note_activity() {
+    static LAST: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if last.is_some_and(|t| t.elapsed() < Duration::from_secs(60)) || !Path::new("/usr/bin/lipc-set-prop").exists() {
+        return;
+    }
+    *last = Some(Instant::now());
+    let _ = std::process::Command::new("lipc-set-prop")
+        .args(["-i", "com.lab126.powerd", "touchScreenSaverTimeout", "1"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(|mut c| std::thread::spawn(move || c.wait()));
+}
+
+/// Whether the screen is on (not the screensaver). Unknown (not a Kindle) counts as on.
+fn screen_awake() -> bool {
+    match std::process::Command::new("lipc-get-prop").args(["com.lab126.powerd", "state"]).output() {
+        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).trim() == "active",
+        _ => true,
+    }
+}
+
+/// A completed tap: after a pause long enough for the screensaver to have come on, check that
+/// it is not showing (a tap on the screensaver must not turn a page under it).
+fn accept_tap(last_input: &mut Instant) -> bool {
+    if last_input.elapsed() > Duration::from_secs(60) && !screen_awake() {
+        println!("tap ignored: screen is asleep");
+        return false;
+    }
+    *last_input = Instant::now();
+    note_activity();
+    true
 }
 
 /// The flip reader driven by a script instead of touches, on a screen that draws nothing: checks
