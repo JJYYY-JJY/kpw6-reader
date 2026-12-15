@@ -2546,6 +2546,11 @@ mod tests {
         check_hits(&a);
         assert_eq!(a.hits.iter().filter(|(_, x)| matches!(x, Act::Toggle(_))).count(), ITEMS.len());
         assert_eq!(a.hits.iter().filter(|(_, x)| matches!(x, Act::Net(_))).count(), pica_cli::NET_ITEMS.len());
+        // Every choice fits beside its label.
+        let shown = ITEMS.iter().flat_map(|it| it.choices.iter().map(|c| c.1));
+        for v in shown.chain(pica_cli::NET_ITEMS.iter().flat_map(|i| i.2.iter().map(|c| c.1))) {
+            assert!(a.fonts.width(T_BTN, v) <= a.w() - 2 * PAD - 360, "{v}");
+        }
         // Network settings: each tap the next choice, kept in net.conf; round to the start.
         let net_conf = a.dir.join("net.conf");
         let conf = || std::fs::read_to_string(&net_conf).unwrap_or_default();

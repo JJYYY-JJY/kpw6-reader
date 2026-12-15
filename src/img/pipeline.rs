@@ -84,6 +84,26 @@ pub fn is_spread(w: usize, h: usize) -> bool {
     w > h && w >= 2
 }
 
+/// `g` turned a quarter turn counter-clockwise: its top at the left, to be read with the
+/// Kindle turned to the right. Copied in blocks so both images are walked cache-friendly.
+pub fn rotate_ccw(g: &Gray) -> Gray {
+    let (w, h) = (g.w, g.h);
+    let mut out = Gray::new(h, w, 0);
+    const B: usize = 32;
+    for by in (0..h).step_by(B) {
+        for bx in (0..w).step_by(B) {
+            for y in by..(by + B).min(h) {
+                let row = &g.px[y * w..(y + 1) * w];
+                for x in bx..(bx + B).min(w) {
+                    // (x, y) goes to (y, w - 1 - x).
+                    out.px[(w - 1 - x) * h + y] = row[x];
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Split a spread at the fold into (left, right) halves.
 pub fn split_spread(r: Rect) -> (Rect, Rect) {
     let lw = r.w / 2;
@@ -931,6 +951,19 @@ mod tests {
 
     fn test_image(w: usize, h: usize, seed: u32) -> Gray {
         synth(w, h, seed)
+    }
+
+    #[test]
+    fn rotate_ccw_puts_the_top_at_the_left() {
+        // 3 wide, 2 tall: a b c / d e f  turned counter-clockwise:  c f / b e / a d
+        let g = Gray { w: 3, h: 2, px: vec![1, 2, 3, 4, 5, 6] };
+        let r = rotate_ccw(&g);
+        assert_eq!((r.w, r.h, r.px), (2, 3, vec![3, 6, 2, 5, 1, 4]));
+        // Larger than a block, odd sizes: four turns give it back.
+        let g = Gray { w: 70, h: 45, px: (0..70 * 45).map(|i| (i * 7 % 251) as u8).collect() };
+        let back = rotate_ccw(&rotate_ccw(&rotate_ccw(&rotate_ccw(&g))));
+        assert_eq!((back.w, back.h), (70, 45));
+        assert!(back.px == g.px);
     }
 
     #[test]

@@ -22,7 +22,7 @@ pub const ITEMS: &[Item] = &[
     Item { key: "dither", label: "抖动", choices: &[("fs", "误差扩散"), ("bn", "蓝噪声"), ("bayer", "网格"), ("none", "不抖动")] },
     Item { key: "direction", label: "翻页", choices: &[("rtl", "点左侧下一页（日漫）"), ("ltr", "点右侧下一页")] },
     Item { key: "flash", label: "全屏刷新", choices: &[("8", "每 8 页"), ("4", "每 4 页"), ("16", "每 16 页"), ("never", "只在黑页之后")] },
-    Item { key: "split", label: "横向跨页", choices: &[("on", "拆成两页"), ("off", "整张缩小")] },
+    Item { key: "split", label: "横向跨页", choices: &[("on", "拆成两页"), ("off", "整张缩小"), ("rotate", "转 90° 整张看（Kindle 向右转）")] },
     Item { key: "strip", label: "长条漫", choices: &[("on", "按屏切开"), ("off", "整张缩小")] },
     Item { key: "crop", label: "白边", choices: &[("on", "裁掉"), ("off", "保留")] },
 ];
@@ -90,6 +90,7 @@ impl Settings {
         o.ltr = self.value("direction") == "ltr";
         o.flash_every = self.value("flash").parse().unwrap_or(u32::MAX);
         o.split = self.value("split") == "on";
+        o.rotate = self.value("split") == "rotate";
         o.strip = self.value("strip") == "on";
         o.crop = self.value("crop") == "on";
     }
@@ -126,8 +127,8 @@ mod tests {
         let def = crate::parse(&[]).unwrap();
         let mut o = def.clone();
         Settings::load(&dir).apply(&mut o);
-        assert_eq!((o.color, o.levels, o.sharpen, o.gamma, o.dither, o.ltr, o.flash_every, o.split, o.crop, o.strip),
-            (def.color, def.levels, def.sharpen, def.gamma, def.dither, def.ltr, def.flash_every, def.split, def.crop, def.strip));
+        assert_eq!((o.color, o.levels, o.sharpen, o.gamma, o.dither, o.ltr, o.flash_every, o.split, o.rotate, o.crop, o.strip),
+            (def.color, def.levels, def.sharpen, def.gamma, def.dither, def.ltr, def.flash_every, def.split, def.rotate, def.crop, def.strip));
         // Every choice of every item parses, survives a reload, and the cycle wraps.
         let mut s = Settings::load(&dir);
         for i in 0..ITEMS.len() {

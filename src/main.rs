@@ -34,6 +34,7 @@
 //!                --no-levels (keep a scan's gray paper/ink)  --sharpen A (default 0.5, 0 = off)
 //!                --luma (colour pages as plain luma, not contrast-keeping gray)
 //!                (landscape images are split into two pages at the fold, in reading order)
+//!                --rotate-spreads (instead, landscape images turned to fill the screen whole)
 //!                --webp-ref (decode WebP with pure-Rust image-webp instead of libwebp)
 //! Refresh opts:  --wfm NAME  --flash  --hwdither  --flash-every N  --ltr
 
@@ -108,6 +109,9 @@ struct Opts {
     flash_every: u32,
     ltr: bool,
     split: bool,
+    /// Landscape images turned a quarter turn to fill the screen whole (read with the Kindle
+    /// turned); used instead of `split`.
+    rotate: bool,
     /// Cut long strips (webtoons) into screens at the screen's width.
     strip: bool,
     script: Option<String>,
@@ -146,6 +150,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         flash_every: 8,
         ltr: false,
         split: true,
+        rotate: false,
         strip: true,
         script: None,
         pause_ms: 800,
@@ -207,6 +212,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             "--flash-every" => o.flash_every = val(&mut it, a)?.parse().map_err(|_| "bad --flash-every")?,
             "--ltr" => o.ltr = true,
             "--no-split" => o.split = false,
+            "--rotate-spreads" => (o.split, o.rotate) = (false, true),
             "--no-strip" => o.strip = false,
             "--state" => o.state = Some(val(&mut it, a)?),
             "--from-start" => o.from_start = true,
@@ -246,6 +252,10 @@ fn decode_source(page: &book::Page, o: &Opts, t: &mut Timings, lap: &mut Instant
     if !chroma.is_empty() {
         drop(chroma);
         t.lap("color", lap);
+    }
+    if o.rotate && pipeline::is_spread(g.w, g.h) {
+        g = pipeline::rotate_ccw(&g);
+        t.lap("rotate", lap);
     }
     Ok((g, colour))
 }
@@ -1248,6 +1258,39 @@ mod tests {
     /// Mean of a gray image.
     fn mean(g: &Gray) -> f64 {
         g.px.iter().map(|&v| v as f64).sum::<f64>() / g.px.len() as f64
+    }
+
+    #[test]
+    fn spreads_split_shrink_or_turn() {
+        // A spread: the top quarter black, the rest white.
+        let dir = std::env::temp_dir().join(format!("kpw6-spread-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("s.png");
+        let (pw, ph) = (1600, 1150);
+        let px = (0..pw * ph).map(|i| if i / pw < ph / 4 { 0 } else { 255 }).collect();
+        ui::write_png(&Gray { w: pw, h: ph, px }, path.to_str().unwrap()).unwrap();
+        let (w, h) = (1272, 1696);
+        let shown = |extra: &[&str]| {
+            let mut args = vec![path.to_str().unwrap().to_string(), "--no-crop".into()];
+            args.extend(extra.iter().map(|s| s.to_string()));
+            let mut o = parse(&args).unwrap();
+            o.levels = false;
+            o.sharpen = 0.0;
+            prepare(&o.pages[0], w, h, &o, &mut Timings::default()).unwrap()
+        };
+        let split = shown(&[]);
+        assert_eq!(split.len(), 2);
+        let whole = shown(&["--no-split"]);
+        assert_eq!((whole.len(), whole[0].w), (1, w));
+        // Turned: one page, upright with the Kindle turned right (the top at the left), filling
+        // the screen's height: a third larger than shrunk whole.
+        let turned = shown(&["--rotate-spreads"]);
+        assert_eq!((turned.len(), turned[0].h), (1, h));
+        let g = &turned[0];
+        assert!(g.w * g.h > whole[0].w * whole[0].h * 3 / 2, "{}x{}", g.w, g.h);
+        let col = |x: usize| (0..g.h).map(|y| g.px[y * g.w + x] as f64).sum::<f64>() / g.h as f64;
+        assert!(col(g.w / 10) < 10.0 && col(g.w * 9 / 10) > 245.0, "{} {}", col(g.w / 10), col(g.w * 9 / 10));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
