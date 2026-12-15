@@ -361,8 +361,23 @@ fn chapter(c: Option<&Client>, dir: &Path, id: &str, order: u64) -> Result<(Stri
     Ok((title, pages))
 }
 
+/// Remove half-written downloads (`.NAME.PID.tmp`) left by kpw6 processes that are gone, e.g.
+/// a background download cut off when the reader quit.
+fn clean_stale_tmp(cdir: &Path) {
+    let Ok(rd) = std::fs::read_dir(cdir) else { return };
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Some(stem) = name.strip_prefix('.').and_then(|n| n.strip_suffix(".tmp")) else { continue };
+        let pid = stem.rsplit('.').next().and_then(|p| p.parse::<u32>().ok());
+        if pid.is_some_and(|p| p != std::process::id() && !Path::new(&format!("/proc/{p}")).exists()) {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
 fn remote_pages(dir: &Path, id: &str, order: u64, list: &[(String, String)], fetch: Arc<dyn Fetch>) -> Vec<Page> {
     let cdir = dir.join("cache").join(id).join(order.to_string());
+    clean_stale_tmp(&cdir);
     list.iter()
         .map(|(f, u)| Page::Remote(Arc::new(Remote { name: format!("{id}/{order}/{f}"), url: u.clone(), cache: cdir.join(f), fetch: fetch.clone() })))
         .collect()
@@ -707,5 +722,17 @@ mod tests {
         assert_eq!(resolve_comic(&dir, "cccccccccccccccccccccccc").unwrap(), "cccccccccccccccccccccccc");
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!((ext_of("A.PNG"), ext_of("x.jpeg"), ext_of("noext")), ("png", "jpg", "jpg"));
+        // Stale temp files of dead processes go; our own and live ones stay.
+        let d = std::env::temp_dir().join(format!("kpw6-pica-tmp-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let mine = format!(".0001.jpg.{}.tmp", std::process::id());
+        for f in [".0002.jpg.999999999.tmp", mine.as_str(), ".0003.jpg.1.tmp", "0004.jpg"] {
+            std::fs::write(d.join(f), b"x").unwrap();
+        }
+        clean_stale_tmp(&d);
+        let mut left: Vec<String> = std::fs::read_dir(&d).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        assert_eq!(left, [mine.as_str(), ".0003.jpg.1.tmp", "0004.jpg"], "pid 1 is alive");
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }
