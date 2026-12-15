@@ -547,6 +547,16 @@ def main():
                 if s == "ld":
                     app.shot("cat-by-likes")
             app.tap_act("Back", "cats")
+            # 随机本子, the first tile: a batch, and 换一批 brings another.
+            app.tap_act("Random", "list")
+            first = sorted(k for k in app.hits() if k.startswith("Open("))
+            if len(first) < 5:
+                raise Fail(f"随机本子: {sorted(app.hits())}")
+            at = app.mark()
+            app.tap_act("Sort", "list")
+            app.wait(r"^random 12 comics$", after=at)
+            app.shot("random")
+            app.tap_act("Back", "cats")
             app.tap_act("Back", "home")
 
         def local_shelf():

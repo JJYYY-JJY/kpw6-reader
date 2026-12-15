@@ -544,6 +544,11 @@ impl Client {
         listing_from(&self.call("GET", &format!("comics/leaderboard?tt={tt}&ct=VC"), None)?)
     }
 
+    /// 随机本子: a batch of comics the server picks at random (not paged; ask again for more).
+    pub fn random(&self) -> Result<Listing> {
+        listing_from(&self.call("GET", "comics/random", None)?)
+    }
+
     pub fn comic(&self, id: &str) -> Result<(Comic, Value)> {
         check_id(id)?;
         let d = self.call("GET", &format!("comics/{id}"), None)?;

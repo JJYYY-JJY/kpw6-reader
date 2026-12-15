@@ -217,6 +217,11 @@ class Handler(BaseHTTPRequestHandler):
             return self.ok({"categories": cats})
         if p.path == "users/favourite":
             return self.ok({"comics": paged([comic(i % 12 + 1, self.base) for i in range(25)], page, 20)})
+        if p.path == "comics/random":
+            # A different batch each time: the 12 comics, rotated by how often it was asked.
+            Handler.stats["random"] = Handler.stats.get("random", 0) + 1
+            off = Handler.stats["random"] * 5
+            return self.ok({"comics": [comic((i + off) % 12 + 1, self.base) for i in range(12)]})
         if p.path == "comics/leaderboard":
             off = {"H24": 0, "D7": 3, "D30": 6}.get(q.get("tt", ["H24"])[0], 0)
             return self.ok({"comics": [comic((i + off) % 12 + 1, self.base) for i in range(9)]})

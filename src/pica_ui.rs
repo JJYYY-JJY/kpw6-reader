@@ -76,6 +76,8 @@ enum Act {
     LoginField(bool),
     /// Today's 打卡.
     Punch,
+    /// 随机本子.
+    Random,
     Shift,
     Symbols,
     ShowPass,
@@ -131,6 +133,8 @@ enum Source {
     Search(String),
     /// Every comic (newest first, or another order).
     All,
+    /// 随机本子: a batch the server picks (换一批 asks for another).
+    Random,
 }
 
 struct ListView {
@@ -570,6 +574,16 @@ impl App {
         ui::fill(&mut self.canvas, Rect::new(0, HEAD - 4, w, 4), BLACK);
     }
 
+    /// Frame the text `header` put on the right, and make it (and the header's right end) a
+    /// button.
+    fn header_chip(&mut self, right: &str, act: Act) {
+        let w = self.w();
+        let rw = self.fonts.width(T_META, right).min(w / 3);
+        let r = Rect::new(w - PAD - rw - 20, 28, rw + 40, HEAD - 56);
+        ui::frame(&mut self.canvas, r, 2, GRAY);
+        self.hits.push((Rect::new(r.x, 0, w - r.x, HEAD - 4), act));
+    }
+
     fn footer(&mut self, screen: usize, screens: usize) {
         self.footer_with(screen > 0, screen + 1 < screens, &format!("{} / {}", screen + 1, screens.max(1)));
     }
@@ -658,10 +672,7 @@ impl App {
         let right = if punch { format!("{user} · 打卡") } else { user };
         self.header("哔咔漫画", None, &right);
         if punch {
-            let rw = self.fonts.width(T_META, &right).min(w / 3);
-            let r = Rect::new(w - PAD - rw - 20, 28, rw + 40, HEAD - 56);
-            ui::frame(&mut self.canvas, r, 2, GRAY);
-            self.hits.push((Rect::new(r.x, 0, w - r.x, HEAD - 4), Act::Punch));
+            self.header_chip(&right, Act::Punch);
         }
         let bw = w - 2 * PAD;
         let mut y = HEAD + 40;
@@ -1130,9 +1141,12 @@ impl App {
             Some(s) => format!("{} ⇅", s.1),
             None => l.right.clone(),
         };
-        // 最近阅读: 清空 on the right (再点清空 after the first tap).
+        // 最近阅读: 清空 on the right (再点清空 after the first tap); 随机本子: 换一批.
         let clear = matches!(l.src, Source::Recent) && !l.items.is_empty();
-        let right = if !clear {
+        let random = matches!(l.src, Source::Random);
+        let right = if random {
+            "换一批".to_string()
+        } else if !clear {
             right
         } else if self.armed == Some(Act::ClearRecent) {
             "再点一次清空".to_string()
@@ -1140,11 +1154,8 @@ impl App {
             "清空".to_string()
         };
         self.header(&l.title, Some("返回"), &right);
-        if order.is_some() || clear {
-            let rw = self.fonts.width(T_META, &right).min(w / 3);
-            let r = Rect::new(w - PAD - rw - 20, 28, rw + 40, HEAD - 56);
-            ui::frame(&mut self.canvas, r, 2, GRAY);
-            self.hits.push((Rect::new(r.x, 0, w - r.x, HEAD - 4), if clear { Act::ClearRecent } else { Act::Sort }));
+        if order.is_some() || clear || random {
+            self.header_chip(&right, if clear { Act::ClearRecent } else { Act::Sort });
         }
         let n = self.rows_per_screen();
         let screens = l.total.max(l.items.len()).div_ceil(n);
@@ -1210,11 +1221,13 @@ impl App {
         self.header("分类", Some("返回"), "");
         let per = self.cats_per_screen();
         let cw = (w - 2 * PAD - 2 * 24) / 3;
-        for (k, name) in names.iter().skip(screen * per).take(per).enumerate() {
+        // 随机本子 first, as the app has it.
+        let cells = std::iter::once(("随机本子", Act::Random)).chain(names.iter().map(|n| (n.as_str(), Act::Cat(n.clone()))));
+        for (k, (name, act)) in cells.skip(screen * per).take(per).enumerate() {
             let r = Rect::new(PAD + (k % 3) * (cw + 24), HEAD + 40 + (k / 3) * 144, cw, 120);
-            self.button(r, name, T_META + 4.0, Some(Act::Cat(name.clone())), false);
+            self.button(r, name, T_META + 4.0, Some(act), false);
         }
-        self.footer(screen, names.len().div_ceil(per));
+        self.footer(screen, (names.len() + 1).div_ceil(per));
     }
 
     fn render_comments(&mut self, v: &mut CommentsView) {
@@ -1647,6 +1660,7 @@ impl App {
             Source::Shelf(_) | Source::Cached => Err("本地书架和已下载不分页".into()),
             Source::Search(kw) => self.api()?.search(kw, page, sort).map_err(err),
             Source::All => self.api()?.comics_by("", "", page, sort).map_err(err),
+            Source::Random => self.api()?.random().map_err(err),
             Source::Recent => {
                 let comics = self.recent();
                 let total = comics.len() as u64;
@@ -2082,11 +2096,21 @@ impl App {
             }
             Act::Tag(t) => self.open_list(&format!("标签 · {t}"), Source::By("t", t)),
             Act::Shelf => self.open_shelf(&shelf::root(), "本地漫画"),
+            Act::Random => self.open_list("随机本子", Source::Random),
             Act::Sort => {
                 let (src, sort) = match self.stack.last() {
                     Some(View::List(l)) => (l.src.clone(), l.sort),
                     _ => return Err("没有打开列表".into()),
                 };
+                if matches!(src, Source::Random) {
+                    self.busy("正在换一批…");
+                    let got = self.fetch_list(&src, 1, "")?;
+                    println!("random {} comics", got.comics.len());
+                    if let Some(View::List(l)) = self.stack.last_mut() {
+                        (l.total, l.items, l.screen) = (got.comics.len(), got.comics, 0);
+                    }
+                    return Ok(Flow::Redraw(false));
+                }
                 let sorts = Self::sorts(&src);
                 let Some(i) = sorts.iter().position(|s| s.0 == sort) else { return Ok(Flow::Redraw(false)) };
                 let (next, label) = sorts[(i + 1) % sorts.len()];
@@ -2377,7 +2401,7 @@ impl App {
                 l.confirm = None;
                 l.screen = step(l.screen, l.total.max(l.items.len()).div_ceil(rows).min(l.items.len().div_ceil(rows)));
             }
-            Some(View::Cats { names, screen }) => *screen = step(*screen, names.len().div_ceil(cats)),
+            Some(View::Cats { names, screen }) => *screen = step(*screen, (names.len() + 1).div_ceil(cats)),
             Some(View::Comic(v)) => v.screen = step(v.screen, v.eps.len().div_ceil(eps)),
             _ => {}
         }
@@ -2885,7 +2909,16 @@ mod tests {
         a.stack.push(View::Cats { names: (0..40).map(|i| format!("分类{i}")).collect(), screen: 0 });
         a.render();
         check_hits(&a);
-        assert_eq!(a.hits.iter().filter(|(_, x)| matches!(x, Act::Cat(_))).count(), a.cats_per_screen());
+        // 随机本子 first; every category is on some screen.
+        assert_eq!(a.hits.iter().find(|(_, x)| matches!(x, Act::Random | Act::Cat(_))).map(|h| h.1.clone()), Some(Act::Random));
+        assert_eq!(a.hits.iter().filter(|(_, x)| matches!(x, Act::Cat(_))).count(), a.cats_per_screen() - 1);
+        let mut seen = 0;
+        for _ in 0..41usize.div_ceil(a.cats_per_screen()) {
+            a.render();
+            seen += a.hits.iter().filter(|(_, x)| matches!(x, Act::Cat(_))).count();
+            a.act(Act::Next).unwrap();
+        }
+        assert_eq!(seen, 40);
         a.stack.pop();
         let eps: Vec<Ep> = (1..=30).map(|o| Ep { order: o, title: format!("第{o}話") }).collect();
         let done: HashSet<u64> = [1, 3].into_iter().collect();

@@ -32,6 +32,7 @@ kpw6 pica punch                   打卡
 kpw6 pica search 关键词... [--page N] [--sort dd|da|ld|vd]（最新/最旧/最多爱心/最多观看）
 kpw6 pica fav [--page N] [--sort dd|da]  我的收藏
 kpw6 pica rank [24h|7d|30d]       排行榜
+kpw6 pica random                  随机本子
 kpw6 pica cats                    分类列表
 kpw6 pica cat 分类名 [--page N] [--sort …]   某个分类的漫画
 kpw6 pica tag 标签 [--page N] [--sort …]     某个标签的漫画
@@ -86,6 +87,7 @@ pub fn main(args: &[String]) -> Result<(), String> {
             };
             show_listing(&dir, &client(&dir, true)?.ranking(tt)?)
         }
+        "random" => show_listing(&dir, &client(&dir, true)?.random()?),
         "ui" => crate::pica_ui::run(&dir, rest),
         "shot" => crate::pica_ui::shot(&dir, rest),
         "info" => info(&dir, rest),
