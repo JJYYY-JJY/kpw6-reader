@@ -21,7 +21,7 @@ use crate::pica::{self, Client, Comic, Error, Listing, Net};
 use crate::progress::Progress;
 
 const HELP: &str = "\
-kpw6 pica login 邮箱              输入密码登录（密码不回显、不保存，只保存令牌；SSH 请加 -t）
+kpw6 pica login [邮箱]            输入密码登录（密码不回显、不保存，只保存令牌；SSH 请加 -t）
 kpw6 pica logout                  删除保存的令牌
 kpw6 pica me                      账号信息（顺便检查登录是否有效）
 kpw6 pica punch                   打卡
@@ -205,10 +205,21 @@ fn read_password() -> Result<String, String> {
 }
 
 fn login(dir: &Path, rest: &[String]) -> Result<(), String> {
-    let email = rest.first().ok_or("用法：kpw6 pica login 邮箱")?;
+    let email = match rest.first() {
+        Some(e) => e.clone(),
+        None => {
+            eprint!("邮箱: ");
+            let mut line = String::new();
+            std::io::stdin().lock().read_line(&mut line).map_err(|e| format!("读邮箱失败：{e}"))?;
+            line.trim().to_string()
+        }
+    };
+    if email.is_empty() {
+        return Err("邮箱为空".into());
+    }
     let password = read_password()?;
     let c = Client::new(load_net(dir)?, None)?;
-    let token = c.login(email, &password)?;
+    let token = c.login(&email, &password)?;
     drop(password);
     save(&dir.join("token"), &token)?;
     println!("登录成功，令牌已保存到 {}", dir.join("token").display());
