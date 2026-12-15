@@ -11,6 +11,7 @@
 //!                                      exits after --secs (min 30) without input; SIGUSR1 = redraw
 //!                                      and reopens where the book was left (--from-start, --state F)
 //!   kpw6 cls                           clear to white (GC16 flash)
+//!   kpw6 fbshot OUT.png                save the screen's current content (no drawing)
 //!   kpw6 selftest                      check NEON kernels against scalar oracles (no drawing)
 //!   kpw6 sim FILE... [--script S]      the flip reader without screen or touch: S is a page-turn
 //!                                      script (f = forward, b = back, r = redraw; default: to the
@@ -220,6 +221,13 @@ fn rss_kb() -> u64 {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let cmd = args.get(1).map(String::as_str).unwrap_or("help");
+    if cmd == "fbshot" {
+        if let Err(e) = args.get(2).ok_or("usage: kpw6 fbshot OUT.png".to_string()).and_then(|o| cmd_fbshot(o)) {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if cmd == "pica" {
         if let Err(e) = pica_cli::main(&args[2..]) {
             eprintln!("error: {e}");
@@ -352,7 +360,11 @@ fn cmd_sweep(o: &Opts) -> Result<(), String> {
 }
 
 /// Touch → view coordinates (validated on device with `kpw6 touch`).
-fn map_touch(t: &TouchDevice, d: &Display, x: i32, y: i32) -> (usize, usize) {
+fn map_touch(t: &TouchDevice, d: &Display, ev: &hal::input::Touch) -> (usize, usize) {
+    if ev.view {
+        return (ev.x.clamp(0, d.w() as i32 - 1) as usize, ev.y.clamp(0, d.h() as i32 - 1) as usize);
+    }
+    let (x, y) = (ev.x, ev.y);
     let sx = |v: i32, a: &hal::input::AbsInfo, n: usize| {
         let span = (a.maximum - a.minimum).max(1) as i64;
         (((v - a.minimum).clamp(0, span as i32) as i64 * (n as i64 - 1)) / span) as usize
@@ -385,7 +397,7 @@ fn cmd_touch(o: &Opts) -> Result<(), String> {
                 println!("{:?} raw=({},{})", ev.phase, ev.x, ev.y);
                 continue;
             }
-            let (mx, my) = map_touch(&t, &d, ev.x, ev.y);
+            let (mx, my) = map_touch(&t, &d, &ev);
             let s = 24usize;
             let (rx, ry) = (mx.saturating_sub(s / 2).min(d.w() - s), my.saturating_sub(s / 2).min(d.h() - s));
             d.fill_rect(rx, ry, s, s, 0x00);
@@ -395,6 +407,12 @@ fn cmd_touch(o: &Opts) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Save what the screen shows (the view) as a PNG; draws nothing.
+fn cmd_fbshot(out: &str) -> Result<(), String> {
+    let d = Display::open(false)?;
+    ui::write_png(&d.snapshot(), out)
 }
 
 fn cmd_cls() -> Result<(), String> {
@@ -671,7 +689,7 @@ fn flip_loop(d: &mut Display, t: &mut TouchDevice, o: &Opts, bm: &Bookmark, stop
             r.show(d, cur, heading, true)?;
         }
         for ev in evs {
-            let (mx, my) = map_touch(t, d, ev.x, ev.y);
+            let (mx, my) = map_touch(t, d, &ev);
             match ev.phase {
                 Phase::Down => {
                     down_at = Some((mx, my));

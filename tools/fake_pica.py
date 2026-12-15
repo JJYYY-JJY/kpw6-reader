@@ -1,0 +1,189 @@
+#!/usr/bin/env python3
+"""A fake PicACG server for testing kpw6 on the Kindle without anyone's account or content.
+
+Checks request signatures like the real server (a bad one gets an empty "success"), wants the
+token "TOKEN", and serves made-up comics whose pages and covers are the generated test pages
+(testdata/generated, from tools/gen_testpages.py). Image bytes are sent at --rate bytes/s.
+
+    python3 -I tools/fake_pica.py --host 192.168.15.201 --port 8765 [--rate 4000000]
+
+Comic ids are 24 hex digits: c0...01 .. c0...0c. Comic 1 has 45 chapters (two eps pages of 40),
+the others 1-3 chapters of 12 pages. 25 favourites (two pages of 20), 9 on each leaderboard.
+"""
+import argparse
+import base64
+import hashlib
+import hmac
+import json
+import os
+import sys
+import time
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+API_KEY = "C69BAF41DA5ABD1FFEDC6D2FEA56B"
+SECRET = '~d}$Q7$eIni=V)9\\RK/P.RM4;9[7|@/CA}b~OW!3?EV`:<>M7pddUBL5n|0/*Cn'
+IMAGES = ["page_tall.jpg", "page_big.jpg", "spread.jpg", "page_tall.webp", "dark.jpg", "page_tall_lossless.webp"]
+CATEGORIES = ["全彩", "長篇", "短篇", "純愛", "生肉", "同人", "百合花園", "單行本", "WEBTOON", "東方", "Cosplay", "歐美"]
+
+
+def cid(n):
+    return "c0" + format(n, "022x")
+
+
+def comic(n, base):
+    eps = 45 if n == 1 else 1 + n % 3
+    cover = f"{base}/static/cover/{IMAGES[n % len(IMAGES)]}"
+    b64 = base64.urlsafe_b64encode(cover.encode()).decode().rstrip("=")
+    return {
+        "_id": cid(n),
+        "title": f"测试漫画 {n} 号：一个用来测试换行的很长很长的标题 Test Comic {n}",
+        "author": f"作者{n}",
+        "pagesCount": eps * 12,
+        "epsCount": eps,
+        "finished": n % 2 == 0,
+        "categories": [CATEGORIES[n % len(CATEGORIES)], "長篇"],
+        "thumb": {"fileServer": base, "path": f"tobeimg/sig/rs:fill:300:400:0/g:sm/{b64}.jpg", "originalName": "cover.jpg"},
+        "likesCount": 100 * n,
+        "totalLikes": 100 * n,
+        "description": f"这是第 {n} 号测试漫画的简介。页面是程序生成的测试图，用来在 Kindle 上测试阅读器。" * 2,
+    }
+
+
+def paged(docs, page, limit):
+    pages = max(1, (len(docs) + limit - 1) // limit)
+    return {"docs": docs[(page - 1) * limit : page * limit], "total": len(docs), "limit": limit, "page": page, "pages": pages}
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    img_dir = ""
+    base = ""
+    rate = 4_000_000
+    stats = {"api": 0, "img": 0, "bytes": 0, "badsig": 0}
+
+    def log_message(self, *a):
+        pass
+
+    def send(self, code, body, ctype="application/json; charset=utf-8", slow=False):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        step = 65536
+        for i in range(0, len(body), step):
+            self.wfile.write(body[i : i + step])
+            if slow:
+                time.sleep(len(body[i : i + step]) / self.rate)
+
+    def ok(self, data):
+        self.send(200, json.dumps({"code": 200, "message": "success", "data": data}, ensure_ascii=False).encode())
+
+    def signed(self, method):
+        p = self.path.lstrip("/")
+        h = self.headers
+        msg = (p + h.get("time", "") + h.get("nonce", "") + method + API_KEY).lower()
+        sig = hmac.new(SECRET.encode(), msg.encode(), hashlib.sha256).hexdigest()
+        fresh = abs(int(h.get("time", "0") or 0) - time.time()) < 600
+        if sig != h.get("signature") or not fresh:
+            Handler.stats["badsig"] += 1
+            self.send(200, b'{"code":200,"message":"success"}')
+            return False
+        if h.get("authorization") != "TOKEN" and not p.startswith("auth/"):
+            self.send(401, b'{"code":401,"error":"1005","message":"unauthorized"}')
+            return False
+        return True
+
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", "0") or 0)
+        body = json.loads(self.rfile.read(n) or b"{}")
+        if not self.signed("POST"):
+            return
+        Handler.stats["api"] += 1
+        p = urllib.parse.urlparse(self.path.lstrip("/"))
+        if p.path == "auth/sign-in":
+            if body.get("password") == "test":
+                return self.ok({"token": "TOKEN"})
+            return self.send(400, b'{"code":400,"error":"1004","message":"invalid email or password"}')
+        if p.path == "users/punch-in":
+            return self.ok({"res": {"status": "ok"}})
+        if p.path == "comics/advanced-search":
+            page = int(urllib.parse.parse_qs(p.query).get("page", ["1"])[0])
+            kw = body.get("keyword", "")
+            docs = [comic(i, self.base) for i in range(1, 13) if kw in comic(i, self.base)["title"] or kw in comic(i, self.base)["author"]]
+            return self.ok({"comics": paged(docs, page, 20)})
+        if p.path.startswith("comics/") and p.path.endswith("/favourite"):
+            return self.ok({"action": "favourite"})
+        self.send(404, b'{"code":404,"message":"not found"}')
+
+    def do_GET(self):
+        p = urllib.parse.urlparse(self.path.lstrip("/"))
+        q = urllib.parse.parse_qs(p.query)
+        if p.path.startswith("static/"):
+            name = p.path.rsplit("/", 1)[-1]
+            if name not in IMAGES:
+                return self.send(404, b"no such image", "text/plain")
+            data = open(os.path.join(self.img_dir, name), "rb").read()
+            Handler.stats["img"] += 1
+            Handler.stats["bytes"] += len(data)
+            return self.send(200, data, "image/jpeg", slow=True)
+        if p.path == "stats":
+            return self.send(200, json.dumps(Handler.stats).encode())
+        if not self.signed("GET"):
+            return
+        Handler.stats["api"] += 1
+        page = int(q.get("page", ["1"])[0])
+        parts = p.path.split("/")
+        if p.path == "init":
+            return self.ok({"status": "ok"})
+        if p.path == "users/profile":
+            return self.ok({"user": {"name": "测试用户", "level": 3, "exp": 120, "title": "萌新", "isPunched": False}})
+        if p.path == "categories":
+            cats = [{"title": "援助", "isWeb": True, "link": "https://example.invalid"}] + [{"title": c, "isWeb": False} for c in CATEGORIES]
+            return self.ok({"categories": cats})
+        if p.path == "users/favourite":
+            return self.ok({"comics": paged([comic(i % 12 + 1, self.base) for i in range(25)], page, 20)})
+        if p.path == "comics/leaderboard":
+            off = {"H24": 0, "D7": 3, "D30": 6}.get(q.get("tt", ["H24"])[0], 0)
+            return self.ok({"comics": [comic((i + off) % 12 + 1, self.base) for i in range(9)]})
+        if p.path == "comics" and "c" in q:
+            docs = [comic(i, self.base) for i in range(1, 13) if q["c"][0] in comic(i, self.base)["categories"]]
+            return self.ok({"comics": paged(docs, page, 20)})
+        if len(parts) >= 2 and parts[0] == "comics" and parts[1].startswith("c0"):
+            n = int(parts[1], 16) & 0xFFFF
+            if not 1 <= n <= 12:
+                return self.send(400, b'{"code":400,"error":"1014","message":"comic not found"}')
+            c = comic(n, self.base)
+            if len(parts) == 2:
+                return self.ok({"comic": c})
+            if parts[2:] == ["eps"]:
+                total = c["epsCount"]
+                # Newest first, as the real server lists them.
+                docs = [{"_id": f"ep{o}", "title": f"第{o}話", "order": o} for o in range(total, 0, -1)]
+                return self.ok({"eps": paged(docs, page, 40)})
+            if len(parts) == 5 and parts[2] == "order" and parts[4] == "pages":
+                order = int(parts[3])
+                if not 1 <= order <= c["epsCount"]:
+                    return self.send(400, b'{"code":400,"message":"no such chapter"}')
+                docs = [{"media": {"originalName": f"{k:03d}_{IMAGES[k % len(IMAGES)]}", "path": f"tobs/x/{IMAGES[k % len(IMAGES)]}", "fileServer": self.base}} for k in range(12)]
+                return self.ok({"pages": paged(docs, page, 5), "ep": {"title": f"第{order}話"}})
+        self.send(404, b'{"code":404,"message":"not found"}')
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=8765)
+    ap.add_argument("--rate", type=int, default=4_000_000)
+    ap.add_argument("--images", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "testdata", "generated"))
+    a = ap.parse_args()
+    missing = [i for i in IMAGES if not os.path.exists(os.path.join(a.images, i))]
+    if missing:
+        sys.exit(f"missing {missing} in {a.images}: run tools/gen_testpages.py first")
+    Handler.img_dir, Handler.base, Handler.rate = a.images, f"http://{a.host}:{a.port}", a.rate
+    print(f"fake PicACG on {Handler.base}/", flush=True)
+    ThreadingHTTPServer((a.host, a.port), Handler).serve_forever()
+
+
+if __name__ == "__main__":
+    main()

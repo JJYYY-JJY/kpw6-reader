@@ -6,9 +6,14 @@
 //!
 //! PW6 `pt_mt` (measured): EV=SYN|KEY|REL|ABS, no BTN_TOUCH, ABS = MT_SLOT, MT_TOUCH_MAJOR,
 //! MT_POSITION_X/Y, MT_TOOL_TYPE, MT_TRACKING_ID. So contact state comes from TRACKING_ID only.
+//!
+//! Synthetic taps for unattended tests: with `$KPW6_TAP_FIFO` naming a FIFO, lines written to it
+//! (`tap X Y`, `swipe X0 Y0 X1 Y1`, view coordinates) arrive as touches of this process only;
+//! nothing is injected into the kernel, so nothing can reach the Kindle's own UI.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
+use std::os::unix::fs::FileTypeExt;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::time::Duration;
@@ -68,6 +73,14 @@ pub struct Touch {
     pub x: i32,
     pub y: i32,
     pub ts: Duration,
+    /// From the tap FIFO: (x, y) are already view coordinates.
+    pub view: bool,
+}
+
+impl Touch {
+    fn new(phase: Phase, x: i32, y: i32, ts: Duration) -> Self {
+        Touch { phase, x, y, ts, view: false }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -93,6 +106,31 @@ pub struct TouchDevice {
     primary_moved: bool,
     wait_all_up: bool,       // primary lifted while others were down: ignore until all are up
     dropping: bool,          // SYN_DROPPED seen: discard until the next SYN_REPORT, then resync
+    taps: Option<File>,      // $KPW6_TAP_FIFO
+    tap_buf: Vec<u8>,
+}
+
+/// Parse one tap-FIFO line into touches (view coordinates).
+fn parse_tap(line: &str, ts: Duration) -> Option<Vec<Touch>> {
+    let w: Vec<&str> = line.split_whitespace().collect();
+    let n: Vec<i32> = w.iter().skip(1).map(|v| v.parse().ok()).collect::<Option<_>>()?;
+    let t = |phase, x, y| Touch { phase, x, y, ts, view: true };
+    match (w.first().copied()?, n.as_slice()) {
+        ("tap", &[x, y]) => Some(vec![t(Phase::Down, x, y), t(Phase::Up, x, y)]),
+        ("swipe", &[x0, y0, x1, y1]) => Some(vec![t(Phase::Down, x0, y0), t(Phase::Move, (x0 + x1) / 2, (y0 + y1) / 2), t(Phase::Up, x1, y1)]),
+        _ => None,
+    }
+}
+
+/// The tap FIFO, if `$KPW6_TAP_FIFO` names one. Opened read-write so it never reads as EOF when
+/// no writer is connected.
+fn open_taps() -> Option<File> {
+    let p = std::env::var_os("KPW6_TAP_FIFO")?;
+    if !std::fs::metadata(&p).ok()?.file_type().is_fifo() {
+        eprintln!("KPW6_TAP_FIFO is not a FIFO: ignored");
+        return None;
+    }
+    OpenOptions::new().read(true).write(true).custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC).open(p).ok()
 }
 
 pub fn now_monotonic() -> Duration {
@@ -167,6 +205,8 @@ impl TouchDevice {
             primary_moved: false,
             wait_all_up: false,
             dropping: false,
+            taps: open_taps(),
+            tap_buf: Vec::new(),
         };
         t.resync()?;
         // A finger already on the glass at startup is not a fresh Down: wait for all-up.
@@ -213,14 +253,18 @@ impl TouchDevice {
 
     /// Wait up to `timeout` for input; returns the primary-contact transitions decoded from it.
     pub fn poll(&mut self, timeout: Duration) -> io::Result<Vec<Touch>> {
-        let mut pfd = libc::pollfd { fd: self.file.as_raw_fd(), events: libc::POLLIN, revents: 0 };
-        // SAFETY: one valid pollfd.
-        let r = unsafe { libc::poll(&mut pfd, 1, timeout.as_millis().min(i32::MAX as u128) as i32) };
+        let mut pfd = [
+            libc::pollfd { fd: self.file.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: self.taps.as_ref().map_or(-1, |f| f.as_raw_fd()), events: libc::POLLIN, revents: 0 },
+        ];
+        // SAFETY: two valid pollfds (a negative fd is ignored by poll).
+        let r = unsafe { libc::poll(pfd.as_mut_ptr(), 2, timeout.as_millis().min(i32::MAX as u128) as i32) };
         if r < 0 {
             let e = io::Error::last_os_error();
             return if e.kind() == io::ErrorKind::Interrupted { Ok(vec![]) } else { Err(e) };
         }
         let mut out = Vec::new();
+        self.read_taps(&mut out);
         let mut buf = [0u8; EV_SIZE * 64];
         loop {
             match self.file.read(&mut buf) {
@@ -245,6 +289,25 @@ impl TouchDevice {
         Ok(out)
     }
 
+    fn read_taps(&mut self, out: &mut Vec<Touch>) {
+        let Some(f) = self.taps.as_mut() else { return };
+        let mut buf = [0u8; 512];
+        while let Ok(n) = f.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            self.tap_buf.extend_from_slice(&buf[..n]);
+        }
+        while let Some(i) = self.tap_buf.iter().position(|&b| b == b'\n') {
+            let line: Vec<u8> = self.tap_buf.drain(..=i).collect();
+            let line = String::from_utf8_lossy(&line);
+            match parse_tap(&line, now_monotonic()) {
+                Some(t) => out.extend(t),
+                None => eprintln!("tap fifo: bad line {:?}", line.trim()),
+            }
+        }
+    }
+
     fn feed(&mut self, ty: u16, code: u16, value: i32, ts: Duration, out: &mut Vec<Touch>) -> io::Result<()> {
         if self.dropping {
             if (ty, code) == (EV_SYN, SYN_REPORT) {
@@ -255,7 +318,7 @@ impl TouchDevice {
                 if let Some(p) = self.primary {
                     if self.slots[p].id < 0 {
                         self.primary = None;
-                        out.push(Touch { phase: Phase::Up, x: self.slots[p].x, y: self.slots[p].y, ts });
+                        out.push(Touch::new(Phase::Up, self.slots[p].x, self.slots[p].y, ts));
                     }
                 }
                 self.wait_all_up |= self.primary.is_none() && self.slots[..self.nslots].iter().any(|s| s.id >= 0);
@@ -280,13 +343,13 @@ impl TouchDevice {
                 match self.primary {
                     Some(p) if self.slots[p].id < 0 => {
                         let s = self.slots[p];
-                        out.push(Touch { phase: Phase::Up, x: s.x, y: s.y, ts });
+                        out.push(Touch::new(Phase::Up, s.x, s.y, ts));
                         self.primary = None;
                         self.wait_all_up = any_down;
                     }
                     Some(p) if self.primary_moved => {
                         let s = self.slots[p];
-                        out.push(Touch { phase: Phase::Move, x: s.x, y: s.y, ts });
+                        out.push(Touch::new(Phase::Move, s.x, s.y, ts));
                     }
                     Some(_) => {}
                     None if !any_down => self.wait_all_up = false,
@@ -294,7 +357,7 @@ impl TouchDevice {
                         let p = self.slots[..n].iter().position(|s| s.id >= 0).unwrap();
                         self.primary = Some(p);
                         let s = self.slots[p];
-                        out.push(Touch { phase: Phase::Down, x: s.x, y: s.y, ts });
+                        out.push(Touch::new(Phase::Down, s.x, s.y, ts));
                     }
                     None => {}
                 }
@@ -313,3 +376,22 @@ impl Drop for TouchDevice {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tap_lines() {
+        let ts = Duration::ZERO;
+        let t = parse_tap("tap 10 20\n", ts).unwrap();
+        assert_eq!(t.iter().map(|e| (e.phase, e.x, e.y, e.view)).collect::<Vec<_>>(), [(Phase::Down, 10, 20, true), (Phase::Up, 10, 20, true)]);
+        let s = parse_tap("swipe 900 500 100 520", ts).unwrap();
+        assert_eq!(s.iter().map(|e| e.phase).collect::<Vec<_>>(), [Phase::Down, Phase::Move, Phase::Up]);
+        assert_eq!((s[2].x, s[2].y), (100, 520));
+        for bad in ["", "tap 1", "tap a b", "poke 1 2", "swipe 1 2 3"] {
+            assert!(parse_tap(bad, ts).is_none(), "{bad}");
+        }
+    }
+}
+

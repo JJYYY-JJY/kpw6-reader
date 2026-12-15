@@ -1,0 +1,263 @@
+#!/usr/bin/env python3
+"""On-device end-to-end test of `kpw6 pica ui`: the real app on the Kindle's screen, served by
+tools/fake_pica.py from this computer, driven by synthetic taps (KPW6_TAP_FIFO: they reach only
+the app, never the Kindle's own UI), with screenshots (`kpw6 fbshot`) saved for review.
+
+Needs `ssh kindle` over USB networking (this computer at --host), the Kindle awake and no
+device passcode. It draws on the Kindle (through dist/kpw6-run.sh, which gives the screen back).
+Uses its own data directory on the Kindle: the real account, cache and reading positions are
+never touched.
+
+    python3 -I tools/e2e.py [--bin target/armv7-unknown-linux-musleabihf/release/kpw6] [--out DIR]
+    KINDLE_LOCK=/path/to/lockfile serialises ssh with other device users (flock).
+"""
+import argparse
+import hashlib
+import os
+import re
+import subprocess
+import sys
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DEV_BIN = "/mnt/us/kpw6/opt-main/kpw6.e2e"
+DEV_DIR = "/mnt/us/kpw6/e2e"
+FIFO = "/var/tmp/kpw6-e2e-taps"
+W, H = 1272, 1696
+
+
+class Fail(Exception):
+    pass
+
+
+def ssh(cmd, data=None, timeout=120):
+    argv = ["ssh", "kindle", cmd]
+    lock = os.environ.get("KINDLE_LOCK")
+    if lock:
+        argv = ["flock", lock] + argv
+    r = subprocess.run(argv, input=data, capture_output=True, timeout=timeout)
+    return r.returncode, r.stdout, r.stderr.decode(errors="replace")
+
+
+def out(cmd, timeout=120):
+    rc, o, e = ssh(cmd, timeout=timeout)
+    if rc != 0:
+        raise Fail(f"{cmd!r} failed ({rc}): {e.strip()}")
+    return o.decode(errors="replace")
+
+
+def upload(path):
+    data = open(path, "rb").read()
+    want = hashlib.md5(data).hexdigest()
+    have = out(f"md5sum {DEV_BIN} 2>/dev/null || true").split(" ")[0]
+    if have != want:
+        rc, _, e = ssh(f"cat > {DEV_BIN}.tmp && chmod +x {DEV_BIN}.tmp && mv {DEV_BIN}.tmp {DEV_BIN}", data=data, timeout=300)
+        have = out(f"md5sum {DEV_BIN}").split(" ")[0]
+        if rc != 0 or have != want:
+            raise Fail(f"upload failed: {e.strip()}")
+
+
+class App:
+    def __init__(self, shots):
+        self.shots = shots
+        self.n = 0
+
+    def log(self):
+        return out(f"cat {DEV_DIR}/ui.log 2>/dev/null || true")
+
+    def wait(self, pattern, timeout=30, after=0):
+        """Wait until the app's log has a line matching `pattern` beyond character `after`."""
+        end = time.time() + timeout
+        while time.time() < end:
+            text = self.log()
+            m = re.search(pattern, text[after:], re.M)
+            if m:
+                return text, after + m.end()
+            time.sleep(0.4)
+        raise Fail(f"timed out waiting for /{pattern}/; log tail:\n" + "\n".join(self.log().splitlines()[-15:]))
+
+    def mark(self):
+        return len(self.log())
+
+    def hits(self):
+        text = self.log()
+        last = text.rfind("screen ")
+        return {m.group(1): tuple(map(int, m.group(2, 3, 4, 5))) for m in re.finditer(r"^hit (.+) (\d+) (\d+) (\d+) (\d+)$", text[last:], re.M)}
+
+    def send(self, line):
+        rc, _, e = ssh(f"timeout 5 sh -c 'echo \"{line}\" > {FIFO}'")
+        if rc != 0:
+            raise Fail(f"tap fifo: {e.strip() or rc} (app not running?)")
+
+    def tap(self, x, y):
+        self.send(f"tap {x} {y}")
+
+    def tap_act(self, name, screen=None):
+        h = self.hits()
+        if name not in h:
+            raise Fail(f"no {name} on screen; have {sorted(h)}")
+        x, y, w, hh = h[name]
+        at = self.mark()
+        self.tap(x + w // 2, y + hh // 2)
+        if screen:
+            self.wait(rf"^screen {screen}$", after=at)
+
+    def shot(self, name):
+        self.n += 1
+        dest = os.path.join(self.shots, f"{self.n:02d}-{name}.png")
+        rc, png, e = ssh(f"{DEV_BIN} fbshot /var/tmp/kpw6-e2e.png && cat /var/tmp/kpw6-e2e.png; rm -f /var/tmp/kpw6-e2e.png")
+        if rc != 0 or not png.startswith(b"\x89PNG"):
+            raise Fail(f"fbshot: {e.strip()}")
+        open(dest, "wb").write(png)
+        return dest
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--bin", default=os.path.join(ROOT, "target/armv7-unknown-linux-musleabihf/release/kpw6"))
+    ap.add_argument("--host", default="192.168.15.201")
+    ap.add_argument("--port", type=int, default=8765)
+    ap.add_argument("--out", default=os.path.join(ROOT, "target", "e2e"))
+    a = ap.parse_args()
+    os.makedirs(a.out, exist_ok=True)
+    for f in os.listdir(a.out):
+        if f.endswith(".png"):
+            os.remove(os.path.join(a.out, f))
+    if not os.path.exists(os.path.join(ROOT, "testdata/generated/page_tall.jpg")):
+        subprocess.run([sys.executable, "-I", os.path.join(ROOT, "tools/gen_testpages.py")], check=True)
+    server = subprocess.Popen([sys.executable, "-I", os.path.join(ROOT, "tools/fake_pica.py"), "--host", a.host, "--port", str(a.port)], stdout=subprocess.PIPE)
+    server.stdout.readline()
+    results = []
+    app = App(a.out)
+
+    def step(name, fn):
+        t0 = time.time()
+        try:
+            fn()
+            results.append((name, True, f"{time.time() - t0:.1f}s"))
+        except Fail as e:
+            results.append((name, False, str(e)))
+            raise
+
+    try:
+        if out("lipc-get-prop com.lab126.powerd state").strip() != "active":
+            raise Fail("Kindle is not awake")
+        upload(a.bin)
+        out(f"rm -rf {DEV_DIR} && mkdir -p {DEV_DIR} && printf TOKEN > {DEV_DIR}/token && rm -f {FIFO} && mkfifo {FIFO}")
+        env = f"KPW6_PICA_DIR={DEV_DIR} KPW6_PICA_API=http://{a.host}:{a.port}/ KPW6_TAP_FIFO={FIFO} APP_SIGNALS=1"
+        out(f"cd / && {env} setsid sh /mnt/us/kpw6/kpw6-run.sh {DEV_BIN} pica ui --state {DEV_DIR}/progress.txt --secs 600 > {DEV_DIR}/ui.log 2>&1 < /dev/null &")
+
+        def start():
+            app.wait(r"^screen home$")
+            app.wait(r"^hit Fav ")
+            app.shot("home")
+
+        def ranking():
+            app.tap_act('Rank("H24")', "list")
+            time.sleep(2)  # covers
+            app.shot("rank")
+            at = app.mark()
+            app.send(f"swipe {W - 200} 900 200 900")
+            app.wait(r"^screen list$", after=at)
+            if "Open(6)" not in app.hits():
+                raise Fail("swipe did not turn to the second screen")
+            app.shot("rank-2")
+
+        def comic_page():
+            app.tap_act("Open(6)", "comic")
+            time.sleep(1)
+            app.shot("comic")
+
+        def read():
+            h = app.hits()
+            first = next(k for k in h if k.startswith("Read("))
+            at = app.mark()
+            app.tap_act(first)
+            app.wait(r"^page 1/12 ", after=at)
+            app.shot("page1")
+            for k in range(3):
+                at = app.mark()
+                app.tap(150, 900)  # left = next page (manga order)
+                app.wait(r"^page \d+(\.\d)?/12 ", after=at)
+                time.sleep(0.3)
+            app.shot("page-after-3")
+            at = app.mark()
+            app.tap(W // 2, 40)  # top middle = back
+            app.wait(r"^screen comic$", after=at)
+            app.shot("comic-after-read")
+
+        def next_chapter():
+            # Back to home, open comic 1 (45 chapters) from favourites, read to the end of a chapter.
+            app.tap_act("Back", "list")
+            app.tap_act("Back", "home")
+            app.tap_act("Fav", "list")
+            app.tap_act("Open(0)", "comic")
+            h = app.hits()
+            if "Next" not in h:
+                raise Fail("45 chapters should need more than one screen")
+            at = app.mark()
+            app.tap_act("Read(1)")
+            app.wait(r"^reading c0\S+ chapter 1 ", after=at)
+            for _ in range(16):
+                app.tap(150, 900)
+                time.sleep(0.5)
+            _, pos = app.wait(r"^reading c0\S+ chapter 2 ", after=at, timeout=40)
+            app.wait(r"^page 1/12 ", after=pos)
+            app.shot("chapter2")
+            at = app.mark()
+            app.tap(W // 2, 40)
+            app.wait(r"^screen comic$", after=at)
+
+        def resume():
+            app.tap_act("Back", "list")
+            app.tap_act("Back", "home")
+            if "Continue" not in app.hits():
+                raise Fail("no 继续阅读 on the home screen")
+            app.shot("home-continue")
+            at = app.mark()
+            app.tap_act("Continue")
+            app.wait(r"^reading c0\S+ chapter 2 ", after=at)
+            app.wait(r"^resuming at file", after=at)
+            at = app.mark()
+            app.tap(W // 2, 40)
+            app.wait(r"^screen comic$", after=at)
+
+        def categories():
+            app.tap_act("Back", "home")
+            app.tap_act("Cats", "cats")
+            app.shot("cats")
+            app.tap_act('Cat("全彩")', "list")
+            app.tap_act("Back", "cats")
+            app.tap_act("Back", "home")
+
+        def quit_():
+            app.tap_act("Quit")
+            end = time.time() + 20
+            while time.time() < end:
+                if "lock" not in out("ls /var/tmp/kpw6/ 2>/dev/null || true").split():
+                    return
+                time.sleep(0.5)
+            raise Fail("kpw6-run.sh did not finish after Quit")
+
+        for name, fn in [("start", start), ("ranking + swipe", ranking), ("comic", comic_page), ("read + back", read),
+                         ("next chapter", next_chapter), ("continue", resume), ("categories", categories), ("quit", quit_)]:
+            step(name, fn)
+    except Fail:
+        pass
+    finally:
+        # Never leave the screen taken over.
+        if "lock" in out("ls /var/tmp/kpw6/ 2>/dev/null || true").split():
+            ssh("sh /var/tmp/kpw6/rescue.sh")
+        server.terminate()
+        log = App(a.out).log()
+        open(os.path.join(a.out, "ui.log"), "w").write(log)
+        ssh(f"rm -f {FIFO}")
+    for name, ok, info in results:
+        print(f"{'PASS' if ok else 'FAIL'}  {name:18} {info}")
+    peak = max([int(m) for m in re.findall(r"rss=(\d+)KB", open(os.path.join(a.out, "ui.log")).read())] or [0])
+    print(f"peak RSS while reading: {peak} KB; screenshots and ui.log in {a.out}")
+    sys.exit(0 if results and all(ok for _, ok, _ in results) and len(results) == 8 else 1)
+
+
+if __name__ == "__main__":
+    main()

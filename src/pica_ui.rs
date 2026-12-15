@@ -255,7 +255,11 @@ impl App {
             });
             rx
         });
-        let state = if Path::new("/mnt/us/kpw6").is_dir() { crate::DEFAULT_STATE.to_string() } else { dir.join("progress.txt").to_string_lossy().into_owned() };
+        let state = match &o.state {
+            Some(s) => s.clone(),
+            None if Path::new("/mnt/us/kpw6").is_dir() => crate::DEFAULT_STATE.to_string(),
+            None => dir.join("progress.txt").to_string_lossy().into_owned(),
+        };
         Ok(App {
             dir: dir.to_path_buf(),
             state,
@@ -456,8 +460,8 @@ impl App {
             let cr = Rect::new(r.x + 20, r.y + 20, 120, 160);
             self.cover(&c.id, &c.thumb, cr);
             let tx = cr.x + cr.w + 30;
-            self.text(tx, r.y + 28, T_BTN, WHITE, "继续阅读", r.x + r.w - tx - 20);
-            self.text(tx, r.y + 28 + self.line_h(T_BTN) + 10, T_META, LIGHT, &format!("{} · 第 {order} 话", c.title), r.x + r.w - tx - 20);
+            self.text(tx, r.y + 28, T_BTN, WHITE, &format!("继续阅读 · 第 {order} 话"), r.x + r.w - tx - 20);
+            self.para(tx, r.y + 28 + self.line_h(T_BTN) + 6, T_META, LIGHT, &c.title, r.x + r.w - tx - 20, 2);
             self.hits.push((r, Act::Continue));
             y += 200 + 40;
         }
@@ -587,7 +591,24 @@ impl App {
 
     // ------------------------------------------------------------------ screen output
 
+    fn view_name(&self) -> &'static str {
+        match self.stack.last() {
+            Some(View::Home) | None => "home",
+            Some(View::List(_)) => "list",
+            Some(View::Cats { .. }) => "cats",
+            Some(View::Comic(_)) => "comic",
+            Some(View::Message(_)) => "message",
+        }
+    }
+
     fn present(&mut self, flash: bool) -> Result<(), String> {
+        println!("screen {}", self.view_name());
+        // Under test (synthetic taps), say where everything is, so a script can tap by name.
+        if std::env::var_os("KPW6_TAP_FIFO").is_some() {
+            for (r, a) in &self.hits {
+                println!("hit {a:?} {} {} {} {}", r.x, r.y, r.w, r.h);
+            }
+        }
         let flash = flash || self.since_flash >= 5;
         self.since_flash = if flash { 0 } else { self.since_flash + 1 };
         let Some(d) = self.d.as_mut() else { return Ok(()) };
@@ -911,7 +932,7 @@ impl App {
             self.update_covers()?;
             for ev in evs {
                 let (mx, my) = match (self.t.as_ref(), self.d.as_ref()) {
-                    (Some(t), Some(d)) => crate::map_touch(t, d, ev.x, ev.y),
+                    (Some(t), Some(d)) => crate::map_touch(t, d, &ev),
                     _ => continue,
                 };
                 match ev.phase {

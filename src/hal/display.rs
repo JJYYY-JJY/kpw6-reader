@@ -155,6 +155,18 @@ impl Display {
         unsafe { std::slice::from_raw_parts_mut(self.fb.add(start), self.w) }
     }
 
+    /// A copy of what the view holds right now.
+    pub fn snapshot(&self) -> Gray {
+        let mut g = Gray::new(self.w, self.h, 0xFF);
+        for y in 0..self.h {
+            let start = (self.oy + y) * self.stride + self.ox;
+            // SAFETY: same bounds as row_mut (checked in open()); read-only.
+            let row = unsafe { std::slice::from_raw_parts(self.fb.add(start), self.w) };
+            g.px[y * self.w..(y + 1) * self.w].copy_from_slice(row);
+        }
+        g
+    }
+
     pub fn fill(&mut self, v: u8) {
         for y in 0..self.h {
             self.row_mut(y).fill(v);
