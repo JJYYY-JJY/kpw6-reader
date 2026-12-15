@@ -782,6 +782,33 @@ def main():
             app.tap_act("Back", "search")
             app.tap_act("Back", "home")
 
+        def login():
+            # The token stops working: the hint offers 登录. On the sign-in screen, keys go to the
+            # field tapped, and the log has only lengths. Nothing is sent (返回, not 登录).
+            server = f"http://{a.host}:{a.port}"
+            urllib.request.urlopen(f"{server}/__auth?ok=0", timeout=5).read()
+            at = app.mark()
+            try:
+                app.tap_act("Fav", "message")
+                app.tap_act("Login", "login")
+                for c in "kpw6@example.com":
+                    app.tap_act(f"Key('{c}')")
+                app.wait(r"^login email 16 chars, password 0 chars$")
+                app.tap_act("LoginField(true)")
+                app.tap_act("Shift")
+                app.tap_act("Key('a')")
+                app.tap_act("Symbols")
+                app.wait(r"^login email 16 chars, password 1 chars$")
+                app.tap_act("Key('#')")
+                app.wait(r"^login email 16 chars, password 2 chars$")
+                app.shot("login")
+                if "kpw6@example" in app.log()[at:] or re.search(r"^tap Key\(", app.log()[at:], re.M):
+                    raise Fail("the sign-in screen's typing shows in the log")
+                app.tap_act("Back", "message")
+                app.tap_act("Back", "home")
+            finally:
+                urllib.request.urlopen(f"{server}/__auth?ok=1", timeout=5).read()
+
         def quit_():
             # 最近阅读's 清空: two taps; the list and where each comic was left are gone.
             app.tap_act("Recent", "list")
@@ -839,7 +866,7 @@ def main():
 
         steps = [("start", start), ("idle waits for a download", idle_download)] if a.only == "idle" else [("start", start), ("ranking + swipe", ranking), ("comic", comic_page), ("fav, author, tag, download", comic_extras), ("read + back", read),
                          ("next chapter", next_chapter), ("continue", resume), ("categories", categories), ("local shelf", local_shelf), ("settings", settings),
-                         ("downloads", downloads), ("search", search), ("quit", quit_)]
+                         ("downloads", downloads), ("search", search), ("login screen", login), ("quit", quit_)]
         for name, fn in steps:
             step(name, fn)
     except Fail:

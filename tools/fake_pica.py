@@ -111,6 +111,8 @@ class Handler(BaseHTTPRequestHandler):
     stats = {"api": 0, "img": 0, "bytes": 0, "badsig": 0}
     # GET /__down?on=1 makes every other request fail (503) until /__down?on=0: the app offline.
     down = False
+    # GET /__auth?ok=0 refuses the token (401) until /__auth?ok=1: the login has expired.
+    auth_ok = True
 
     def log_message(self, *a):
         pass
@@ -140,7 +142,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send(200, b'{"code":200,"message":"success"}')
             return False
         Handler.stats["quality"] = h.get("image-quality", "")
-        if h.get("authorization") != "TOKEN" and not p.startswith("auth/"):
+        if (h.get("authorization") != "TOKEN" or not Handler.auth_ok) and not p.startswith("auth/"):
             self.send(401, b'{"code":401,"error":"1005","message":"unauthorized"}')
             return False
         return True
@@ -179,6 +181,9 @@ class Handler(BaseHTTPRequestHandler):
         q = urllib.parse.parse_qs(p.query)
         if p.path == "__down":
             Handler.down = q.get("on", ["1"])[0] == "1"
+            return self.send(200, b"ok", "text/plain")
+        if p.path == "__auth":
+            Handler.auth_ok = q.get("ok", ["1"])[0] == "1"
             return self.send(200, b"ok", "text/plain")
         if p.path == "__rate":
             # GET /__rate?bps=N: image bytes per second from now on.

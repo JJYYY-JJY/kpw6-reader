@@ -225,6 +225,10 @@ fn set_net(net: &mut Net, k: &str, v: &str) -> Result<(), String> {
                 return Err(format!("proxy 要以 http:// 或 socks5:// 开头，不是 {v}"));
             }
         }
+        // The server to talk to (tests point it at a local one; $KPW6_PICA_API wins over it).
+        "api" if v.starts_with("http://") || v.starts_with("https://") => {
+            net.api = if v.ends_with('/') { v.to_string() } else { format!("{v}/") };
+        }
         "quality" => {
             if !["original", "high", "medium", "low"].contains(&v) {
                 return Err(format!("quality 只能是 original/high/medium/low，不是 {v}"));
@@ -937,7 +941,7 @@ fn net(dir: &Path, rest: &[String]) -> Result<(), String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::net::TcpListener;
@@ -946,12 +950,13 @@ mod tests {
     /// A tiny fake PicACG on 127.0.0.1: checks every API signature like the real server would
     /// (answering a bad one with an empty "success"), serves one comic with 2 chapters of 3
     /// pages, and counts image downloads.
-    struct Fake {
-        api: String,
+    pub(crate) struct Fake {
+        pub(crate) api: String,
         image_hits: Arc<Mutex<Vec<String>>>,
     }
 
-    fn fake() -> Fake {
+    /// A local pica server: sign-in (me@example.com / pw gives TOKEN123), profile, one comic.
+    pub(crate) fn fake() -> Fake {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", l.local_addr().unwrap());
         let image_hits = Arc::new(Mutex::new(Vec::new()));

@@ -26,7 +26,7 @@ use crate::shelf;
 use crate::ui::{self, Fonts, Rect, BLACK, GRAY, LIGHT, WHITE};
 use crate::{Opts, Outcome};
 
-const LOGIN_HINT: &str = "还没有登录，或者登录已过期。\n请在电脑上运行：\nssh -t kindle /mnt/us/kpw6/kpw6 pica login\n然后重新打开哔咔。";
+const LOGIN_HINT: &str = "还没有登录，或者登录已过期：点下面的“登录”（主页和设置里也有）。\n\n也可以在电脑上运行：\nssh -t kindle /mnt/us/kpw6/kpw6 pica login\n然后重新打开哔咔。";
 
 const HEAD: usize = 130;
 const FOOT: usize = 140;
@@ -70,6 +70,14 @@ enum Act {
     Download,
     /// Forget 最近阅读 (two taps).
     ClearRecent,
+    /// The sign-in screen; which field keys go to (false: the email); one capital letter; the
+    /// symbol keys; the password shown or not; sign in.
+    Login,
+    LoginField(bool),
+    Shift,
+    Symbols,
+    ShowPass,
+    DoLogin,
     /// Download only this chapter of the comic on top (a long press on it).
     DownloadEp(u64),
     /// The author's comics.
@@ -185,9 +193,26 @@ struct SearchView {
     recent: Vec<String>,
 }
 
+/// Signing in on the Kindle: an email and a password typed on the screen keyboard. The
+/// password goes to the server and nowhere else (not to the log, not to a file); the token the
+/// server gives back is what is kept.
+struct LoginView {
+    email: String,
+    pass: String,
+    /// Keys go to the password (else to the email).
+    on_pass: bool,
+    /// The next letter in capitals; the symbol keys instead of letters; the password shown.
+    shift: bool,
+    sym: bool,
+    show: bool,
+    /// What went wrong last.
+    note: String,
+}
+
 enum View {
     Home,
     Search(SearchView),
+    Login(LoginView),
     List(ListView),
     Cats { names: Vec<String>, screen: usize },
     Comic(ComicView),
@@ -210,6 +235,12 @@ fn rank_title(tt: &str) -> &'static str {
         "D30" => "排行榜 · 30 天",
         _ => "排行榜 · 24 小时",
     }
+}
+
+/// The header's "name  Lv.N", from the server's profile.
+fn user_line(u: &serde_json::Value) -> String {
+    let g = |k: &str| u.get(k).map(|v| v.as_str().map(String::from).unwrap_or_else(|| v.to_string())).unwrap_or_default();
+    format!("{}  Lv.{}", g("name"), g("level"))
 }
 
 fn err(e: pica::Error) -> String {
@@ -384,10 +415,7 @@ impl App {
             let c = pica_cli::client(dir, false);
             std::thread::spawn(move || {
                 let s = match c.map_err(pica::Error::Other).and_then(|c| c.profile()) {
-                    Ok(u) => {
-                        let g = |k: &str| u.get(k).map(|v| v.as_str().map(String::from).unwrap_or_else(|| v.to_string())).unwrap_or_default();
-                        format!("{}  Lv.{}", g("name"), g("level"))
-                    }
+                    Ok(u) => user_line(&u),
                     Err(pica::Error::Auth(_)) => "登录已过期".into(),
                     Err(_) => "离线".into(),
                 };
@@ -591,10 +619,14 @@ impl App {
             View::Settings => self.render_settings(),
             View::Calib => self.render_calib(),
             View::Search(s) => self.render_search(s),
+            View::Login(l) => self.render_login(l),
             View::Message(m) => {
                 self.header("提示", Some("返回"), "");
                 let w = self.w();
-                self.para(PAD + 20, HEAD + 80, T_BTN, BLACK, m, w - 2 * PAD - 40, 20);
+                let y = HEAD + 80 + self.para(PAD + 20, HEAD + 80, T_BTN, BLACK, m, w - 2 * PAD - 40, 20);
+                if m == LOGIN_HINT {
+                    self.button(Rect::new(PAD + 20, y + 40, 300, 120), "登录", T_BTN, Some(Act::Login), true);
+                }
             }
         }
         self.stack.push(v);
@@ -619,8 +651,11 @@ impl App {
         self.header("哔咔漫画", None, &user);
         let bw = w - 2 * PAD;
         let mut y = HEAD + 40;
-        if !self.api.logged_in() {
-            y += self.para(PAD, y, T_META, BLACK, LOGIN_HINT, bw, 6) + 30;
+        if !self.api.logged_in() || self.user.as_deref() == Some("登录已过期") {
+            let hint = if self.api.logged_in() { "登录已过期：再登录一次就好。" } else { "还没有登录。" };
+            self.text(PAD, y + 30, T_BTN, BLACK, hint, bw - 300);
+            self.button(Rect::new(w - PAD - 260, y, 260, 120), "登录", T_BTN, Some(Act::Login), true);
+            y += 120 + 30;
         }
         if let Some((dir, b)) = self.last_local() {
             // A book of the local shelf was read last: that one.
@@ -785,10 +820,112 @@ impl App {
         ]
     }
 
+    /// A keyboard at the bottom of the screen, rows of 20 units; returns where its top is.
+    fn keys(&mut self, rows: &[Vec<(String, Act, usize)>], dark: &dyn Fn(&Act) -> bool) -> usize {
+        let (gap, kh) = (12, 104);
+        let unit = (self.w() - 2 * PAD + gap) / 20;
+        let kb_y = self.h() - 24 - rows.len() * (kh + gap);
+        for (ri, row) in rows.iter().enumerate() {
+            let units: usize = row.iter().map(|k| k.2).sum();
+            let mut x = PAD + (20 - units) * unit / 2;
+            let y = kb_y + ri * (kh + gap);
+            for (label, act, n) in row {
+                let r = Rect::new(x, y, n * unit - gap, kh);
+                let size = if label.chars().count() > 1 { T_META } else { T_BTN };
+                self.button(r, label, size, Some(act.clone()), dark(act));
+                x += n * unit;
+            }
+        }
+        kb_y
+    }
+
+    /// The sign-in keyboard: letters (⇧ makes the next one a capital) or the symbols a password
+    /// may hold; every printable ASCII character is on one of the two.
+    fn login_keyboard(v: &LoginView) -> Vec<Vec<(String, Act, usize)>> {
+        let chars = |s: &str| {
+            s.chars().map(|c| (if v.shift { c.to_ascii_uppercase() } else { c }.to_string(), Act::Key(c), 2)).collect::<Vec<_>>()
+        };
+        let (r2, r3, mut r4) = if v.sym {
+            (chars("!#$%^&*()="), chars("+[]{}\\|;:'"), chars("\",/<>?~`"))
+        } else {
+            let mut z = vec![("⇧".to_string(), Act::Shift, 3)];
+            z.extend(chars("zxcvbnm"));
+            (chars("qwertyuiop"), chars("asdfghjkl"), z)
+        };
+        r4.push(("⌫".into(), Act::Backspace, if v.sym { 4 } else { 3 }));
+        let mut bottom = vec![(if v.sym { "字母" } else { "符号" }.to_string(), Act::Symbols, 4)];
+        bottom.extend(chars("@._-"));
+        bottom.push(("空格".into(), Act::Key(' '), 4));
+        bottom.push(("清空".into(), Act::ClearText, 4));
+        vec![chars("1234567890"), r2, r3, r4, bottom]
+    }
+
+    /// Where the sign-in screen's two fields and 显示 go.
+    fn login_rects(&self) -> (Rect, Rect, Rect) {
+        let lh = self.line_h(T_META) + 8;
+        let email = Rect::new(PAD, HEAD + 30 + lh, self.w() - 2 * PAD, 110);
+        let pass = Rect::new(PAD, email.y + email.h + 24 + lh, email.w, 110);
+        (email, pass, Rect::new(pass.x + pass.w - 170, pass.y, 170, pass.h))
+    }
+
+    /// Sign in: email, password (dots unless 显示), what went wrong, 登录, and a keyboard.
+    fn render_login(&mut self, v: &LoginView) {
+        let w = self.w();
+        self.header("登录哔咔", Some("返回"), "");
+        let (er, pr, sr) = self.login_rects();
+        let lh = self.line_h(T_META) + 8;
+        let dots = if v.show { v.pass.clone() } else { "●".repeat(v.pass.chars().count()) };
+        for (label, r, text, active, hint) in [
+            ("邮箱", er, v.email.clone(), !v.on_pass, "点这里，用下面的键盘输入"),
+            ("密码", pr, dots, v.on_pass, "点这里输入密码"),
+        ] {
+            self.text(r.x, r.y - lh, T_META, GRAY, label, r.w);
+            ui::frame(&mut self.canvas, r, if active { 4 } else { 2 }, if active { BLACK } else { GRAY });
+            let room = r.w - 80 - if r == pr { sr.w } else { 0 };
+            let ty = r.y + (r.h - self.line_h(T_TITLE)) / 2 + 4;
+            let mut x = r.x + 24;
+            if text.is_empty() {
+                if !active {
+                    self.text(x, ty, T_META, LIGHT, hint, room);
+                }
+            } else {
+                // The end of a long one stays in view.
+                let mut shown = text;
+                while self.fonts.width(T_TITLE, &shown) > room {
+                    shown.remove(0);
+                }
+                x += self.text(x, ty, T_TITLE, BLACK, &shown, room);
+            }
+            if active {
+                ui::fill(&mut self.canvas, Rect::new(x + 4, r.y + 22, 4, r.h - 44), BLACK);
+            }
+            self.hits.push((if r == pr { Rect::new(r.x, r.y, r.w - sr.w, r.h) } else { r }, Act::LoginField(r == pr)));
+        }
+        ui::fill(&mut self.canvas, Rect::new(sr.x, sr.y + 20, 2, sr.h - 40), LIGHT);
+        self.centered(sr, T_META, GRAY, if v.show { "隐藏" } else { "显示" });
+        self.hits.push((sr, Act::ShowPass));
+        let mut y = pr.y + pr.h + 24;
+        if !v.note.is_empty() {
+            y += self.para(PAD, y, T_META, BLACK, &v.note, w - 2 * PAD, 3) + 16;
+        }
+        let ready = !v.email.trim().is_empty() && !v.pass.is_empty();
+        self.button(Rect::new(PAD, y, w - 2 * PAD, 120), "登录", T_BTN, Some(Act::DoLogin), ready);
+        y += 120 + 24;
+        let kb_y = self.keys(&Self::login_keyboard(v), &|act| match act {
+            Act::Shift => v.shift,
+            Act::Symbols => v.sym,
+            _ => false,
+        });
+        let note = "密码只发给哔咔的服务器，不写进文件也不记日志；留下的只有服务器给的令牌（大约一周后过期，过期了在这里再登录一次）。";
+        if y + 3 * self.line_h(T_META) < kb_y {
+            self.para(PAD, y, T_META, GRAY, note, w - 2 * PAD, 4);
+        }
+    }
+
     /// Search: what was typed, the last searches and the server's hot words (tap one to search
     /// it), and a keyboard for letters and digits.
     fn render_search(&mut self, v: &SearchView) {
-        let (w, h) = (self.w(), self.h());
+        let w = self.w();
         self.header("搜索", Some("返回"), "");
         let ir = self.search_input_rect();
         ui::frame(&mut self.canvas, ir, 3, BLACK);
@@ -843,27 +980,11 @@ impl App {
             }
             ui::fill(&mut self.canvas, Rect::new(cr.x, cr.y + cr.h + 6, cr.w, 2), LIGHT);
         }
-        // Keyboard from the bottom up.
-        let (gap, kh) = (12, 104);
-        let rows = Self::keyboard();
-        let unit = (w - 2 * PAD + gap) / 20;
-        let kb_y = h - 24 - rows.len() * (kh + gap);
-        for (ri, row) in rows.iter().enumerate() {
-            let units: usize = row.iter().map(|k| k.2).sum();
-            let mut x = PAD + (20 - units) * unit / 2;
-            let y = kb_y + ri * (kh + gap);
-            for (label, act, n) in row {
-                let r = Rect::new(x, y, n * unit - gap, kh);
-                let size = if label.chars().count() > 1 { T_META } else { T_BTN };
-                let dark = match act {
-                    Act::DoSearch => !(v.text.trim().is_empty() && v.py.is_empty()),
-                    Act::ToggleCn => v.cn,
-                    _ => false,
-                };
-                self.button(r, label, size, Some(act.clone()), dark);
-                x += n * unit;
-            }
-        }
+        let kb_y = self.keys(&Self::keyboard(), &|act| match act {
+            Act::DoSearch => !(v.text.trim().is_empty() && v.py.is_empty()),
+            Act::ToggleCn => v.cn,
+            _ => false,
+        });
         // Words between the candidates and the keyboard.
         let mut y = cr.y + cr.h + 30;
         for (label, words) in [("最近搜过", &v.recent), ("热门", &v.hot)] {
@@ -1285,6 +1406,7 @@ impl App {
             Some(View::Settings) => "settings",
             Some(View::Calib) => "calib",
             Some(View::Search(_)) => "search",
+            Some(View::Login(_)) => "login",
             Some(View::Message(_)) => "message",
         }
     }
@@ -1326,6 +1448,79 @@ impl App {
         ui::frame(&mut self.canvas, r, 5, BLACK);
         self.centered(r, T_BTN, BLACK, text);
         r
+    }
+
+    /// A key on the sign-in screen. Neither field is ever printed: the log gets their lengths.
+    fn login_key(&mut self, a: Act) -> Result<Flow, String> {
+        let Some(View::Login(v)) = self.stack.last_mut() else { return Err("没有打开登录".into()) };
+        let ready = |v: &LoginView| !v.email.trim().is_empty() && !v.pass.is_empty();
+        let before = (v.on_pass, v.shift, v.sym, v.show, ready(v));
+        let field = if v.on_pass { &mut v.pass } else { &mut v.email };
+        match a {
+            // No spaces in an email address.
+            Act::Key(' ') if !v.on_pass => {}
+            Act::Key(c) if field.chars().count() < 100 => {
+                field.push(if v.shift { c.to_ascii_uppercase() } else { c });
+                v.shift = false;
+            }
+            Act::Backspace => {
+                field.pop();
+            }
+            Act::ClearText => field.clear(),
+            Act::LoginField(p) => v.on_pass = p,
+            Act::Shift => v.shift = !v.shift,
+            Act::Symbols => {
+                v.sym = !v.sym;
+                v.shift = false;
+            }
+            Act::ShowPass => v.show = !v.show,
+            _ => {}
+        }
+        println!("login email {} chars, password {} chars", v.email.chars().count(), v.pass.chars().count());
+        // The keys, the fields' frames and 登录 change look: redraw all; else just the fields.
+        if before != (v.on_pass, v.shift, v.sym, v.show, ready(v)) {
+            return Ok(Flow::Redraw(false));
+        }
+        let (er, pr, _) = self.login_rects();
+        Ok(Flow::Partial(er.union(&pr)))
+    }
+
+    /// Send the email and password to the server; keep only the token it gives back. Then back to
+    /// where 登录 was asked for (the hint about logging in goes too).
+    fn do_login(&mut self) -> Result<Flow, String> {
+        let Some(View::Login(v)) = self.stack.last_mut() else { return Err("没有打开登录".into()) };
+        if v.email.trim().is_empty() || v.pass.is_empty() {
+            v.note = "先填邮箱和密码。".into();
+            return Ok(Flow::Redraw(false));
+        }
+        let email = v.email.trim().to_string();
+        let pass = std::mem::take(&mut v.pass);
+        self.busy("正在登录…");
+        let got = pica_cli::load_net(&self.dir).and_then(|n| Ok(Client::new(n, None)?.login(&email, &pass)?));
+        drop(pass);
+        let token = match got {
+            Ok(t) => t,
+            Err(e) => {
+                println!("login failed");
+                let wrong = e.contains("1004") || e.contains("invalid email or password");
+                if let Some(View::Login(v)) = self.stack.last_mut() {
+                    v.on_pass = true;
+                    v.note = if wrong { "邮箱或密码不对，再输一次密码试试。".into() } else { format!("登录失败：{e}") };
+                }
+                return Ok(Flow::Redraw(false));
+            }
+        };
+        pica_cli::save(&self.dir.join("token"), &token)?;
+        self.api = pica_cli::client(&self.dir, false)?;
+        self.fetch = Arc::new(Images(pica_cli::client(&self.dir, false)?));
+        self.profile_rx = None;
+        self.user = Some(self.api.profile().map(|u| user_line(&u)).unwrap_or_else(|_| "已登录".into()));
+        println!("login ok, token for {} days", pica::token_expires_in(&token).unwrap_or(0) / 86_400);
+        self.stack.pop();
+        if matches!(self.stack.last(), Some(View::Message(m)) if m == LOGIN_HINT) {
+            self.stack.pop();
+        }
+        Ok(Flow::Redraw(true))
     }
 
     fn busy(&mut self, text: &str) {
@@ -1884,6 +2079,17 @@ impl App {
                 self.stack.push(View::Search(SearchView { text: String::new(), py: String::new(), cn: true, cand_page: 0, hot, recent }));
                 Ok(Flow::Redraw(true))
             }
+            Act::Login => {
+                self.stack.push(View::Login(LoginView { email: String::new(), pass: String::new(), on_pass: false, shift: false, sym: false, show: false, note: String::new() }));
+                Ok(Flow::Redraw(true))
+            }
+            Act::Key(_) | Act::Backspace | Act::ClearText | Act::LoginField(_) | Act::Shift | Act::Symbols | Act::ShowPass
+                if matches!(self.stack.last(), Some(View::Login(_))) =>
+            {
+                self.login_key(a)
+            }
+            Act::LoginField(_) | Act::Shift | Act::Symbols | Act::ShowPass => Ok(Flow::Redraw(false)),
+            Act::DoLogin => self.do_login(),
             Act::Key(_) | Act::Backspace | Act::ClearText | Act::Pick(_) | Act::CandPage(_) | Act::ToggleCn => {
                 // The candidates' screenfuls, for space (the first on screen) and ›.
                 let pages = match self.stack.last() {
@@ -2320,7 +2526,10 @@ impl App {
                 if !crate::accept_tap(&mut last_input) {
                     continue;
                 }
-                println!("tap {a:?}");
+                match (&a, self.stack.last()) {
+                    (Act::Key(_), Some(View::Login(_))) => println!("tap Key"),
+                    _ => println!("tap {a:?}"),
+                }
                 if let Some(r) = rect {
                     self.highlight(r)?;
                 }
@@ -2491,6 +2700,78 @@ mod tests {
             fav: Some(i % 2 == 1),
             thumb: String::new(),
         }
+    }
+
+    /// Signing in on the screen, against a local fake server: every printable character can be
+    /// typed, a wrong password says so and keeps nothing, the right one keeps the token only and
+    /// goes back to where 登录 was asked for.
+    #[test]
+    fn login_on_screen() {
+        if Fonts::load().is_err() {
+            return;
+        }
+        let f = crate::pica_cli::tests::fake();
+        let dir = std::env::temp_dir().join(format!("kpw6-pica-login-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("net.conf"), format!("api={}\n", f.api)).unwrap();
+        let mut a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
+        a.no_covers = true;
+        a.render();
+        check_hits(&a);
+        assert!(a.hits.iter().any(|(_, x)| *x == Act::Login), "home offers 登录");
+        // From the hint a server error shows.
+        a.stack.push(View::Message(LOGIN_HINT.into()));
+        a.render();
+        assert!(a.hits.iter().any(|(_, x)| *x == Act::Login));
+        a.act(Act::Login).unwrap();
+        a.render();
+        check_hits(&a);
+        let typed = |a: &App| a.hits.iter().filter_map(|(_, x)| if let Act::Key(c) = x { Some(*c) } else { None }).collect::<Vec<_>>();
+        let mut all: std::collections::HashSet<char> = typed(&a).into_iter().collect();
+        all.extend(typed(&a).iter().filter(|c| c.is_ascii_lowercase()).map(|c| c.to_ascii_uppercase()));
+        a.act(Act::Symbols).unwrap();
+        a.render();
+        check_hits(&a);
+        all.extend(typed(&a));
+        a.act(Act::Symbols).unwrap();
+        let missing: String = (' '..='~').filter(|c| !all.contains(c)).collect();
+        assert!(missing.is_empty(), "cannot type {missing:?}");
+        let login = |a: &App| match a.stack.last() {
+            Some(View::Login(v)) => (v.email.clone(), v.pass.clone(), v.on_pass, v.note.clone()),
+            _ => panic!("not on the sign-in screen"),
+        };
+        for c in "me@example.com ".chars() {
+            a.act(Act::Key(c)).unwrap();
+        }
+        a.act(Act::LoginField(true)).unwrap();
+        a.act(Act::Shift).unwrap();
+        a.act(Act::Key('p')).unwrap();
+        a.act(Act::Key('w')).unwrap();
+        assert_eq!(login(&a), ("me@example.com".into(), "Pw".into(), true, String::new()));
+        a.render();
+        check_hits(&a);
+        a.act(Act::DoLogin).unwrap();
+        let (_, pass, on_pass, note) = login(&a);
+        assert!(pass.is_empty() && on_pass && note.contains("邮箱或密码不对"), "{note}");
+        assert!(!dir.join("token").exists());
+        a.render();
+        check_hits(&a);
+        a.act(Act::Key('p')).unwrap();
+        a.act(Act::Key('w')).unwrap();
+        a.act(Act::DoLogin).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("token")).unwrap(), "TOKEN123");
+        assert_eq!((a.stack.len(), a.user.as_deref()), (1, Some("tester  Lv.3")));
+        assert!(a.api.logged_in());
+        a.render();
+        assert!(!a.hits.iter().any(|(_, x)| *x == Act::Login));
+        // Nothing else was written: the password is in no file.
+        let files: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        for name in &files {
+            let text = std::fs::read(dir.join(name)).unwrap_or_default();
+            assert!(!text.windows(2).any(|w| w == b"pw"), "{name}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn app() -> Option<App> {
