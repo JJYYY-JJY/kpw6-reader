@@ -610,7 +610,25 @@ impl App {
         if !self.api.logged_in() {
             y += self.para(PAD, y, T_META, BLACK, LOGIN_HINT, bw, 6) + 30;
         }
-        if let Some((c, order)) = self.recent().into_iter().next().map(|c| {
+        if let Some((dir, b)) = self.last_local() {
+            // A book of the local shelf was read last: that one.
+            let r = Rect::new(PAD, y, bw, 200);
+            ui::fill(&mut self.canvas, r, BLACK);
+            let cr = Rect::new(r.x + 20, r.y + 20, 120, 160);
+            let id = format!("local:{}", b.arg());
+            self.cover(&id, &id, cr);
+            let tx = cr.x + cr.w + 30;
+            let label = match b.progress(Path::new(&self.state)) {
+                Some((p, n)) => format!("继续阅读 · 本地 · {p}/{n}"),
+                None => "继续阅读 · 本地".to_string(),
+            };
+            println!("home {label}");
+            self.text(tx, r.y + 28, T_BTN, WHITE, &label, r.x + r.w - tx - 20);
+            let folder = if Some(dir.as_path()) == std::fs::canonicalize(shelf::root()).ok().as_deref() { String::new() } else { dir.file_name().map(|f| f.to_string_lossy() + " / ").unwrap_or_default().into_owned() };
+            self.para(tx, r.y + 28 + self.line_h(T_BTN) + 6, T_META, LIGHT, &format!("{folder}{}", b.name), r.x + r.w - tx - 20, 2);
+            self.hits.push((r, Act::Continue));
+            y += 200 + 40;
+        } else if let Some((c, order)) = self.recent().into_iter().next().map(|c| {
             let o = pica_cli::last_ep(&self.dir, &c.id).unwrap_or(1);
             (c, o)
         }) {
@@ -1290,6 +1308,24 @@ impl App {
         comics_from_tsv(&std::fs::read_to_string(self.recent_path()).unwrap_or_default())
     }
 
+    /// The book of the local shelf read last, when it was read after any comic (and is still
+    /// there): its folder and itself.
+    fn last_local(&self) -> Option<(PathBuf, shelf::Item)> {
+        let key = crate::progress::latest(Path::new(&self.state))?;
+        if key.starts_with("pica:") || key.contains('|') {
+            return None;
+        }
+        let path = PathBuf::from(key);
+        let root = std::fs::canonicalize(shelf::root()).ok()?;
+        let dir = path.parent()?.to_path_buf();
+        if !path.starts_with(&root) || !path.exists() {
+            return None;
+        }
+        let n = book::open(&[path.to_string_lossy().into_owned()]).ok()?.len();
+        let name = path.file_name()?.to_string_lossy().into_owned();
+        (n > 0).then_some((dir, shelf::Item { path, name, kind: shelf::Kind::Book(n) }))
+    }
+
     /// "继续阅读 · 第 3 话 · 12/30 页": where comic `id` was left (its chapter `order`), with the
     /// page when it is known.
     fn continue_label(&self, id: &str, order: u64) -> String {
@@ -1626,6 +1662,17 @@ impl App {
                 Ok(Flow::Redraw(true))
             }
             Act::Continue => {
+                // A local book: its folder of the shelf, and on from where it was left.
+                if let Some((dir, b)) = self.last_local() {
+                    let root = std::fs::canonicalize(shelf::root()).ok();
+                    let title = if Some(dir.as_path()) == root.as_deref() { "本地漫画".to_string() } else { dir.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default() };
+                    self.open_shelf(&dir, &title)?;
+                    let i = match self.stack.last() {
+                        Some(View::List(l)) => l.local.iter().position(|it| std::fs::canonicalize(&it.path).ok().as_ref() == Some(&b.path)),
+                        _ => None,
+                    };
+                    return self.read_local(i.ok_or("书架已经变了")?);
+                }
                 let c = self.recent().into_iter().next().ok_or("还没有读过漫画")?;
                 self.open_comic(&c.id)?;
                 let order = pica_cli::last_ep(&self.dir, &c.id).unwrap_or(1);

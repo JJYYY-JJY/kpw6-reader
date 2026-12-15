@@ -59,6 +59,11 @@ impl Progress {
     }
 }
 
+/// The key of the book saved last (the file keeps the most recent first).
+pub fn latest(path: &Path) -> Option<String> {
+    fs::read_to_string(path).ok()?.lines().next()?.split('\t').next().filter(|k| !k.is_empty()).map(str::to_owned)
+}
+
 /// Where a saved position lands in the current list of page names: the same index if the name
 /// still matches, else wherever that name moved to, else nowhere.
 pub fn resolve(saved: &Saved, names: &[String]) -> Option<(usize, usize)> {
