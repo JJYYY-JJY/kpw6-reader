@@ -27,7 +27,7 @@
 //! FILE may be an image (JPEG/WebP/PNG), a directory of images, or a .cbz/.zip archive; directory
 //! and archive pages are read in natural order (p2 before p10).
 //!
-//! Pipeline opts: --dither bn|bayer|none  --filter tent|box  --gamma G  --no-crop  --no-split
+//! Pipeline opts: --dither bn|bayer|fs|none  --filter tent|box  --gamma G  --no-crop  --no-split
 //!                --no-strip (long strips are otherwise cut into screens at the screen's width)
 //!                --no-levels (keep a scan's gray paper/ink)  --sharpen A (default 0.5, 0 = off)
 //!                --luma (colour pages as plain luma, not contrast-keeping gray)
@@ -144,6 +144,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
                     "bn" | "bluenoise" => Dither::BlueNoise,
                     "bayer" => Dither::Bayer,
                     "none" => Dither::None,
+                    "fs" => Dither::Fs,
                     v => return Err(format!("unknown dither {v}")),
                 }
             }

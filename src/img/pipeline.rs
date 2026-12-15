@@ -496,6 +496,9 @@ pub enum Dither {
     Bayer,
     /// 64×64 blue-noise threshold matrix (void-and-cluster, see tools/gen_bluenoise.py).
     BlueNoise,
+    /// Floyd–Steinberg error diffusion, serpentine (lowest error; serial, and its patterns move
+    /// when the picture changes a little).
+    Fs,
 }
 
 const BAYER8: [u8; 64] = {
@@ -544,9 +547,13 @@ static FLAT_T: [u8; 64] = [127; 64];
 /// (t = 127 for plain rounding). Output value = level·17. The division is done as
 /// (x + 1 + (x >> 8)) >> 8, exact for x < 65535 (here x ≤ 4079), so the loop is pure u16 SIMD.
 pub fn quantize16(img: &mut Gray, dither: Dither) {
+    if dither == Dither::Fs {
+        return quantize_fs(img);
+    }
     let w = img.w;
     for (y, row) in img.px.chunks_exact_mut(w).enumerate() {
         let t: &[u8; 64] = match dither {
+            Dither::Fs => unreachable!(),
             Dither::None => &FLAT_T,
             Dither::Bayer => BAYER_T[(y & 7) * 64..(y & 7) * 64 + 64].try_into().unwrap(),
             Dither::BlueNoise => BN_T[(y & 63) * 64..(y & 63) * 64 + 64].try_into().unwrap(),
@@ -557,6 +564,53 @@ pub fn quantize16(img: &mut Gray, dither: Dither) {
                 *v = (((x + 1 + (x >> 8)) >> 8) * 17) as u8;
             }
         }
+    }
+}
+
+/// Floyd–Steinberg to the 16 levels, left to right on even rows and right to left on odd ones.
+/// Errors are kept in 1/16 units in two row buffers; a pixel plus its incoming error is clamped
+/// to 0..255 first, so errors stay bounded (|e| ≤ 8.5 levels·17) and exact levels stay exact.
+fn quantize_fs(img: &mut Gray) {
+    // Nearest level for every clamped value (no division in the loop).
+    const NEAREST: [u8; 256] = {
+        let mut t = [0u8; 256];
+        let mut v = 0;
+        while v < 256 {
+            t[v] = ((v * 15 + 127) / 255 * 17) as u8;
+            v += 1;
+        }
+        t
+    };
+    let w = img.w;
+    let (mut cur, mut next) = (vec![0i32; w + 2], vec![0i32; w + 2]);
+    // Buffers are offset by one: index x + 1 is pixel x.
+    #[inline(always)]
+    fn step(p: &mut u8, err: i32) -> i32 {
+        let v = (*p as i32 + ((err + 8) >> 4)).clamp(0, 255);
+        let q = NEAREST[v as usize];
+        *p = q;
+        v - q as i32
+    }
+    for (y, row) in img.px.chunks_exact_mut(w).enumerate() {
+        if y % 2 == 0 {
+            for x in 0..w {
+                let e = step(&mut row[x], cur[x + 1]);
+                cur[x + 2] += 7 * e;
+                next[x] += 3 * e;
+                next[x + 1] += 5 * e;
+                next[x + 2] += e;
+            }
+        } else {
+            for x in (0..w).rev() {
+                let e = step(&mut row[x], cur[x + 1]);
+                cur[x] += 7 * e;
+                next[x + 2] += 3 * e;
+                next[x + 1] += 5 * e;
+                next[x] += e;
+            }
+        }
+        std::mem::swap(&mut cur, &mut next);
+        next.fill(0);
     }
 }
 
@@ -655,6 +709,7 @@ pub fn selftest() -> Result<String, String> {
             .map(|(i, &v)| {
                 let (x, y) = (i % src.w, i / src.w);
                 let t = match d {
+                    Dither::Fs => unreachable!(),
                     Dither::None => 127,
                     Dither::Bayer => BAYER8[(y & 7) * 8 + (x & 7)],
                     Dither::BlueNoise => bn[(y & 63) * 64 + (x & 63)].min(254),
@@ -746,9 +801,13 @@ mod reference {
     /// (t = 127 for plain rounding). t must stay below 255, or exact panel levels (v = 17n) would be
     /// pushed up a step. Output value = level·17.
     pub fn quantize16(img: &mut Gray, dither: Dither) {
+        if dither == Dither::Fs {
+            return super::quantize_fs(img);
+        }
         let w = img.w;
         for (y, row) in img.px.chunks_exact_mut(w).enumerate() {
             match dither {
+                Dither::Fs => unreachable!(),
                 Dither::None => row.iter_mut().for_each(|v| *v = q(*v, 127)),
                 Dither::Bayer => {
                     let m = &BAYER8[(y & 7) * 8..(y & 7) * 8 + 8];
@@ -854,7 +913,7 @@ mod tests {
     #[test]
     fn quantize_levels_are_multiples_of_17() {
         let mut g = Gray { w: 256, h: 64, px: (0..256 * 64).map(|i| (i % 256) as u8).collect() };
-        for d in [Dither::None, Dither::Bayer, Dither::BlueNoise] {
+        for d in [Dither::None, Dither::Bayer, Dither::BlueNoise, Dither::Fs] {
             let mut h = g.clone();
             quantize16(&mut h, d);
             assert!(h.px.iter().all(|v| v % 17 == 0), "{d:?}");
@@ -866,7 +925,7 @@ mod tests {
 
     #[test]
     fn exact_levels_stay_exact() {
-        for d in [Dither::None, Dither::Bayer, Dither::BlueNoise] {
+        for d in [Dither::None, Dither::Bayer, Dither::BlueNoise, Dither::Fs] {
             for n in 0..=15u8 {
                 let mut g = Gray::new(128, 128, n * 17);
                 quantize16(&mut g, d);
@@ -877,7 +936,7 @@ mod tests {
 
     #[test]
     fn dither_preserves_mean() {
-        for d in [Dither::Bayer, Dither::BlueNoise] {
+        for d in [Dither::Bayer, Dither::BlueNoise, Dither::Fs] {
             for v in [10u8, 77, 128, 200, 250] {
                 let mut g = Gray::new(128, 128, v);
                 quantize16(&mut g, d);
@@ -1046,5 +1105,47 @@ mod tests {
         }
         // A strip shorter than a slice is one piece.
         assert_eq!(strip_cuts(&noisy, Rect { x: 0, y: 0, w, h: 500 }, 1000), vec![(0, 500)]);
+    }
+
+    /// What the eye sees of each dither: RMS of the quantization error after a small blur
+    /// (binomial 5x5 ≈ σ 1 px; at 300 ppi and reading distance the eye blurs about that much).
+    /// Run with
+    /// `cargo test --release dither_report -- --ignored --nocapture` after gen_testpages.py.
+    #[test]
+    #[ignore]
+    fn dither_report() {
+        let gen = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/generated/");
+        let blur = |e: &[i32], w: usize, h: usize| -> Vec<i32> {
+            let k = [1, 4, 6, 4, 1];
+            let mut t = vec![0; w * h];
+            for y in 0..h {
+                for x in 0..w {
+                    t[y * w + x] = (0..5).map(|i| k[i] * e[y * w + (x + i).saturating_sub(2).min(w - 1)]).sum();
+                }
+            }
+            let mut o = vec![0; w * h];
+            for y in 0..h {
+                for x in 0..w {
+                    o[y * w + x] = (0..5).map(|i| k[i] * t[(y + i).saturating_sub(2).min(h - 1) * w + x]).sum::<i32>() / 256;
+                }
+            }
+            o
+        };
+        for name in ["page_tall.jpg", "scan.jpg", "color.jpg", "dark.jpg"] {
+            let Ok(data) = std::fs::read(format!("{gen}{name}")) else { continue };
+            let g = crate::img::decode::decode_gray_with(&data, crate::img::decode::WebpDecoder::Libwebp, true).unwrap();
+            let (dw, dh) = fit(g.w, g.h, 1272, 1696);
+            let s = resample(&g, dw, dh, Filter::Tent);
+            for d in [Dither::None, Dither::Bayer, Dither::BlueNoise, Dither::Fs] {
+                let mut q = s.clone();
+                let t0 = std::time::Instant::now();
+                quantize16(&mut q, d);
+                let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                let e: Vec<i32> = q.px.iter().zip(&s.px).map(|(&a, &b)| a as i32 - b as i32).collect();
+                let be = blur(&e, s.w, s.h);
+                let rms = |v: &[i32]| (v.iter().map(|&x| (x * x) as f64).sum::<f64>() / v.len() as f64).sqrt();
+                println!("{name:14} {d:10?} raw rms {:5.2}  seen rms {:5.2}  {ms:5.1} ms", rms(&e), rms(&be));
+            }
+        }
     }
 }
