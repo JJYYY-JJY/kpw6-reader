@@ -391,6 +391,12 @@ def main():
             _, pos = app.wait(rf"^reading c0\S+ chapter {picks[0] + 1} ", after=at)
             app.wait(r"^page 1/12 ", after=pos)
             last_chapter[0] = picks[0] + 1
+            # A few pages in, so 继续阅读 has a page to name.
+            for k in range(3):
+                at = app.mark()
+                app.tap(150, 900)
+                app.wait(r"^page \d+(\.\d)?/12 ", after=at)
+                time.sleep(0.3)
             # Back from the menu leaves the reader.
             app.open_menu()
             at = app.mark()
@@ -401,14 +407,22 @@ def main():
 
         def resume():
             app.tap_act("Back", "list")
+            at = app.mark()
             app.tap_act("Back", "home")
             if "Continue" not in app.hits():
                 raise Fail("no 继续阅读 on the home screen")
+            # The card says the chapter and page it will open on.
+            text, end = app.wait(rf"^home 继续阅读 · 第 {last_chapter[0]} 话 · (\d+)/(\d+) 页$", after=at)
+            card = re.search(r"(\d+)/(\d+) 页$", text[text.rfind("\n", 0, end) + 1 : end]).groups()
             app.shot("home-continue")
             at = app.mark()
             app.tap_act("Continue")
             app.wait(rf"^reading c0\S+ chapter {last_chapter[0]} ", after=at)
-            app.wait(r"^resuming at file", after=at)
+            text, end = app.wait(r"^resuming at file \d+/\d+$", after=at)
+            opened = re.search(r"(\d+)/(\d+)$", text[text.rfind("\n", 0, end) + 1 : end]).groups()
+            print(f"      card {card[0]}/{card[1]}, opened {opened[0]}/{opened[1]}", flush=True)
+            if card != opened:
+                raise Fail(f"card says page {card}, opened {opened}")
             at = app.mark()
             app.tap(W // 2, 40)
             app.wait(r"^screen comic$", after=at)

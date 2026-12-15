@@ -599,7 +599,9 @@ impl App {
             let cr = Rect::new(r.x + 20, r.y + 20, 120, 160);
             self.cover(&c.id, &c.thumb, cr);
             let tx = cr.x + cr.w + 30;
-            self.text(tx, r.y + 28, T_BTN, WHITE, &format!("继续阅读 · 第 {order} 话"), r.x + r.w - tx - 20);
+            let label = self.continue_label(&c.id, order);
+            println!("home {label}");
+            self.text(tx, r.y + 28, T_BTN, WHITE, &label, r.x + r.w - tx - 20);
             self.para(tx, r.y + 28 + self.line_h(T_BTN) + 6, T_META, LIGHT, &c.title, r.x + r.w - tx - 20, 2);
             self.hits.push((r, Act::Continue));
             y += 200 + 40;
@@ -1160,6 +1162,20 @@ impl App {
     /// Recently read comics, newest first (id, title, author, cover URL per line).
     fn recent(&self) -> Vec<Comic> {
         comics_from_tsv(&std::fs::read_to_string(self.recent_path()).unwrap_or_default())
+    }
+
+    /// "继续阅读 · 第 3 话 · 12/30 页": where comic `id` was left (its chapter `order`), with the
+    /// page when it is known.
+    fn continue_label(&self, id: &str, order: u64) -> String {
+        let at = crate::progress::Progress::new(Path::new(&self.state), &[format!("pica:{id}:{order}")]).load().map(|s| s.0 + 1);
+        let pages = std::fs::read_to_string(self.dir.join("cache").join(id).join(order.to_string()).join("pages.tsv"))
+            .map(|t| t.lines().skip(1).filter(|l| l.contains('\t')).count())
+            .unwrap_or(0);
+        match at {
+            Some(p) if pages > 0 => format!("继续阅读 · 第 {order} 话 · {}/{pages} 页", p.min(pages)),
+            Some(p) => format!("继续阅读 · 第 {order} 话 · 第 {p} 页"),
+            None => format!("继续阅读 · 第 {order} 话"),
+        }
     }
 
     fn add_recent(&self, c: &Comic, eps: usize) {
