@@ -19,7 +19,7 @@ pub const ITEMS: &[Item] = &[
     Item { key: "levels", label: "自动色阶", choices: &[("on", "开：纸变白、墨变黑"), ("off", "关")] },
     Item { key: "sharpen", label: "锐化", choices: &[("0.5", "中"), ("1.0", "强"), ("0", "关"), ("0.25", "弱")] },
     Item { key: "gamma", label: "灰度", choices: &[("1.0", "标准"), ("1.25", "深一点"), ("1.5", "更深"), ("0.85", "浅一点")] },
-    Item { key: "dither", label: "抖动", choices: &[("bn", "蓝噪声"), ("fs", "误差扩散"), ("bayer", "网格"), ("none", "不抖动")] },
+    Item { key: "dither", label: "抖动", choices: &[("fs", "误差扩散"), ("bn", "蓝噪声"), ("bayer", "网格"), ("none", "不抖动")] },
     Item { key: "direction", label: "翻页", choices: &[("rtl", "点左侧下一页（日漫）"), ("ltr", "点右侧下一页")] },
     Item { key: "flash", label: "全屏刷新", choices: &[("8", "每 8 页"), ("4", "每 4 页"), ("16", "每 16 页"), ("never", "只在黑页之后")] },
     Item { key: "split", label: "横向跨页", choices: &[("on", "拆成两页"), ("off", "整张缩小")] },
@@ -72,10 +72,10 @@ impl Settings {
         o.sharpen = self.value("sharpen").parse().unwrap_or(0.5);
         o.gamma = self.value("gamma").parse().unwrap_or(1.0);
         o.dither = match self.value("dither") {
+            "bn" => Dither::BlueNoise,
             "bayer" => Dither::Bayer,
-            "fs" => Dither::Fs,
             "none" => Dither::None,
-            _ => Dither::BlueNoise,
+            _ => Dither::Fs,
         };
         o.ltr = self.value("direction") == "ltr";
         o.flash_every = self.value("flash").parse().unwrap_or(u32::MAX);
