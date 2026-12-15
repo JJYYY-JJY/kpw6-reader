@@ -73,8 +73,10 @@ pub fn decode_gray_with(data: &[u8], webp: WebpDecoder) -> Result<Gray, String> 
             Fast::Skip => decode_webp_image_webp(data),
             Fast::Failed(e) => decode_webp_image_webp(data).map_err(|e2| format!("{e}; image-webp: {e2}")),
         }
+    } else if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        decode_png(data)
     } else {
-        Err("unsupported image format (expected JPEG or WebP)".into())
+        Err("unsupported image format (expected JPEG, WebP or PNG)".into())
     }
 }
 
@@ -290,6 +292,42 @@ fn rgb_to_gray(px: &[u8], bpp: usize) -> Vec<u8> {
             }
         })
         .collect()
+}
+
+/// PNG (some PicACG pages are PNG): any bit depth or colour type, expanded to 8-bit, then to
+/// gray like WebP (BT.601 luma, alpha composited over white). Only the first frame of an APNG.
+fn decode_png(data: &[u8]) -> Result<Gray, String> {
+    let limits = png::Limits { bytes: (MAX_PIXELS as usize) * 4 + (16 << 20) };
+    let mut dec = png::Decoder::new_with_limits(Cursor::new(data), limits);
+    dec.set_transformations(png::Transformations::normalize_to_color8());
+    let mut r = dec.read_info().map_err(|e| format!("png: {e}"))?;
+    let (w, h) = (r.info().width as usize, r.info().height as usize);
+    if w > MAX_DIM || h > MAX_DIM {
+        return Err(format!("png: {w}x{h} exceeds {MAX_DIM} px per side"));
+    }
+    check_size("png", w as u64, h as u64)?;
+    let mut buf = vec![0u8; r.output_buffer_size().ok_or("png: too large")?];
+    let fi = r.next_frame(&mut buf).map_err(|e| format!("png decode: {e}"))?;
+    let bpp = match fi.color_type {
+        png::ColorType::Grayscale => 1,
+        png::ColorType::GrayscaleAlpha => 2,
+        png::ColorType::Rgb => 3,
+        png::ColorType::Rgba => 4,
+        c => return Err(format!("png: unexpected {c:?} output")),
+    };
+    if fi.bit_depth != png::BitDepth::Eight || fi.line_size < w * bpp || buf.len() < fi.line_size * h {
+        return Err("png: unexpected output layout".into());
+    }
+    let mut px = Vec::with_capacity(w * h);
+    for row in buf.chunks_exact(fi.line_size).take(h) {
+        let row = &row[..w * bpp];
+        match bpp {
+            1 => px.extend_from_slice(row),
+            2 => px.extend(row.chunks_exact(2).map(|p| ((p[0] as u32 * p[1] as u32 + 255 * (255 - p[1] as u32) + 127) / 255) as u8)),
+            _ => px.extend(rgb_to_gray(row, bpp)),
+        }
+    }
+    Ok(Gray { w, h, px })
 }
 
 fn decode_webp_generic(data: &[u8]) -> Result<Gray, String> {
@@ -852,5 +890,43 @@ mod webp_tests {
             let v = ((y as i32 * 19077) >> 8) + ((128 * 26149) >> 8) - 14234;
             assert_eq!(y_to_gray(y), (v >> 6).clamp(0, 255) as u8, "y={y}");
         }
+    }
+}
+
+#[cfg(test)]
+mod png_tests {
+    use super::*;
+
+    fn encode(px: &[u8], w: u32, h: u32, ct: png::ColorType, depth: png::BitDepth) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut e = png::Encoder::new(&mut out, w, h);
+        e.set_color(ct);
+        e.set_depth(depth);
+        e.write_header().unwrap().write_image_data(px).unwrap();
+        out
+    }
+
+    #[test]
+    fn png_color_types_decode_to_gray() {
+        use png::{BitDepth::*, ColorType::*};
+        let g = decode_gray(&encode(&[0, 128, 255, 7], 2, 2, Grayscale, Eight)).unwrap();
+        assert_eq!((g.w, g.h, g.px), (2, 2, vec![0, 128, 255, 7]));
+        // RGB: same luma formula as WebP.
+        let g = decode_gray(&encode(&[255, 0, 0, 0, 255, 0], 2, 1, Rgb, Eight)).unwrap();
+        assert_eq!(g.px, rgb_to_gray(&[255, 0, 0, 0, 255, 0], 3));
+        // Alpha composites over white: transparent black is white paper.
+        let g = decode_gray(&encode(&[0, 0, 0, 0, 0, 0, 0, 255], 2, 1, Rgba, Eight)).unwrap();
+        assert_eq!(g.px, [255, 0]);
+        let g = decode_gray(&encode(&[0, 0, 0, 255], 2, 1, GrayscaleAlpha, Eight)).unwrap();
+        assert_eq!(g.px, [255, 0]);
+        // 16-bit is stripped to 8 (high byte).
+        let g = decode_gray(&encode(&[0x12, 0x34, 0xAB, 0xCD], 2, 1, Grayscale, Sixteen)).unwrap();
+        assert_eq!(g.px, [0x12, 0xAB]);
+        // Truncated files are errors.
+        let d = encode(&[1; 64 * 64], 64, 64, Grayscale, Eight);
+        for cut in [8, 20, 40, d.len() - 5] {
+            let _ = decode_gray(&d[..cut]);
+        }
+        assert!(decode_gray(&d[..30]).is_err());
     }
 }

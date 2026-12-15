@@ -20,6 +20,14 @@ image-webp = "=0.2.5"   # pure Rust
 # "std" compiles in libwebp's threading (WEBP_USE_THREAD), "parallel" only speeds up the C build.
 libwebp-sys = "=0.14.5"
 libc = "=0.2.191"
+# PicACG client: blocking HTTPS (rustls with the ring provider, Mozilla roots built in, so the
+# Kindle's own CA store does not matter), HTTP CONNECT / SOCKS5 proxies; JSON via serde_json.
+# ureq's "rustls" feature would pull in aws-lc (CMake-style C build); ring cross-builds with zig cc.
+ureq = { version = "=3.6.0", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "socks-proxy"] }
+rustls = { version = "=0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
+ring = "=0.17.14"   # also HMAC-SHA256 request signatures and nonces
+serde_json = "=1.0.157"
+png = { version = "=0.18.1", default-features = false }   # PicACG also serves PNG pages
 miniz_oxide = { version = "=0.9.1", default-features = false, features = ["with-alloc"] }
 
 [dev-dependencies]

@@ -4,18 +4,22 @@
 //! archive. Directory and archive pages are ordered by natural sort ("p2" before "p10").
 //! Archive pages are read on demand (one pread per page, stored or deflate entries), so opening
 //! a big archive only reads its central directory.
+//!
+//! A remote page (an online chapter) is downloaded the first time it is read and kept in a disk
+//! cache; whoever reads it next (the reader, a prefetch thread, a background downloader) gets the
+//! cached file, and concurrent readers of the same page share one download.
 
 use std::cmp::Ordering;
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 
 /// Largest page we will read or inflate (a 40 Mpx JPEG is far below this).
 const MAX_PAGE_BYTES: u64 = 64 << 20;
 
 /// Image types the decoder understands (by extension; the decoder checks the magic bytes).
-const IMAGE_EXT: [&str; 3] = ["jpg", "jpeg", "webp"];
+const IMAGE_EXT: [&str; 4] = ["jpg", "jpeg", "webp", "png"];
 
 #[derive(Clone, Debug)]
 pub struct Entry {
@@ -32,6 +36,93 @@ pub struct Entry {
 pub enum Page {
     File(PathBuf),
     Zip(Arc<PathBuf>, Arc<Entry>),
+    Remote(Arc<Remote>),
+}
+
+/// Where remote pages come from (the PicACG client); kept behind a trait so this module does not
+/// know about HTTP.
+pub trait Fetch: Send + Sync {
+    fn fetch(&self, url: &str) -> Result<Vec<u8>, String>;
+}
+
+/// A page downloaded on first use into `cache` (written to a temporary name, then renamed, so the
+/// cache path only ever holds a whole file).
+pub struct Remote {
+    /// Stable name (progress files find the page again by it).
+    pub name: String,
+    pub url: String,
+    pub cache: PathBuf,
+    pub fetch: Arc<dyn Fetch>,
+}
+
+impl std::fmt::Debug for Remote {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Remote({})", self.name)
+    }
+}
+
+/// Cache paths being downloaded right now, and the signal that one finished.
+static BUSY: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+static DONE: Condvar = Condvar::new();
+
+impl Remote {
+    /// Download into the cache unless it is there already (or another thread is downloading it,
+    /// in which case wait for that). Returns the bytes when this call downloaded them.
+    pub fn ensure_cached(&self) -> Result<Option<Vec<u8>>, String> {
+        let mut busy = BUSY.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if self.cache.is_file() {
+                return Ok(None);
+            }
+            if !busy.contains(&self.cache) {
+                break;
+            }
+            busy = DONE.wait(busy).unwrap_or_else(|e| e.into_inner());
+        }
+        busy.push(self.cache.clone());
+        drop(busy);
+        let got = self.fetch.fetch(&self.url).and_then(|b| {
+            if b.len() as u64 > MAX_PAGE_BYTES {
+                return Err(format!("{} bytes is too large", b.len()));
+            }
+            write_new(&self.cache, &b).map_err(|e| format!("{}: {e}", self.cache.display()))?;
+            Ok(b)
+        });
+        BUSY.lock().unwrap_or_else(|e| e.into_inner()).retain(|p| p != &self.cache);
+        DONE.notify_all();
+        got.map(Some).map_err(|e| format!("{}: {e}", self.name))
+    }
+
+    fn read(&self) -> Result<Vec<u8>, String> {
+        match self.ensure_cached()? {
+            Some(b) => Ok(b),
+            None => read_file(&self.cache),
+        }
+    }
+}
+
+/// Write `data` to `path` via a temporary file in the same directory, then rename it into place.
+fn write_new(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    if let Some(d) = path.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    let base = path.file_name().unwrap_or_default().to_string_lossy();
+    let tmp = path.with_file_name(format!(".{base}.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, data)?;
+    std::fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
+fn read_file(p: &Path) -> Result<Vec<u8>, String> {
+    let f = File::open(p).map_err(|e| format!("{}: {e}", p.display()))?;
+    let len = f.metadata().map_err(|e| format!("{}: {e}", p.display()))?.len();
+    if len > MAX_PAGE_BYTES {
+        return Err(format!("{}: {len} bytes is too large", p.display()));
+    }
+    let mut buf = vec![0; len as usize];
+    f.read_exact_at(&mut buf, 0).map_err(|e| format!("{}: {e}", p.display()))?;
+    Ok(buf)
 }
 
 impl Page {
@@ -40,23 +131,16 @@ impl Page {
         match self {
             Page::File(p) => p.file_name().unwrap_or(p.as_os_str()).to_string_lossy().into_owned(),
             Page::Zip(z, e) => format!("{}:{}", z.file_name().unwrap_or(z.as_os_str()).to_string_lossy(), e.name),
+            Page::Remote(r) => r.name.clone(),
         }
     }
 
     /// The page's compressed image bytes.
     pub fn read(&self) -> Result<Vec<u8>, String> {
         match self {
-            Page::File(p) => {
-                let f = File::open(p).map_err(|e| format!("{}: {e}", p.display()))?;
-                let len = f.metadata().map_err(|e| format!("{}: {e}", p.display()))?.len();
-                if len > MAX_PAGE_BYTES {
-                    return Err(format!("{}: {len} bytes is too large", p.display()));
-                }
-                let mut buf = vec![0; len as usize];
-                f.read_exact_at(&mut buf, 0).map_err(|e| format!("{}: {e}", p.display()))?;
-                Ok(buf)
-            }
+            Page::File(p) => read_file(p),
             Page::Zip(z, e) => read_entry(z, e).map_err(|m| format!("{}: {m}", self.name())),
+            Page::Remote(r) => r.read(),
         }
     }
 }
@@ -86,7 +170,7 @@ pub fn open(args: &[String]) -> Result<Vec<Page>, String> {
             pages.push(Page::File(p.to_path_buf()));
         }
         if pages.len() == n0 {
-            return Err(format!("{a}: no JPEG or WebP pages"));
+            return Err(format!("{a}: no JPEG, WebP or PNG pages"));
         }
     }
     Ok(pages)

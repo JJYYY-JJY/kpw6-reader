@@ -1,0 +1,623 @@
+//! PicACG (哔咔) API client, speaking the protocol of the Android app as picacg-qt does
+//! (https://github.com/tonquer/picacg-qt, src/server/req.py and src/tools/tool.py).
+//!
+//! Every API request carries the app's fixed headers plus a signature: HMAC-SHA256, keyed with the
+//! app's secret, over `path + time + nonce + method + api-key` lowercased, where `path` is the URL
+//! after the API root (query included). The server answers a request with a bad signature with a
+//! bare `{"code":200,"message":"success"}` and no data, so "200 without data" is an error here.
+//! Logged-in requests add the token from `auth/sign-in` as `authorization`.
+//!
+//! Network options, for places where the API host is blocked or slow:
+//! - `ip`: "分流" — connect to a fixed Cloudflare address while keeping the real host name for
+//!   TLS SNI and the Host header (picacg-qt's lines 1 and 2: 104.21.91.145, 188.114.98.153).
+//! - `proxy`: an HTTP CONNECT or SOCKS5 proxy URL (e.g. one running on the computer the Kindle is
+//!   plugged into, reachable over USB networking).
+//!
+//! TLS is rustls (ring provider) with Mozilla's roots compiled in, so the Kindle's own CA store
+//! and OpenSSL do not matter.
+
+use std::fmt;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use ring::hmac;
+use ring::rand::{SecureRandom, SystemRandom};
+use serde_json::{json, Value};
+use ureq::config::Config;
+use ureq::http::Uri;
+use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
+use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
+
+pub const API: &str = "https://picaapi.picacomic.com/";
+const API_KEY: &str = "C69BAF41DA5ABD1FFEDC6D2FEA56B";
+const SECRET: &str = "~d}$Q7$eIni=V)9\\RK/P.RM4;9[7|@/CA}b~OW!3?EV`:<>M7pddUBL5n|0/*Cn";
+const APP_VERSION: &str = "2.2.1.3.3.4";
+const APP_BUILD: &str = "45";
+const APP_CHANNEL: &str = "3";
+const USER_AGENT: &str = "okhttp/3.8.1";
+
+/// picacg-qt's "分流" lines 1 and 2 (Cloudflare front addresses).
+pub const LINES: [&str; 2] = ["104.21.91.145", "188.114.98.153"];
+/// Hosts the `ip` option applies to (API and image servers all sit behind the same front).
+const PINNED_DOMAINS: [&str; 4] = ["picacomic.com", "wikawika.xyz", "diwodiwo.xyz", "tipatipa.xyz"];
+/// Image servers that serve the same files; tried in turn when one fails.
+const IMAGE_HOSTS: [&str; 4] = ["storage-b.picacomic.com", "s3.picacomic.com", "storage1.diwodiwo.xyz", "storage.tipatipa.xyz"];
+
+const MAX_JSON: u64 = 16 << 20;
+const MAX_IMAGE: u64 = 64 << 20;
+
+/// Network settings (saved by `kpw6 pica net`).
+#[derive(Clone, Debug)]
+pub struct Net {
+    /// API root, ending in '/' (tests point it at a local server).
+    pub api: String,
+    pub ip: Option<IpAddr>,
+    pub proxy: Option<String>,
+    /// original, high, medium or low.
+    pub quality: String,
+}
+
+impl Default for Net {
+    fn default() -> Self {
+        Net { api: API.into(), ip: None, proxy: None, quality: "original".into() }
+    }
+}
+
+#[derive(Debug)]
+pub enum Error {
+    /// Not logged in, or the token expired.
+    Auth(String),
+    Other(String),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Auth(m) => write!(f, "{m}（未登录或登录已过期：运行 kpw6 pica login 邮箱）"),
+            Error::Other(m) => f.write_str(m),
+        }
+    }
+}
+
+impl From<Error> for String {
+    fn from(e: Error) -> String {
+        e.to_string()
+    }
+}
+
+type Result<T> = std::result::Result<T, Error>;
+
+fn other(m: impl Into<String>) -> Error {
+    Error::Other(m.into())
+}
+
+/// Sends PicACG host names to a fixed address; everything else resolves normally.
+#[derive(Debug)]
+struct Pinned {
+    ip: Option<IpAddr>,
+    inner: DefaultResolver,
+}
+
+fn pinned_host(host: &str) -> bool {
+    PINNED_DOMAINS.iter().any(|d| host == *d || host.strip_suffix(d).is_some_and(|p| p.ends_with('.')))
+}
+
+impl Resolver for Pinned {
+    fn resolve(&self, uri: &Uri, config: &Config, timeout: NextTimeout) -> std::result::Result<ResolvedSocketAddrs, ureq::Error> {
+        if let (Some(ip), Some(host)) = (self.ip, uri.host()) {
+            if pinned_host(host) {
+                let port = uri.port_u16().unwrap_or(if uri.scheme_str() == Some("http") { 80 } else { 443 });
+                let mut v = self.empty();
+                v.push(SocketAddr::new(ip, port));
+                return Ok(v);
+            }
+        }
+        self.inner.resolve(uri, config, timeout)
+    }
+}
+
+/// Signature of one API request.
+pub fn sign(path: &str, time: &str, nonce: &str, method: &str) -> String {
+    let key = hmac::Key::new(hmac::HMAC_SHA256, SECRET.as_bytes());
+    let msg = format!("{path}{time}{nonce}{method}{API_KEY}").to_lowercase();
+    hex(hmac::sign(&key, msg.as_bytes()).as_ref())
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// A comic in a listing.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Comic {
+    pub id: String,
+    pub title: String,
+    pub author: String,
+    pub eps: u64,
+    pub pages: u64,
+    pub finished: bool,
+    pub likes: u64,
+    pub categories: Vec<String>,
+}
+
+/// One page of a paged listing.
+#[derive(Debug)]
+pub struct Listing {
+    pub comics: Vec<Comic>,
+    pub page: u64,
+    pub pages: u64,
+    pub total: u64,
+}
+
+/// A chapter. `order` is what the pages endpoint takes: 1 for the oldest chapter.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Ep {
+    pub order: u64,
+    pub title: String,
+}
+
+/// One image of a chapter.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Media {
+    pub url: String,
+    pub name: String,
+}
+
+fn s(v: &Value, k: &str) -> String {
+    v.get(k).and_then(Value::as_str).unwrap_or_default().to_string()
+}
+
+fn n(v: &Value, k: &str) -> u64 {
+    v.get(k).and_then(|x| x.as_u64().or_else(|| x.as_str().and_then(|s| s.parse().ok()))).unwrap_or(0)
+}
+
+pub fn comic_from(v: &Value) -> Comic {
+    Comic {
+        id: s(v, "_id"),
+        title: s(v, "title"),
+        author: s(v, "author"),
+        eps: n(v, "epsCount"),
+        pages: n(v, "pagesCount"),
+        finished: v.get("finished").and_then(Value::as_bool).unwrap_or(false),
+        likes: n(v, "likesCount").max(n(v, "totalLikes")),
+        categories: v
+            .get("categories")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(|c| c.as_str().map(String::from)).collect())
+            .unwrap_or_default(),
+    }
+}
+
+/// `data.comics`: either a paged object (`docs`, `page`, `pages`, `total`) or a plain array
+/// (leaderboards).
+pub fn listing_from(data: &Value) -> Result<Listing> {
+    let c = data.get("comics").ok_or_else(|| other("响应里没有 comics"))?;
+    if let Some(a) = c.as_array() {
+        let comics: Vec<Comic> = a.iter().map(comic_from).collect();
+        let total = comics.len() as u64;
+        return Ok(Listing { comics, page: 1, pages: 1, total });
+    }
+    let docs = c.get("docs").and_then(Value::as_array).ok_or_else(|| other("响应里没有 comics.docs"))?;
+    Ok(Listing { comics: docs.iter().map(comic_from).collect(), page: n(c, "page"), pages: n(c, "pages"), total: n(c, "total") })
+}
+
+/// Chapters of one `eps?page=` response. The server lists them newest first, `limit` per page,
+/// and `order` fields can repeat, so (like picacg-qt) the chapter number comes from the position:
+/// `total - limit*(page-1) - i` for the i-th entry.
+pub fn eps_from(data: &Value) -> Result<(Vec<Ep>, u64)> {
+    let e = data.get("eps").ok_or_else(|| other("响应里没有 eps"))?;
+    let docs = e.get("docs").and_then(Value::as_array).ok_or_else(|| other("响应里没有 eps.docs"))?;
+    let (total, limit, page) = (n(e, "total"), n(e, "limit").max(1), n(e, "page").max(1));
+    let mut eps = Vec::new();
+    for (i, d) in docs.iter().enumerate() {
+        let order = total.saturating_sub(limit * (page - 1) + i as u64);
+        if order >= 1 {
+            eps.push(Ep { order, title: s(d, "title") });
+        }
+    }
+    Ok((eps, n(e, "pages").max(1)))
+}
+
+/// Image URL from a `media` object: `fileServer/static/path`, with the path rewrites picacg-qt
+/// applies (the API sometimes doubles "static" or adds a "tobeimg"/"tobs" prefix that the image
+/// servers no longer serve).
+pub fn image_url(file_server: &str, path: &str) -> String {
+    let u = if file_server.ends_with("static/") { format!("{file_server}{path}") } else { format!("{}/static/{path}", file_server.trim_end_matches('/')) };
+    u.replace("static/static", "static").replace("static/tobeimg/", "static/").replace("static/tobs/", "static/")
+}
+
+/// Images of one `pages?page=` response, in reading order, and the number of response pages.
+pub fn pages_from(data: &Value) -> Result<(Vec<Media>, u64, String)> {
+    let p = data.get("pages").ok_or_else(|| other("响应里没有 pages"))?;
+    let docs = p.get("docs").and_then(Value::as_array).ok_or_else(|| other("响应里没有 pages.docs"))?;
+    let mut out = Vec::new();
+    for d in docs {
+        let m = d.get("media").ok_or_else(|| other("图片缺少 media"))?;
+        let (server, path) = (s(m, "fileServer"), s(m, "path"));
+        if server.is_empty() || path.is_empty() {
+            return Err(other("图片缺少 fileServer 或 path"));
+        }
+        let name = match s(m, "originalName") {
+            n if n.is_empty() => path.rsplit('/').next().unwrap_or_default().to_string(),
+            n => n,
+        };
+        out.push(Media { url: image_url(&server, &path), name });
+    }
+    let ep_title = data.get("ep").map(|e| s(e, "title")).unwrap_or_default();
+    Ok((out, n(p, "pages").max(1), ep_title))
+}
+
+/// Seconds until a JWT's `exp`, if the token is one (no signature check: display only).
+pub fn token_expires_in(token: &str) -> Option<i64> {
+    let payload = token.split('.').nth(1)?;
+    let json: Value = serde_json::from_slice(&base64url(payload)?).ok()?;
+    let exp = json.get("exp")?.as_i64()?;
+    Some(exp - now() as i64)
+}
+
+fn base64url(s: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(s.len() * 3 / 4);
+    let (mut acc, mut bits) = (0u32, 0);
+    for c in s.bytes().filter(|&c| c != b'=') {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'-' | b'+' => 62,
+            b'_' | b'/' => 63,
+            _ => return None,
+        };
+        acc = (acc << 6) | v as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    Some(out)
+}
+
+fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+pub struct Client {
+    agent: ureq::Agent,
+    net: Net,
+    token: Option<String>,
+    rng: SystemRandom,
+}
+
+impl Client {
+    pub fn new(net: Net, token: Option<String>) -> Result<Self> {
+        if net.ip.is_some() && net.proxy.is_some() {
+            return Err(other("ip（分流）和 proxy 只能用一个"));
+        }
+        // ring is "deprecated" in rustls only because it lacks post-quantum key exchange;
+        // aws-lc-rs would need its C/CMake build cross-compiled for the Kindle.
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let tls = ureq::tls::TlsConfig::builder()
+            .root_certs(ureq::tls::RootCerts::WebPki)
+            .unversioned_rustls_crypto_provider(provider)
+            .build();
+        let proxy = match &net.proxy {
+            Some(p) => Some(ureq::Proxy::new(p).map_err(|e| other(format!("代理地址 {p}: {e}")))?),
+            None => None,
+        };
+        let config = ureq::Agent::config_builder()
+            .tls_config(tls)
+            .proxy(proxy)
+            .http_status_as_error(false)
+            .user_agent(USER_AGENT)
+            .timeout_connect(Some(Duration::from_secs(15)))
+            .timeout_recv_response(Some(Duration::from_secs(30)))
+            .timeout_recv_body(Some(Duration::from_secs(120)))
+            .build();
+        let agent = ureq::Agent::with_parts(config, DefaultConnector::default(), Pinned { ip: net.ip, inner: DefaultResolver::default() });
+        Ok(Client { agent, net, token, rng: SystemRandom::new() })
+    }
+
+    pub fn logged_in(&self) -> bool {
+        self.token.is_some()
+    }
+
+    fn nonce(&self) -> String {
+        let mut b = [0u8; 16];
+        // SystemRandom only fails if the OS has no randomness source at all.
+        self.rng.fill(&mut b).expect("no OS randomness");
+        hex(&b)
+    }
+
+    /// One API call; retried on network errors (not on HTTP answers). Returns `data`.
+    pub fn call(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
+        let url = format!("{}{path}", self.net.api);
+        let mut last = String::new();
+        for attempt in 0..3 {
+            if attempt > 0 {
+                std::thread::sleep(Duration::from_secs(attempt * 2));
+            }
+            let time = now().to_string();
+            let nonce = self.nonce();
+            let sig = sign(path, &time, &nonce, method);
+            let headers = [
+                ("api-key", API_KEY),
+                ("accept", "application/vnd.picacomic.com.v1+json"),
+                ("app-channel", APP_CHANNEL),
+                ("time", &time),
+                ("app-uuid", "defaultUuid"),
+                ("nonce", &nonce),
+                ("signature", &sig),
+                ("app-version", APP_VERSION),
+                ("image-quality", &self.net.quality),
+                ("app-platform", "android"),
+                ("app-build-version", APP_BUILD),
+                ("authorization", self.token.as_deref().unwrap_or("")),
+            ];
+            let sent = if method == "POST" {
+                let mut r = self.agent.post(&url);
+                for (k, v) in headers {
+                    r = r.header(k, v);
+                }
+                let b = body.map(Value::to_string).unwrap_or_else(|| "{}".into());
+                r.content_type("application/json; charset=UTF-8").send(b.as_bytes())
+            } else {
+                let mut r = self.agent.get(&url);
+                for (k, v) in headers {
+                    r = r.header(k, v);
+                }
+                r.call()
+            };
+            let resp = match sent {
+                Ok(r) => r,
+                Err(e) => {
+                    last = format!("{}: {e}", host_of(&url));
+                    continue;
+                }
+            };
+            let status = resp.status().as_u16();
+            let text = match resp.into_body().with_config().limit(MAX_JSON).read_to_vec() {
+                Ok(t) => t,
+                Err(e) => {
+                    last = format!("{}: {e}", host_of(&url));
+                    continue;
+                }
+            };
+            return parse_reply(status, &text);
+        }
+        Err(other(format!("网络错误（重试 3 次）：{last}")))
+    }
+
+    pub fn login(&self, email: &str, password: &str) -> Result<String> {
+        let d = self.call("POST", "auth/sign-in", Some(&json!({ "email": email, "password": password })))?;
+        d.get("token").and_then(Value::as_str).filter(|t| !t.is_empty()).map(String::from).ok_or_else(|| other("登录响应里没有 token"))
+    }
+
+    pub fn profile(&self) -> Result<Value> {
+        self.call("GET", "users/profile", None).map(|d| d.get("user").cloned().unwrap_or(d))
+    }
+
+    pub fn punch_in(&self) -> Result<Value> {
+        self.call("POST", "users/punch-in", None)
+    }
+
+    pub fn search(&self, keyword: &str, page: u64) -> Result<Listing> {
+        let body = json!({ "categories": [], "keyword": keyword, "sort": "dd" });
+        listing_from(&self.call("POST", &format!("comics/advanced-search?page={page}"), Some(&body))?)
+    }
+
+    pub fn favourites(&self, page: u64) -> Result<Listing> {
+        listing_from(&self.call("GET", &format!("users/favourite?s=dd&page={page}"), None)?)
+    }
+
+    /// `tt`: H24, D7 or D30.
+    pub fn ranking(&self, tt: &str) -> Result<Listing> {
+        listing_from(&self.call("GET", &format!("comics/leaderboard?tt={tt}&ct=VC"), None)?)
+    }
+
+    pub fn comic(&self, id: &str) -> Result<(Comic, Value)> {
+        check_id(id)?;
+        let d = self.call("GET", &format!("comics/{id}"), None)?;
+        let c = d.get("comic").ok_or_else(|| other("响应里没有 comic"))?;
+        Ok((comic_from(c), c.clone()))
+    }
+
+    /// All chapters, oldest first.
+    pub fn eps(&self, id: &str) -> Result<Vec<Ep>> {
+        check_id(id)?;
+        let mut all = Vec::new();
+        let mut page = 1;
+        loop {
+            let (eps, pages) = eps_from(&self.call("GET", &format!("comics/{id}/eps?page={page}"), None)?)?;
+            all.extend(eps);
+            if page >= pages || page >= 200 {
+                break;
+            }
+            page += 1;
+        }
+        all.sort_by_key(|e| e.order);
+        all.dedup_by_key(|e| e.order);
+        Ok(all)
+    }
+
+    /// All images of chapter `order` (1 = oldest) and the chapter's title.
+    pub fn pages(&self, id: &str, order: u64) -> Result<(String, Vec<Media>)> {
+        check_id(id)?;
+        let (mut all, mut title) = (Vec::new(), String::new());
+        let mut page = 1;
+        loop {
+            let (media, pages, t) = pages_from(&self.call("GET", &format!("comics/{id}/order/{order}/pages?page={page}"), None)?)?;
+            if title.is_empty() {
+                title = t;
+            }
+            all.extend(media);
+            if page >= pages || page >= 100 {
+                break;
+            }
+            page += 1;
+        }
+        if all.is_empty() {
+            return Err(other(format!("第 {order} 话没有图片")));
+        }
+        Ok((title, all))
+    }
+
+    /// Download an image (no API headers: the image servers are plain static hosts). When the
+    /// host is one of the mirrored image servers, the others are tried after it.
+    pub fn image(&self, url: &str) -> std::result::Result<Vec<u8>, String> {
+        let host = host_of(url);
+        let mut urls = vec![url.to_string()];
+        if IMAGE_HOSTS.contains(&host.as_str()) {
+            urls.extend(IMAGE_HOSTS.iter().filter(|h| **h != host).map(|h| url.replacen(&host, h, 1)));
+        }
+        let mut errs = Vec::new();
+        for (i, u) in urls.iter().enumerate() {
+            for attempt in 0..2 {
+                if attempt > 0 {
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+                match self.agent.get(u).call() {
+                    Ok(r) if r.status().as_u16() == 200 => match r.into_body().with_config().limit(MAX_IMAGE).read_to_vec() {
+                        Ok(b) if !b.is_empty() => return Ok(b),
+                        Ok(_) => errs.push(format!("{}: 空文件", host_of(u))),
+                        Err(e) => errs.push(format!("{}: {e}", host_of(u))),
+                    },
+                    // Not found on this server: no point retrying it.
+                    Ok(r) => {
+                        errs.push(format!("{}: HTTP {}", host_of(u), r.status().as_u16()));
+                        break;
+                    }
+                    Err(e) => errs.push(format!("{}: {e}", host_of(u))),
+                }
+            }
+            if i == 0 && urls.len() > 1 {
+                eprintln!("pica: {} 下载失败，换图片服务器重试", host_of(u));
+            }
+        }
+        Err(format!("图片下载失败：{}", errs.join("；")))
+    }
+
+    /// Reachability check without logging in: the API answers a correctly signed request with
+    /// 401 when there is no token, and a badly signed one with an empty "success".
+    pub fn probe(&self) -> std::result::Result<String, String> {
+        match self.call("GET", "init?platform=android", None) {
+            Ok(_) => Ok("API 可达，签名被接受".into()),
+            Err(Error::Auth(_)) => Ok("API 可达，签名被接受（未登录）".into()),
+            Err(Error::Other(m)) => Err(m),
+        }
+    }
+
+    /// TLS + HTTP to an image server (any HTTP answer counts).
+    pub fn probe_image_host(&self, host: &str) -> std::result::Result<u16, String> {
+        self.agent.get(&format!("https://{host}/")).call().map(|r| r.status().as_u16()).map_err(|e| format!("{host}: {e}"))
+    }
+}
+
+/// Comic ids are 24 hex digits; anything else would end up in a URL path.
+fn check_id(id: &str) -> Result<()> {
+    if id.len() == 24 && id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Ok(())
+    } else {
+        Err(other(format!("不是漫画 id：{id}")))
+    }
+}
+
+fn host_of(url: &str) -> String {
+    url.split("://").nth(1).unwrap_or(url).split(['/', ':', '?']).next().unwrap_or_default().to_string()
+}
+
+/// The server's JSON envelope: `{"code":200,"message":"success","data":{...}}` on success,
+/// `{"code":4xx,"error":"1005","message":"unauthorized",...}` otherwise.
+pub fn parse_reply(status: u16, body: &[u8]) -> Result<Value> {
+    let v: Value = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(_) => {
+            let head = String::from_utf8_lossy(&body[..body.len().min(120)]).replace(['\n', '\r'], " ");
+            return Err(other(format!("HTTP {status}，不是 JSON：{head}")));
+        }
+    };
+    let code = v.get("code").and_then(Value::as_u64).unwrap_or(status as u64);
+    let msg = s(&v, "message");
+    let detail = s(&v, "detail");
+    let msg = if detail.is_empty() || detail == msg { msg } else { format!("{msg}（{detail}）") };
+    if code == 401 || status == 401 {
+        return Err(Error::Auth(format!("服务器：{msg}")));
+    }
+    if code != 200 || status != 200 {
+        let err = s(&v, "error");
+        return Err(other(format!("服务器错误 {code}{}：{msg}", if err.is_empty() { String::new() } else { format!("/{err}") })));
+    }
+    match v.get("data") {
+        Some(d) if !d.is_null() => Ok(d.clone()),
+        // What the server answers to a bad signature (also seen when the clock is far off).
+        _ => Err(other("服务器返回了空数据（签名被拒绝？检查系统时间）")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signature_matches_reference() {
+        // Python: hmac.new(SECRET, (path+time+nonce+method+KEY).lower(), sha256).hexdigest()
+        assert_eq!(sign("auth/sign-in", "1700000000", "0123456789abcdef0123456789abcdef", "POST"), "76ee79364bce0cbac8a3315df284361ed7ac4279060d9095294e298f8b711fe8");
+    }
+
+    #[test]
+    fn image_urls() {
+        assert_eq!(image_url("https://storage1.picacomic.com", "abc/1.jpg"), "https://storage1.picacomic.com/static/abc/1.jpg");
+        assert_eq!(image_url("https://s3.picacomic.com/", "tobeimg/x.jpg"), "https://s3.picacomic.com/static/x.jpg");
+        assert_eq!(image_url("https://s3.picacomic.com/static/", "static/x.jpg"), "https://s3.picacomic.com/static/x.jpg");
+        assert_eq!(image_url("https://a.b", "tobs/y.png"), "https://a.b/static/y.png");
+    }
+
+    #[test]
+    fn eps_are_numbered_from_the_oldest() {
+        // 45 chapters, 40 per page, newest first: page 1 holds chapters 45..6, page 2 holds 5..1.
+        let page = |p: u64, from: u64, to: u64| {
+            let docs: Vec<Value> = (to..=from).rev().map(|o| json!({ "_id": "x", "title": format!("第{o}话"), "order": 1 })).collect();
+            json!({ "eps": { "docs": docs, "total": 45, "limit": 40, "page": p, "pages": 2 } })
+        };
+        let (a, pages) = eps_from(&page(1, 45, 6)).unwrap();
+        let (b, _) = eps_from(&page(2, 5, 1)).unwrap();
+        assert_eq!(pages, 2);
+        assert_eq!((a[0].order, a[0].title.as_str()), (45, "第45话"));
+        assert_eq!((a[39].order, a[39].title.as_str()), (6, "第6话"));
+        assert_eq!(b.iter().map(|e| e.order).collect::<Vec<_>>(), [5, 4, 3, 2, 1]);
+        assert!(b.iter().all(|e| e.title == format!("第{}话", e.order)));
+    }
+
+    #[test]
+    fn replies() {
+        assert!(matches!(parse_reply(401, br#"{"code":401,"error":"1005","message":"unauthorized"}"#), Err(Error::Auth(_))));
+        let e = parse_reply(200, br#"{"code":200,"message":"success"}"#).unwrap_err().to_string();
+        assert!(e.contains("签名"), "{e}");
+        let e = parse_reply(400, br#"{"code":400,"error":"1004","message":"invalid email or password","detail":":("}"#).unwrap_err().to_string();
+        assert!(e.contains("1004") && e.contains("invalid email"), "{e}");
+        assert!(parse_reply(502, b"<html>bad gateway</html>").unwrap_err().to_string().contains("502"));
+        assert_eq!(parse_reply(200, br#"{"code":200,"message":"success","data":{"token":"t"}}"#).unwrap()["token"], "t");
+    }
+
+    #[test]
+    fn listings_and_ids() {
+        let d = json!({ "comics": { "docs": [{ "_id": "5822a6e3ad7ede654696e482", "title": "T", "author": "A", "epsCount": 3, "pagesCount": 70, "finished": true, "likesCount": 9, "categories": ["c1"] }], "page": 1, "pages": 7, "total": 140 } });
+        let l = listing_from(&d).unwrap();
+        assert_eq!((l.page, l.pages, l.total, l.comics[0].eps, l.comics[0].finished), (1, 7, 140, 3, true));
+        let r = listing_from(&json!({ "comics": [{ "_id": "x", "title": "R", "totalLikes": 5 }] })).unwrap();
+        assert_eq!((r.comics.len(), r.comics[0].likes), (1, 5));
+        assert!(check_id("5822a6e3ad7ede654696e482").is_ok());
+        assert!(check_id("../users/profile").is_err());
+        assert!(pinned_host("picaapi.picacomic.com") && pinned_host("picacomic.com") && !pinned_host("evilpicacomic.com"));
+        assert_eq!(host_of("https://s3.picacomic.com:443/static/x"), "s3.picacomic.com");
+    }
+
+    #[test]
+    fn jwt_expiry() {
+        // {"exp": 4102444800} (2100-01-01)
+        let t = "eyJhbGciOiJIUzI1NiJ9.eyJleHAiOjQxMDI0NDQ4MDB9.sig";
+        assert!(token_expires_in(t).unwrap() > 0);
+        assert_eq!(token_expires_in("not-a-jwt"), None);
+    }
+}

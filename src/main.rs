@@ -16,8 +16,11 @@
 //!                                      script (f = forward, b = back, r = redraw; default: to the
 //!                                      end and back), --pause-ms between turns, --refresh-ms per page
 //!
-//! FILE may be an image (JPEG/WebP), a directory of images, or a .cbz/.zip archive; directory and
-//! archive pages are read in natural order (p2 before p10).
+//!   kpw6 pica ...                      PicACG (哔咔) with your own account: login, search, fav,
+//!                                      rank, info, read (online, cached), get; `kpw6 pica` for help
+//!
+//! FILE may be an image (JPEG/WebP/PNG), a directory of images, or a .cbz/.zip archive; directory
+//! and archive pages are read in natural order (p2 before p10).
 //!
 //! Pipeline opts: --dither bn|bayer|none  --filter tent|box  --gamma G  --no-crop  --no-split
 //!                (landscape images are split into two pages at the fold, in reading order)
@@ -27,6 +30,8 @@
 mod book;
 mod hal;
 mod img;
+mod pica;
+mod pica_cli;
 mod progress;
 
 use std::path::Path;
@@ -212,6 +217,13 @@ fn rss_kb() -> u64 {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let cmd = args.get(1).map(String::as_str).unwrap_or("help");
+    if cmd == "pica" {
+        if let Err(e) = pica_cli::main(&args[2..]) {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let opts = match parse(&args[2.min(args.len())..]) {
         Ok(o) => o,
         Err(e) => {

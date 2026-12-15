@@ -1,0 +1,700 @@
+//! `kpw6 pica ...`: log in to PicACG with your own account, browse, and read chapters online
+//! (pages are downloaded as the reader needs them and cached on the Kindle).
+//!
+//! Everything lives in the data directory (default /mnt/us/kpw6/pica on the Kindle, override
+//! with $KPW6_PICA_DIR):
+//!   token        the login token (the password itself is never stored)
+//!   net.conf     network settings (`kpw6 pica net`)
+//!   list.txt     the last listing, so `read 3` means its 3rd comic
+//!   last-ep.txt  the chapter last read per comic
+//!   cache/ID/EP/ downloaded pages (0001.jpg, ...) and pages.tsv, so a fully downloaded chapter
+//!                reads offline; `kpw6 flip` also opens these directories directly
+
+use std::io::{BufRead, IsTerminal, Write};
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use crate::book::{Fetch, Page, Remote};
+use crate::pica::{self, Client, Comic, Error, Listing, Net};
+use crate::progress::Progress;
+
+const HELP: &str = "\
+kpw6 pica login 邮箱              输入密码登录（密码不回显、不保存，只保存令牌；SSH 请加 -t）
+kpw6 pica logout                  删除保存的令牌
+kpw6 pica me                      账号信息（顺便检查登录是否有效）
+kpw6 pica punch                   打卡
+kpw6 pica search 关键词... [--page N]
+kpw6 pica fav [--page N]          我的收藏
+kpw6 pica rank [24h|7d|30d]       排行榜
+kpw6 pica info 漫画               详情和章节列表
+kpw6 pica read 漫画 [话] [阅读器选项]   在线阅读（默认上次读到的那话，没有就第 1 话）；
+                                  要接管屏幕：sh /mnt/us/kpw6/kpw6-run.sh /mnt/us/kpw6/kpw6 pica read ...
+kpw6 pica sim 漫画 [话] [sim 选项]     同上，但不画屏（测试下载和预取）
+kpw6 pica get 漫画 [话|A-B|all]   下载到缓存，之后可离线读（默认 all）
+kpw6 pica net [ip=1|2|地址|off] [proxy=http://…|socks5://…|off] [quality=original|high|medium|low]
+                                  查看/修改网络设置；不带参数时测试连通性
+“漫画”可以是 24 位 id，也可以是上一次 search/fav/rank 列表里的序号。";
+
+pub fn main(args: &[String]) -> Result<(), String> {
+    let (cmd, rest) = match args.split_first() {
+        Some((c, r)) => (c.as_str(), r),
+        None => ("help", &[][..]),
+    };
+    let dir = data_dir();
+    match cmd {
+        "login" => login(&dir, rest),
+        "logout" => {
+            let _ = std::fs::remove_file(dir.join("token"));
+            println!("已删除令牌");
+            Ok(())
+        }
+        "me" => me(&dir),
+        "punch" => {
+            let d = client(&dir, true)?.punch_in()?;
+            println!("打卡：{}", d.get("res").and_then(|r| r.get("status")).and_then(|s| s.as_str()).unwrap_or("已提交"));
+            Ok(())
+        }
+        "search" => {
+            let (page, words) = page_opt(rest)?;
+            if words.is_empty() {
+                return Err("search 需要关键词".into());
+            }
+            show_listing(&dir, &client(&dir, true)?.search(&words.join(" "), page)?)
+        }
+        "fav" => {
+            let (page, _) = page_opt(rest)?;
+            show_listing(&dir, &client(&dir, true)?.favourites(page)?)
+        }
+        "rank" => {
+            let tt = match rest.first().map(String::as_str).unwrap_or("24h") {
+                "24h" | "H24" => "H24",
+                "7d" | "D7" => "D7",
+                "30d" | "D30" => "D30",
+                o => return Err(format!("排行榜只有 24h / 7d / 30d，不是 {o}")),
+            };
+            show_listing(&dir, &client(&dir, true)?.ranking(tt)?)
+        }
+        "info" => info(&dir, rest),
+        "read" | "sim" => read(&dir, rest, cmd == "sim"),
+        "get" => get(&dir, rest),
+        "net" => net(&dir, rest),
+        _ => {
+            println!("{HELP}");
+            Ok(())
+        }
+    }
+}
+
+fn data_dir() -> PathBuf {
+    if let Some(d) = std::env::var_os("KPW6_PICA_DIR") {
+        return PathBuf::from(d);
+    }
+    if Path::new("/mnt/us/kpw6").is_dir() {
+        return PathBuf::from("/mnt/us/kpw6/pica");
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+    home.join(".local/share/kpw6/pica")
+}
+
+/// Replace a small state file whole (temp file, fsync, rename).
+fn save(path: &Path, text: &str) -> Result<(), String> {
+    let err = |e: std::io::Error| format!("{}: {e}", path.display());
+    if let Some(d) = path.parent() {
+        std::fs::create_dir_all(d).map_err(err)?;
+    }
+    let tmp = path.with_extension("tmp");
+    let mut f = std::fs::File::create(&tmp).map_err(err)?;
+    f.write_all(text.as_bytes()).and_then(|_| f.sync_all()).map_err(err)?;
+    std::fs::rename(&tmp, path).map_err(err)
+}
+
+fn load_net(dir: &Path) -> Result<Net, String> {
+    let mut net = Net::default();
+    if let Ok(text) = std::fs::read_to_string(dir.join("net.conf")) {
+        for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+            let (k, v) = line.split_once('=').ok_or(format!("net.conf: 看不懂这一行：{line}"))?;
+            set_net(&mut net, k.trim(), v.trim())?;
+        }
+    }
+    if let Some(api) = std::env::var_os("KPW6_PICA_API") {
+        net.api = api.to_string_lossy().into_owned();
+    }
+    Ok(net)
+}
+
+fn set_net(net: &mut Net, k: &str, v: &str) -> Result<(), String> {
+    let off = v.is_empty() || v == "off";
+    match k {
+        "ip" => {
+            net.ip = match v {
+                _ if off => None,
+                "1" | "2" => Some(pica::LINES[(v == "2") as usize].parse().unwrap()),
+                _ => Some(v.parse::<IpAddr>().map_err(|_| format!("ip 要填 1、2、IP 地址或 off，不是 {v}"))?),
+            }
+        }
+        "proxy" => {
+            net.proxy = if off {
+                None
+            } else if ["http://", "https://", "socks5://", "socks4://", "socks4a://"].iter().any(|p| v.starts_with(p)) {
+                Some(v.to_string())
+            } else {
+                return Err(format!("proxy 要以 http:// 或 socks5:// 开头，不是 {v}"));
+            }
+        }
+        "quality" => {
+            if !["original", "high", "medium", "low"].contains(&v) {
+                return Err(format!("quality 只能是 original/high/medium/low，不是 {v}"));
+            }
+            net.quality = v.to_string();
+        }
+        _ => return Err(format!("没有 {k} 这个设置（可用：ip、proxy、quality）")),
+    }
+    Ok(())
+}
+
+fn net_text(net: &Net) -> String {
+    format!(
+        "ip={}\nproxy={}\nquality={}\n",
+        net.ip.map(|i| i.to_string()).unwrap_or_else(|| "off".into()),
+        net.proxy.as_deref().unwrap_or("off"),
+        net.quality
+    )
+}
+
+fn client(dir: &Path, need_login: bool) -> Result<Client, String> {
+    let token = std::fs::read_to_string(dir.join("token")).ok().map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
+    if need_login && token.is_none() {
+        return Err(Error::Auth("没有保存的令牌".into()).to_string());
+    }
+    Ok(Client::new(load_net(dir)?, token)?)
+}
+
+fn read_password() -> Result<String, String> {
+    let stdin = std::io::stdin();
+    let tty = stdin.is_terminal();
+    let mut saved = None;
+    if tty {
+        eprint!("密码（不回显）: ");
+        // SAFETY: plain termios calls on fd 0 with a zeroed struct that tcgetattr fills in.
+        unsafe {
+            let mut t: libc::termios = std::mem::zeroed();
+            if libc::tcgetattr(0, &mut t) == 0 {
+                saved = Some(t);
+                t.c_lflag &= !libc::ECHO;
+                libc::tcsetattr(0, libc::TCSANOW, &t);
+            }
+        }
+    } else {
+        eprintln!("（从标准输入读一行密码；想交互输入请用 ssh -t）");
+    }
+    let mut line = String::new();
+    let r = stdin.lock().read_line(&mut line);
+    if let Some(t) = saved {
+        // SAFETY: restores the attributes read above.
+        unsafe { libc::tcsetattr(0, libc::TCSANOW, &t) };
+        eprintln!();
+    }
+    r.map_err(|e| format!("读密码失败：{e}"))?;
+    let p = line.trim_end_matches(['\r', '\n']).to_string();
+    if p.is_empty() {
+        return Err("密码为空".into());
+    }
+    Ok(p)
+}
+
+fn login(dir: &Path, rest: &[String]) -> Result<(), String> {
+    let email = rest.first().ok_or("用法：kpw6 pica login 邮箱")?;
+    let password = read_password()?;
+    let c = Client::new(load_net(dir)?, None)?;
+    let token = c.login(email, &password)?;
+    drop(password);
+    save(&dir.join("token"), &token)?;
+    println!("登录成功，令牌已保存到 {}", dir.join("token").display());
+    if let Some(s) = pica::token_expires_in(&token) {
+        println!("令牌约 {} 天后过期，过期后重新 login 即可", s / 86_400);
+    }
+    me(dir)
+}
+
+fn me(dir: &Path) -> Result<(), String> {
+    let u = client(dir, true)?.profile()?;
+    let g = |k: &str| u.get(k).map(|v| v.as_str().map(String::from).unwrap_or_else(|| v.to_string())).unwrap_or_default();
+    println!("{}  Lv.{}  经验 {}  {}{}", g("name"), g("level"), g("exp"), g("title"), if u.get("isPunched").and_then(|v| v.as_bool()) == Some(true) { "  今天已打卡" } else { "" });
+    Ok(())
+}
+
+fn page_opt(rest: &[String]) -> Result<(u64, Vec<String>), String> {
+    let (mut page, mut words) = (1, Vec::new());
+    let mut it = rest.iter();
+    while let Some(a) = it.next() {
+        if a == "--page" {
+            page = it.next().and_then(|p| p.parse().ok()).filter(|&p| p >= 1).ok_or("--page 要一个正整数")?;
+        } else {
+            words.push(a.clone());
+        }
+    }
+    Ok((page, words))
+}
+
+fn show_listing(dir: &Path, l: &Listing) -> Result<(), String> {
+    if l.comics.is_empty() {
+        println!("（没有结果）");
+        return Ok(());
+    }
+    for (i, c) in l.comics.iter().enumerate() {
+        println!("{:3}. {}", i + 1, line(c));
+    }
+    if l.pages > 1 {
+        println!("第 {}/{} 页，共 {} 本（--page N 翻页）", l.page, l.pages, l.total);
+    }
+    let text: String = l.comics.iter().map(|c| format!("{}\t{}\n", c.id, c.title.replace(['\t', '\n'], " "))).collect();
+    save(&dir.join("list.txt"), &text)?;
+    println!("用序号或 id：kpw6 pica info 1 / kpw6 pica read 1");
+    Ok(())
+}
+
+fn line(c: &Comic) -> String {
+    let mut s = format!("{}{}", if c.finished { "[完] " } else { "" }, c.title);
+    if !c.author.is_empty() {
+        s += &format!(" — {}", c.author);
+    }
+    if c.eps > 0 || c.pages > 0 {
+        s += &format!("  ({}话/{}页)", c.eps, c.pages);
+    }
+    if c.likes > 0 {
+        s += &format!("  ♥{}", c.likes);
+    }
+    s + &format!("  {}", c.id)
+}
+
+/// A comic id, or a number from the last listing.
+fn resolve_comic(dir: &Path, arg: &str) -> Result<String, String> {
+    if arg.len() <= 3 && !arg.is_empty() && arg.bytes().all(|b| b.is_ascii_digit()) {
+        let n: usize = arg.parse().unwrap();
+        let list = std::fs::read_to_string(dir.join("list.txt")).map_err(|_| "还没有列表：先 search / fav / rank".to_string())?;
+        return list.lines().nth(n.wrapping_sub(1)).and_then(|l| l.split('\t').next()).map(String::from).ok_or(format!("上一次列表里没有第 {n} 本"));
+    }
+    Ok(arg.to_string())
+}
+
+fn info(dir: &Path, rest: &[String]) -> Result<(), String> {
+    let id = resolve_comic(dir, rest.first().ok_or("用法：kpw6 pica info 漫画")?)?;
+    let c = client(dir, true)?;
+    let (comic, raw) = c.comic(&id)?;
+    println!("{}", line(&comic));
+    if !comic.categories.is_empty() {
+        println!("分类：{}", comic.categories.join("、"));
+    }
+    if let Some(d) = raw.get("description").and_then(|d| d.as_str()).filter(|d| !d.is_empty()) {
+        println!("简介：{}", d.replace('\n', " "));
+    }
+    let eps = c.eps(&id)?;
+    let last = last_ep(dir, &id);
+    for e in &eps {
+        println!("  {:4}  {}{}", e.order, e.title, if Some(e.order) == last { "   ← 上次读到" } else { "" });
+    }
+    println!("阅读：kpw6 pica read {id} 话号");
+    Ok(())
+}
+
+fn last_ep_store(dir: &Path, id: &str) -> Progress {
+    Progress::new(&dir.join("last-ep.txt"), &[format!("pica:{id}")])
+}
+
+fn last_ep(dir: &Path, id: &str) -> Option<u64> {
+    last_ep_store(dir, id).load().map(|(order, _, _)| order as u64)
+}
+
+/// The fetcher behind remote pages.
+struct Images(Client);
+
+impl Fetch for Images {
+    fn fetch(&self, url: &str) -> Result<Vec<u8>, String> {
+        self.0.image(url)
+    }
+}
+
+fn ext_of(name: &str) -> &'static str {
+    let lower = name.to_ascii_lowercase();
+    match lower.rsplit('.').next() {
+        Some("png") => "png",
+        Some("webp") => "webp",
+        Some("gif") => "gif",
+        _ => "jpg",
+    }
+}
+
+/// The chapter's page list: from its pages.tsv if it was fetched before (works offline), else
+/// from the API (then saved). Returns the chapter title and (file name, URL) per page.
+fn chapter(c: Option<&Client>, dir: &Path, id: &str, order: u64) -> Result<(String, Vec<(String, String)>), String> {
+    let cdir = dir.join("cache").join(id).join(order.to_string());
+    let manifest = cdir.join("pages.tsv");
+    if let Ok(text) = std::fs::read_to_string(&manifest) {
+        let mut lines = text.lines();
+        let title = lines.next().and_then(|l| l.strip_prefix("title\t")).unwrap_or_default().to_string();
+        let pages: Vec<(String, String)> = lines.filter_map(|l| l.split_once('\t')).map(|(f, u)| (f.to_string(), u.to_string())).collect();
+        if !pages.is_empty() {
+            return Ok((title, pages));
+        }
+    }
+    let c = c.ok_or("没有缓存的页面列表，需要联网")?;
+    let (title, media) = c.pages(id, order)?;
+    let pages: Vec<(String, String)> = media.iter().enumerate().map(|(i, m)| (format!("{:04}.{}", i + 1, ext_of(&m.name)), m.url.clone())).collect();
+    let mut text = format!("title\t{}\n", title.replace(['\t', '\n'], " "));
+    for (f, u) in &pages {
+        text += &format!("{f}\t{u}\n");
+    }
+    save(&manifest, &text)?;
+    Ok((title, pages))
+}
+
+fn remote_pages(dir: &Path, id: &str, order: u64, list: &[(String, String)], fetch: Arc<dyn Fetch>) -> Vec<Page> {
+    let cdir = dir.join("cache").join(id).join(order.to_string());
+    list.iter()
+        .map(|(f, u)| Page::Remote(Arc::new(Remote { name: format!("{id}/{order}/{f}"), url: u.clone(), cache: cdir.join(f), fetch: fetch.clone() })))
+        .collect()
+}
+
+/// Download pages in the background, `threads` at a time, starting at `from` and wrapping
+/// around, so the reader finds them cached. Detached: the process exiting ends them.
+fn background(pages: &[Page], from: usize, threads: usize) {
+    let remotes: Arc<Vec<Arc<Remote>>> = Arc::new(pages.iter().filter_map(|p| if let Page::Remote(r) = p { Some(r.clone()) } else { None }).collect());
+    let next = Arc::new(AtomicUsize::new(0));
+    for _ in 0..threads {
+        let (remotes, next) = (remotes.clone(), next.clone());
+        let _ = std::thread::Builder::new().name("pica-dl".into()).spawn(move || loop {
+            let k = next.fetch_add(1, Ordering::Relaxed);
+            if k >= remotes.len() {
+                return;
+            }
+            let r = &remotes[(from + k) % remotes.len()];
+            if let Err(e) = r.ensure_cached() {
+                eprintln!("pica: {e}");
+            }
+        });
+    }
+}
+
+fn parse_ep(arg: &str) -> Option<u64> {
+    arg.parse().ok().filter(|&n| n >= 1)
+}
+
+fn read(dir: &Path, rest: &[String], sim: bool) -> Result<(), String> {
+    let id = resolve_comic(dir, rest.first().ok_or("用法：kpw6 pica read 漫画 [话]")?)?;
+    let mut rest = &rest[1..];
+    let explicit = rest.first().and_then(|a| parse_ep(a));
+    if explicit.is_some() {
+        rest = &rest[1..];
+    }
+    let order = explicit.or_else(|| last_ep(dir, &id)).unwrap_or(1);
+    // Offline when the chapter was fully fetched before and there is no token.
+    let c = client(dir, false)?;
+    let (title, list) = chapter(c.logged_in().then_some(&c), dir, &id, order).map_err(|e| {
+        if c.logged_in() {
+            e
+        } else {
+            format!("{e}；{}", Error::Auth("没有保存的令牌".into()))
+        }
+    })?;
+    println!("第 {order} 话 {title}，{} 页", list.len());
+    let fetch: Arc<dyn Fetch> = Arc::new(Images(c));
+    let pages = remote_pages(dir, &id, order, &list, fetch);
+
+    let mut o = crate::parse(rest)?;
+    o.files = vec![format!("pica:{id}:{order}")];
+    o.pages = pages;
+    if !rest.iter().any(|a| a == "--secs") {
+        o.secs = 900;
+    }
+    if sim && o.state.is_none() {
+        o.state = Some(dir.join("sim-progress.txt").to_string_lossy().into_owned());
+    }
+    // Start the background downloads where the reader will open the chapter.
+    let state = o.state.clone().unwrap_or_else(|| crate::DEFAULT_STATE.into());
+    let names: Vec<String> = o.pages.iter().map(Page::name).collect();
+    let from = if o.from_start { 0 } else { Progress::new(Path::new(&state), &o.files).load().and_then(|s| crate::progress::resolve(&s, &names)).map_or(0, |p| p.0) };
+    background(&o.pages, from, 2);
+    last_ep_store(dir, &id).save(order as usize, 0, &title)?;
+    if sim {
+        crate::cmd_sim(&o)
+    } else {
+        crate::cmd_flip(&o)
+    }
+}
+
+fn get(dir: &Path, rest: &[String]) -> Result<(), String> {
+    let id = resolve_comic(dir, rest.first().ok_or("用法：kpw6 pica get 漫画 [话|A-B|all]")?)?;
+    let c = client(dir, true)?;
+    let which = rest.get(1).map(String::as_str).unwrap_or("all");
+    let orders: Vec<u64> = if which == "all" {
+        c.eps(&id)?.iter().map(|e| e.order).collect()
+    } else if let Some((a, b)) = which.split_once('-') {
+        let (a, b) = (parse_ep(a).ok_or("话号要是正整数")?, parse_ep(b).ok_or("话号要是正整数")?);
+        (a.min(b)..=a.max(b)).collect()
+    } else {
+        vec![parse_ep(which).ok_or("话号要是正整数、A-B 或 all")?]
+    };
+    let net = load_net(dir)?;
+    let token = std::fs::read_to_string(dir.join("token")).ok().map(|t| t.trim().to_string());
+    let fetch: Arc<dyn Fetch> = Arc::new(Images(Client::new(net, token)?));
+    let mut failed = 0;
+    for order in orders {
+        let (title, list) = match chapter(Some(&c), dir, &id, order) {
+            Ok(x) => x,
+            Err(e) => {
+                println!("第 {order} 话：{e}");
+                failed += 1;
+                continue;
+            }
+        };
+        let pages = remote_pages(dir, &id, order, &list, fetch.clone());
+        let next = AtomicUsize::new(0);
+        let (done, errs) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        std::thread::scope(|s| {
+            for _ in 0..3 {
+                s.spawn(|| loop {
+                    let k = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(Page::Remote(r)) = pages.get(k) else { return };
+                    match r.ensure_cached() {
+                        Ok(_) => done.fetch_add(1, Ordering::Relaxed),
+                        Err(e) => {
+                            eprintln!("  {e}");
+                            errs.fetch_add(1, Ordering::Relaxed)
+                        }
+                    };
+                });
+            }
+        });
+        let (d, e) = (done.into_inner(), errs.into_inner());
+        failed += (e > 0) as usize;
+        println!("第 {order} 话 {title}：{d}/{} 页{}", list.len(), if e > 0 { format!("，{e} 页失败（再运行一次会补下）") } else { String::new() });
+    }
+    println!("缓存目录：{}", dir.join("cache").join(&id).display());
+    if failed > 0 {
+        Err(format!("{failed} 话没有下载完整"))
+    } else {
+        Ok(())
+    }
+}
+
+fn net(dir: &Path, rest: &[String]) -> Result<(), String> {
+    let mut n = load_net(dir)?;
+    if !rest.is_empty() {
+        for kv in rest {
+            let (k, v) = kv.split_once('=').ok_or(format!("要写成 键=值，不是 {kv}"))?;
+            set_net(&mut n, k, v)?;
+        }
+        if n.ip.is_some() && n.proxy.is_some() {
+            return Err("ip（分流）和 proxy 只能用一个：把另一个设成 off".into());
+        }
+        save(&dir.join("net.conf"), &net_text(&n))?;
+        print!("已保存：\n{}", net_text(&n));
+        return Ok(());
+    }
+    print!("当前设置：\n{}", net_text(&n));
+    let c = client(dir, false)?;
+    match c.probe() {
+        Ok(m) => println!("API：{m}"),
+        Err(e) => println!("API：失败 —— {e}\n  可以试试 kpw6 pica net ip=1（或 ip=2），或者设置 proxy"),
+    }
+    for h in ["storage-b.picacomic.com", "s3.picacomic.com"] {
+        match c.probe_image_host(h) {
+            Ok(code) => println!("图片服务器 {h}：可达（HTTP {code}）"),
+            Err(e) => println!("图片服务器 {h}：失败 —— {e}"),
+        }
+    }
+    if c.logged_in() {
+        match c.profile() {
+            Ok(_) => println!("登录：有效"),
+            Err(e) => println!("登录：{e}"),
+        }
+    } else {
+        println!("登录：还没有（kpw6 pica login 邮箱）");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::Mutex;
+
+    /// A tiny fake PicACG on 127.0.0.1: checks every API signature like the real server would
+    /// (answering a bad one with an empty "success"), serves one comic with 2 chapters of 3
+    /// pages, and counts image downloads.
+    struct Fake {
+        api: String,
+        image_hits: Arc<Mutex<Vec<String>>>,
+    }
+
+    fn fake() -> Fake {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        let image_hits = Arc::new(Mutex::new(Vec::new()));
+        let (hits, server) = (image_hits.clone(), base.clone());
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let Ok(mut s) = s else { continue };
+                let (hits, server) = (hits.clone(), server.clone());
+                std::thread::spawn(move || {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let head_end = loop {
+                        let n = s.read(&mut tmp).unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break p + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+                    let mut lines = head.lines();
+                    let req: Vec<&str> = lines.next().unwrap().split(' ').collect();
+                    let (method, path) = (req[0], req[1].trim_start_matches('/'));
+                    let hdr: std::collections::HashMap<String, String> =
+                        lines.filter_map(|l| l.split_once(':')).map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string())).collect();
+                    let len: usize = hdr.get("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
+                    while buf.len() < head_end + len {
+                        let n = s.read(&mut tmp).unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let body = String::from_utf8_lossy(&buf[head_end..]).to_string();
+                    let (status, ctype, out): (u16, &str, Vec<u8>) = if let Some(img) = path.strip_prefix("static/") {
+                        hits.lock().unwrap().push(img.to_string());
+                        if img.starts_with("missing") {
+                            (404, "text/plain", b"no".to_vec())
+                        } else {
+                            (200, "image/jpeg", format!("IMG:{img}").into_bytes())
+                        }
+                    } else {
+                        let g = |k: &str| hdr.get(k).cloned().unwrap_or_default();
+                        let ok_sig = pica::sign(path, &g("time"), &g("nonce"), method) == g("signature") && g("api-key") == "C69BAF41DA5ABD1FFEDC6D2FEA56B";
+                        let authed = g("authorization") == "TOKEN123";
+                        let j = |v: serde_json::Value| (200, "application/json", v.to_string().into_bytes());
+                        if !ok_sig {
+                            j(serde_json::json!({ "code": 200, "message": "success" }))
+                        } else if path == "auth/sign-in" {
+                            let b: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+                            if b["email"] == "me@example.com" && b["password"] == "pw" {
+                                j(serde_json::json!({ "code": 200, "message": "success", "data": { "token": "TOKEN123" } }))
+                            } else {
+                                (400, "application/json", br#"{"code":400,"error":"1004","message":"invalid email or password"}"#.to_vec())
+                            }
+                        } else if !authed {
+                            (401, "application/json", br#"{"code":401,"error":"1005","message":"unauthorized"}"#.to_vec())
+                        } else if let Some(rest) = path.strip_prefix("comics/aaaaaaaaaaaaaaaaaaaaaaaa/order/") {
+                            let order: u64 = rest.split('/').next().unwrap().parse().unwrap();
+                            let page: u64 = rest.rsplit('=').next().unwrap().parse().unwrap();
+                            // 3 images over 2 response pages (limit 2).
+                            let docs: Vec<serde_json::Value> = (0..3u64)
+                                .skip(((page - 1) * 2) as usize)
+                                .take(2)
+                                .map(|i| serde_json::json!({ "media": { "originalName": format!("p{i}.JPG"), "path": format!("tobeimg/c{order}p{i}.jpg"), "fileServer": server } }))
+                                .collect();
+                            j(serde_json::json!({ "code": 200, "message": "success", "data": { "pages": { "docs": docs, "total": 3, "limit": 2, "page": page, "pages": 2 }, "ep": { "title": format!("Chapter {order}") } } }))
+                        } else if path.starts_with("comics/aaaaaaaaaaaaaaaaaaaaaaaa/eps") {
+                            j(serde_json::json!({ "code": 200, "message": "success", "data": { "eps": { "docs": [{ "title": "Two", "order": 2 }, { "title": "One", "order": 1 }], "total": 2, "limit": 40, "page": 1, "pages": 1 } } }))
+                        } else if path == "users/profile" {
+                            j(serde_json::json!({ "code": 200, "message": "success", "data": { "user": { "name": "tester", "level": 3 } } }))
+                        } else {
+                            (404, "application/json", br#"{"code":404,"message":"not found"}"#.to_vec())
+                        }
+                    };
+                    let resp = format!("HTTP/1.1 {status} X\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", out.len());
+                    let _ = s.write_all(resp.as_bytes()).and_then(|_| s.write_all(&out));
+                });
+            }
+        });
+        Fake { api: format!("{base}/"), image_hits }
+    }
+
+    fn net_for(f: &Fake) -> Net {
+        Net { api: f.api.clone(), ..Net::default() }
+    }
+
+    #[test]
+    fn login_browse_and_read_through_the_cache() {
+        let f = fake();
+        let dir = std::env::temp_dir().join(format!("kpw6-pica-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Signed requests reach the auth check; the wrong password is a server error.
+        let anon = Client::new(net_for(&f), None).unwrap();
+        assert!(matches!(anon.profile(), Err(Error::Auth(_))));
+        let e = anon.login("me@example.com", "nope").unwrap_err().to_string();
+        assert!(e.contains("invalid email"), "{e}");
+        let token = anon.login("me@example.com", "pw").unwrap();
+        assert_eq!(token, "TOKEN123");
+
+        let c = Client::new(net_for(&f), Some(token)).unwrap();
+        assert_eq!(c.profile().unwrap()["name"], "tester");
+        let id = "aaaaaaaaaaaaaaaaaaaaaaaa";
+        let eps = c.eps(id).unwrap();
+        assert_eq!(eps.iter().map(|e| (e.order, e.title.as_str())).collect::<Vec<_>>(), [(1, "One"), (2, "Two")]);
+
+        // Chapter 2: 3 images across 2 API pages, "tobeimg" rewritten away.
+        let (title, list) = chapter(Some(&c), &dir, id, 2).unwrap();
+        assert_eq!(title, "Chapter 2");
+        assert_eq!(list.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["0001.jpg", "0002.jpg", "0003.jpg"]);
+        assert!(list[0].1.ends_with("/static/c2p0.jpg"), "{}", list[0].1);
+        // The manifest makes it work without the client.
+        assert_eq!(chapter(None, &dir, id, 2).unwrap(), (title, list.clone()));
+
+        let fetch: Arc<dyn Fetch> = Arc::new(Images(Client::new(net_for(&f), None).unwrap()));
+        let pages = remote_pages(&dir, id, 2, &list, fetch);
+        // Many readers of the same page at once: one download.
+        std::thread::scope(|s| {
+            for _ in 0..6 {
+                s.spawn(|| assert_eq!(pages[1].read().unwrap(), b"IMG:c2p1.jpg"));
+            }
+        });
+        assert_eq!(f.image_hits.lock().unwrap().iter().filter(|h| *h == "c2p1.jpg").count(), 1);
+        background(&pages, 2, 2);
+        for p in &pages {
+            p.read().unwrap();
+        }
+        let mut hits = f.image_hits.lock().unwrap().clone();
+        hits.sort();
+        assert_eq!(hits, ["c2p0.jpg", "c2p1.jpg", "c2p2.jpg"], "every page downloaded exactly once");
+        assert!(dir.join("cache").join(id).join("2").join("0003.jpg").is_file());
+
+        // A missing image is an error, not a panic, and leaves no cache file behind.
+        let bad = remote_pages(&dir, id, 9, &[("0001.jpg".into(), format!("{}static/missing.jpg", f.api))], Arc::new(Images(Client::new(net_for(&f), None).unwrap())));
+        assert!(bad[0].read().unwrap_err().contains("404"));
+        assert!(!dir.join("cache").join(id).join("9").join("0001.jpg").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn settings_and_aliases() {
+        let mut n = Net::default();
+        set_net(&mut n, "ip", "2").unwrap();
+        assert_eq!(n.ip.unwrap().to_string(), pica::LINES[1]);
+        set_net(&mut n, "ip", "off").unwrap();
+        assert!(n.ip.is_none());
+        assert!(set_net(&mut n, "proxy", "ftp://x").is_err());
+        set_net(&mut n, "proxy", "socks5://192.168.15.201:1080").unwrap();
+        set_net(&mut n, "quality", "high").unwrap();
+        assert!(set_net(&mut n, "quality", "best").is_err());
+        let dir = std::env::temp_dir().join(format!("kpw6-pica-net-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        save(&dir.join("net.conf"), &net_text(&n)).unwrap();
+        let back = load_net(&dir).unwrap();
+        assert_eq!((back.proxy, back.quality, back.ip), (n.proxy.clone(), n.quality.clone(), None));
+        save(&dir.join("list.txt"), "aaaaaaaaaaaaaaaaaaaaaaaa\tA\nbbbbbbbbbbbbbbbbbbbbbbbb\tB\n").unwrap();
+        assert_eq!(resolve_comic(&dir, "2").unwrap(), "bbbbbbbbbbbbbbbbbbbbbbbb");
+        assert!(resolve_comic(&dir, "3").is_err());
+        assert_eq!(resolve_comic(&dir, "cccccccccccccccccccccccc").unwrap(), "cccccccccccccccccccccccc");
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!((ext_of("A.PNG"), ext_of("x.jpeg"), ext_of("noext")), ("png", "jpg", "jpg"));
+    }
+}
