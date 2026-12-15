@@ -691,6 +691,30 @@ def main():
                 at = app.mark()
                 app.tap_act("Net(0)", "settings")
                 app.wait(rf"^setting quality={want}$", after=at)
+            # 屏蔽分类: hide 全彩 (comic 12 of the fake server's 12 has it); 最新 leaves it out;
+            # then show it again.
+            app.tap_act("BlockCats", "cats")
+            at = app.mark()
+            app.tap_act('Block("全彩")', "cats")
+            app.wait(r"^block 全彩 on$", after=at)
+            app.shot("block-cats")
+            app.tap_act("Back", "settings")
+            app.tap_act("Back", "home")
+            at = app.mark()
+            app.tap_act("All", "list")
+            app.wait(r"^hidden 1 of 12 comics$", after=at)
+            first = sum(k.startswith("Open(") for k in app.hits())
+            app.tap_act("Next", "list")
+            second = sum(k.startswith("Open(") for k in app.hits())
+            if first + second != 11 or "Next" in app.hits():
+                raise Fail(f"最新 with 全彩 hidden: {first} + {second}, {sorted(app.hits())}")
+            app.tap_act("Back", "home")
+            app.tap_act("Settings", "settings")
+            app.tap_act("BlockCats", "cats")
+            at = app.mark()
+            app.tap_act('Block("全彩")', "cats")
+            app.wait(r"^block 全彩 off$", after=at)
+            app.tap_act("Back", "settings")
             app.tap_act("Back", "home")
 
         def downloads():

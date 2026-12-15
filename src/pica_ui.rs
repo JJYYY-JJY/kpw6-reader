@@ -6,7 +6,7 @@
 //! `kpw6 pica shot VIEW OUT.png [--no-covers]` renders one screen into a PNG instead (no screen,
 //! no touch): VIEW is home, fav, rank, cats, cat:NAME, recent, comic:ID, settings or msg.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{mpsc, Arc, Mutex};
@@ -78,6 +78,9 @@ enum Act {
     Punch,
     /// 随机本子.
     Random,
+    /// 屏蔽分类: choose; hide or show one.
+    BlockCats,
+    Block(String),
     Shift,
     Symbols,
     ShowPass,
@@ -220,7 +223,8 @@ enum View {
     Search(SearchView),
     Login(LoginView),
     List(ListView),
-    Cats { names: Vec<String>, screen: usize },
+    /// The categories; with `block`, the ones to hide from the lists (tap to hide or show).
+    Cats { names: Vec<String>, screen: usize, block: bool },
     Comic(ComicView),
     Comments(CommentsView),
     Settings,
@@ -241,6 +245,21 @@ fn rank_title(tt: &str) -> &'static str {
         "D30" => "排行榜 · 30 天",
         _ => "排行榜 · 24 小时",
     }
+}
+
+/// Leave out the comics of hidden categories where the server chose them (see `fetch_list`);
+/// returns how many went (the listing's total goes down as much).
+fn hide_blocked(blocked: &BTreeSet<String>, src: &Source, l: &mut Listing) -> usize {
+    let browse = matches!(src, Source::All | Source::Rank(_) | Source::Cat(_) | Source::By(..) | Source::Search(_) | Source::Random);
+    if !browse || blocked.is_empty() {
+        return 0;
+    }
+    let opened = if let Source::Cat(name) = src { Some(name) } else { None };
+    let before = l.comics.len();
+    l.comics.retain(|c| !c.categories.iter().any(|k| blocked.contains(k) && Some(k) != opened));
+    let hidden = before - l.comics.len();
+    l.total = l.total.saturating_sub(hidden as u64);
+    hidden
 }
 
 /// The header's "name  Lv.N", from the server's profile.
@@ -384,6 +403,8 @@ struct App {
     user: Option<String>,
     /// Whether today's 打卡 is done (None: not known).
     punched: Option<bool>,
+    /// Categories whose comics the lists leave out (屏蔽分类, blocked.txt).
+    blocked: BTreeSet<String>,
     profile_rx: Option<mpsc::Receiver<(String, Option<bool>)>>,
     d: Option<Display>,
     t: Option<TouchDevice>,
@@ -447,6 +468,7 @@ impl App {
             slots: Vec::new(),
             user: (!api.logged_in()).then(|| "未登录".to_string()),
             punched: None,
+            blocked: std::fs::read_to_string(dir.join("blocked.txt")).unwrap_or_default().lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect(),
             api,
             covers: Covers::new(dir.join("cache").join("covers"), fetch.clone()),
             fetch,
@@ -633,7 +655,7 @@ impl App {
             View::Comments(c) => self.render_comments(c),
             View::Home => self.render_home(),
             View::List(l) => self.render_list(l),
-            View::Cats { names, screen } => self.render_cats(names, *screen),
+            View::Cats { names, screen, block } => self.render_cats(names, *screen, *block),
             View::Comic(c) => self.render_comic(c),
             View::Settings => self.render_settings(),
             View::Calib => self.render_calib(),
@@ -748,7 +770,7 @@ impl App {
     }
 
     fn settings_row_h(&self) -> usize {
-        ((self.h() - HEAD - FOOT - 20) / (ITEMS.len() + pica_cli::NET_ITEMS.len() + 1)).min(130)
+        ((self.h() - HEAD - FOOT - 20) / (ITEMS.len() + pica_cli::NET_ITEMS.len() + 2)).min(130)
     }
 
     /// One row per setting: name on the left, current choice on the right; a tap moves on to
@@ -787,6 +809,16 @@ impl App {
             self.hits.push((r, Act::Net(i)));
             y += rh;
         }
+        // Categories left out of the lists.
+        let r = Rect::new(PAD, y, w - 2 * PAD, rh);
+        let ty = r.y + (rh - self.line_h(T_BTN)) / 2 + 4;
+        self.text(r.x + 8, ty, T_BTN, BLACK, "屏蔽分类", 330);
+        let v = if self.blocked.is_empty() { "无".to_string() } else { self.blocked.iter().cloned().collect::<Vec<_>>().join("、") };
+        let vw = self.fonts.width(T_BTN, &v).min(r.w - 360);
+        self.text(r.x + r.w - 8 - vw, ty, T_BTN, GRAY, &v, vw);
+        ui::fill(&mut self.canvas, Rect::new(r.x, r.y + rh - 2, r.w, 2), LIGHT);
+        self.hits.push((r, Act::BlockCats));
+        y += rh;
         // The account: log in again, or as someone else.
         let r = Rect::new(PAD, y, w - 2 * PAD, rh);
         let ty = r.y + (rh - self.line_h(T_BTN)) / 2 + 4;
@@ -1216,18 +1248,24 @@ impl App {
         self.footer(l.screen, screens);
     }
 
-    fn render_cats(&mut self, names: &[String], screen: usize) {
+    fn render_cats(&mut self, names: &[String], screen: usize, block: bool) {
         let w = self.w();
-        self.header("分类", Some("返回"), "");
         let per = self.cats_per_screen();
         let cw = (w - 2 * PAD - 2 * 24) / 3;
-        // 随机本子 first, as the app has it.
-        let cells = std::iter::once(("随机本子", Act::Random)).chain(names.iter().map(|n| (n.as_str(), Act::Cat(n.clone()))));
-        for (k, (name, act)) in cells.skip(screen * per).take(per).enumerate() {
+        // 随机本子 first, as the app has it. Choosing what to hide: the hidden ones dark.
+        let cells: Vec<(&str, Act, bool)> = if block {
+            self.header("屏蔽分类", Some("返回"), &format!("已屏蔽 {} 个", self.blocked.len()));
+            names.iter().map(|n| (n.as_str(), Act::Block(n.clone()), self.blocked.contains(n))).collect()
+        } else {
+            self.header("分类", Some("返回"), "");
+            std::iter::once(("随机本子", Act::Random, false)).chain(names.iter().map(|n| (n.as_str(), Act::Cat(n.clone()), false))).collect()
+        };
+        let screens = cells.len().div_ceil(per);
+        for (k, (name, act, dark)) in cells.into_iter().skip(screen * per).take(per).enumerate() {
             let r = Rect::new(PAD + (k % 3) * (cw + 24), HEAD + 40 + (k / 3) * 144, cw, 120);
-            self.button(r, name, T_META + 4.0, Some(act), false);
+            self.button(r, name, T_META + 4.0, Some(act), dark);
         }
-        self.footer(screen, (names.len() + 1).div_ceil(per));
+        self.footer(screen, screens);
     }
 
     fn render_comments(&mut self, v: &mut CommentsView) {
@@ -1651,7 +1689,20 @@ impl App {
         }
     }
 
-    fn fetch_list(&self, src: &Source, page: u64, sort: &str) -> Result<Listing, String> {
+    /// A page of a list as shown: without the comics of hidden categories (屏蔽分类) where the
+    /// server chose them (not favourites, history or what is on the Kindle; in a hidden category
+    /// opened on purpose, only the other hidden ones go). Also says how many went.
+    fn fetch_list(&self, src: &Source, page: u64, sort: &str) -> Result<(Listing, usize), String> {
+        let mut l = self.fetch_server(src, page, sort)?;
+        let before = l.comics.len();
+        let hidden = hide_blocked(&self.blocked, src, &mut l);
+        if hidden > 0 {
+            println!("hidden {hidden} of {before} comics");
+        }
+        Ok((l, hidden))
+    }
+
+    fn fetch_server(&self, src: &Source, page: u64, sort: &str) -> Result<Listing, String> {
         match src {
             Source::Fav => self.api()?.favourites(page, sort).map_err(err),
             Source::Rank(tt) => self.api()?.ranking(tt).map_err(err),
@@ -1696,7 +1747,7 @@ impl App {
         }
         let sort = Self::sorts(&src).first().map_or("", |s| s.0);
         let saved = self.saved_list_path(&src);
-        let (l, right) = match (self.fetch_list(&src, 1, sort), saved) {
+        let (l, right) = match (self.fetch_list(&src, 1, sort).map(|g| g.0), saved) {
             (Ok(l), Some(path)) => {
                 let text: String = l.comics.iter().map(comic_tsv).collect();
                 if let Err(e) = std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string()).and_then(|_| pica_cli::save(&path, &text)) {
@@ -1968,7 +2019,7 @@ impl App {
             Act::Cats => {
                 self.busy("正在加载分类…");
                 let names = self.categories()?;
-                self.stack.push(View::Cats { names, screen: 0 });
+                self.stack.push(View::Cats { names, screen: 0, block: false });
                 Ok(Flow::Redraw(true))
             }
             Act::Open(i) => {
@@ -2097,6 +2148,24 @@ impl App {
             Act::Tag(t) => self.open_list(&format!("标签 · {t}"), Source::By("t", t)),
             Act::Shelf => self.open_shelf(&shelf::root(), "本地漫画"),
             Act::Random => self.open_list("随机本子", Source::Random),
+            Act::BlockCats => {
+                self.busy("正在加载分类…");
+                // Hidden ones the server no longer lists stay, so they can be shown again.
+                let mut names = self.categories()?;
+                names.extend(self.blocked.iter().filter(|b| !names.contains(b)).cloned().collect::<Vec<_>>());
+                self.stack.push(View::Cats { names, screen: 0, block: true });
+                Ok(Flow::Redraw(true))
+            }
+            Act::Block(name) => {
+                let on = !self.blocked.remove(&name);
+                if on {
+                    self.blocked.insert(name.clone());
+                }
+                let text: String = self.blocked.iter().map(|b| format!("{b}\n")).collect();
+                pica_cli::save(&self.dir.join("blocked.txt"), &text)?;
+                println!("block {name} {}", if on { "on" } else { "off" });
+                Ok(Flow::Redraw(false))
+            }
             Act::Sort => {
                 let (src, sort) = match self.stack.last() {
                     Some(View::List(l)) => (l.src.clone(), l.sort),
@@ -2104,7 +2173,7 @@ impl App {
                 };
                 if matches!(src, Source::Random) {
                     self.busy("正在换一批…");
-                    let got = self.fetch_list(&src, 1, "")?;
+                    let (got, _) = self.fetch_list(&src, 1, "")?;
                     println!("random {} comics", got.comics.len());
                     if let Some(View::List(l)) = self.stack.last_mut() {
                         (l.total, l.items, l.screen) = (got.comics.len(), got.comics, 0);
@@ -2115,7 +2184,7 @@ impl App {
                 let Some(i) = sorts.iter().position(|s| s.0 == sort) else { return Ok(Flow::Redraw(false)) };
                 let (next, label) = sorts[(i + 1) % sorts.len()];
                 self.busy(&format!("正在按{label}排序…"));
-                let got = self.fetch_list(&src, 1, next)?;
+                let (got, _) = self.fetch_list(&src, 1, next)?;
                 if let Some(View::List(l)) = self.stack.last_mut() {
                     l.total = (got.total as usize).max(got.comics.len());
                     (l.items, l.server_page, l.server_pages, l.screen, l.sort) = (got.comics, got.page.max(1), got.pages.max(1), 0, next);
@@ -2389,8 +2458,9 @@ impl App {
         };
         if let Some((src, page, sort)) = more {
             self.busy("正在加载…");
-            let got = self.fetch_list(&src, page, sort)?;
+            let (got, hidden) = self.fetch_list(&src, page, sort)?;
             if let Some(View::List(l)) = self.stack.last_mut() {
+                l.total = l.total.saturating_sub(hidden);
                 l.items.extend(got.comics);
                 l.server_page = page;
                 l.server_pages = got.pages.max(page);
@@ -2401,7 +2471,7 @@ impl App {
                 l.confirm = None;
                 l.screen = step(l.screen, l.total.max(l.items.len()).div_ceil(rows).min(l.items.len().div_ceil(rows)));
             }
-            Some(View::Cats { names, screen }) => *screen = step(*screen, (names.len() + 1).div_ceil(cats)),
+            Some(View::Cats { names, screen, block }) => *screen = step(*screen, (names.len() + usize::from(!*block)).div_ceil(cats)),
             Some(View::Comic(v)) => v.screen = step(v.screen, v.eps.len().div_ceil(eps)),
             _ => {}
         }
@@ -2850,6 +2920,28 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn blocked_categories_leave_the_lists() {
+        let with = |cats: &[&str]| pica::Comic { categories: cats.iter().map(|c| c.to_string()).collect(), ..comic(1) };
+        let listing = || Listing { comics: vec![with(&["全彩", "長篇"]), with(&["短篇"]), with(&["生肉", "全彩"]), with(&[])], page: 1, pages: 3, total: 50 };
+        let blocked: BTreeSet<String> = ["全彩".to_string(), "生肉".to_string()].into();
+        let ids = |l: &Listing| l.comics.iter().map(|c| c.categories.join("+")).collect::<Vec<_>>();
+        for src in [Source::All, Source::Rank("H24"), Source::Search("x".into()), Source::Random, Source::By("t", "x".into())] {
+            let mut l = listing();
+            assert_eq!(hide_blocked(&blocked, &src, &mut l), 2);
+            assert_eq!((ids(&l), l.total), (vec!["短篇".to_string(), String::new()], 48));
+        }
+        // Not in what the user keeps; a hidden category opened on purpose keeps its own.
+        for src in [Source::Fav, Source::Recent, Source::Cached] {
+            let mut l = listing();
+            assert_eq!(hide_blocked(&blocked, &src, &mut l), 0);
+        }
+        let mut l = listing();
+        assert_eq!(hide_blocked(&blocked, &Source::Cat("全彩".into()), &mut l), 1);
+        assert_eq!(ids(&l), vec!["全彩+長篇", "短篇", ""]);
+        assert_eq!(hide_blocked(&BTreeSet::new(), &Source::All, &mut listing()), 0);
+    }
+
     fn app() -> Option<App> {
         Fonts::load().ok()?;
         let dir = std::env::temp_dir().join(format!("kpw6-pica-ui-{}", std::process::id()));
@@ -2906,7 +2998,7 @@ mod tests {
         assert!(a.hits.iter().any(|(_, x)| *x == Act::Open(19)));
         a.act(Act::Back).unwrap();
         // Categories and a comic with many chapters.
-        a.stack.push(View::Cats { names: (0..40).map(|i| format!("分类{i}")).collect(), screen: 0 });
+        a.stack.push(View::Cats { names: (0..40).map(|i| format!("分类{i}")).collect(), screen: 0, block: false });
         a.render();
         check_hits(&a);
         // 随机本子 first; every category is on some screen.
@@ -2920,6 +3012,19 @@ mod tests {
         }
         assert_eq!(seen, 40);
         a.stack.pop();
+        // 屏蔽分类: dark when hidden, a tap hides or shows, kept in blocked.txt; no 随机本子 here.
+        a.stack.push(View::Cats { names: (0..5).map(|i| format!("分类{i}")).collect(), screen: 0, block: true });
+        a.act(Act::Block("分类2".into())).unwrap();
+        a.act(Act::Block("分类4".into())).unwrap();
+        a.act(Act::Block("分类4".into())).unwrap();
+        assert_eq!(std::fs::read_to_string(a.dir.join("blocked.txt")).unwrap(), "分类2\n");
+        a.render();
+        check_hits(&a);
+        assert_eq!(a.hits.iter().filter(|(_, x)| matches!(x, Act::Block(_))).count(), 5);
+        assert!(!a.hits.iter().any(|(_, x)| *x == Act::Random));
+        a.stack.pop();
+        a.act(Act::Block("分类2".into())).unwrap();
+        assert!(a.blocked.is_empty());
         let eps: Vec<Ep> = (1..=30).map(|o| Ep { order: o, title: format!("第{o}話") }).collect();
         let done: HashSet<u64> = [1, 3].into_iter().collect();
         a.stack.push(View::Comic(ComicView { comic: comic(7), desc: "简介 ".repeat(80), eps: eps.clone(), screen: 0, offline: true, fav: Some(true), done: done.clone(), comments: 12 }));
