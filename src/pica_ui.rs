@@ -163,7 +163,7 @@ impl Covers {
             let r = Remote { name: format!("cover {id}"), url, cache: self.dir.join(&id), fetch: self.fetch.clone() };
             let tx = self.tx.clone();
             std::thread::spawn(move || {
-                let g = r.read().and_then(|b| decode_gray_with(&b, WebpDecoder::Libwebp)).map(|g| {
+                let g = r.read().and_then(|b| decode_gray_with(&b, WebpDecoder::Libwebp, true)).map(|g| {
                     let (w, h) = pipeline::fit(g.w, g.h, 400, 540);
                     if w < g.w { pipeline::resample_rect(&g, pipeline::Rect { x: 0, y: 0, w: g.w, h: g.h }, w, h, Filter::Tent) } else { g }
                 });

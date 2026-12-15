@@ -44,7 +44,8 @@ enum kj_mode {
   KJ_DIRECT,   /* one 8-bit gray component: rows go straight into the caller's buffer */
   KJ_FIRST,    /* first component is luma (gray, or Y of a lossless YCbCr file) */
   KJ_RGB,      /* lossless RGB */
-  KJ_CMYK      /* CMYK or YCCK (converted to CMYK by libjpeg) */
+  KJ_CMYK,     /* CMYK or YCCK (converted to CMYK by libjpeg) */
+  KJ_YCC       /* lossy 8-bit YCbCr, chroma wanted: Y to the output, Cb/Cr to a half-size plane */
 };
 
 typedef struct {
@@ -69,7 +70,22 @@ typedef struct {
   uint32_t width, height;
   int32_t components, color_space, precision;
   int32_t progressive, arith, lossless;
+  /* Huffman symbols in the first scan's chroma DC / AC tables (the most over components 1..2),
+   * or -1 if unknown (not a 3-component single-scan Huffman file). 1 and 1 means the encoder
+   * saw no chroma at all (optimised tables of a gray image): skip decoding it. */
+  int32_t chroma_dc_syms, chroma_ac_syms;
 } kj_header;
+
+static int huff_syms(const JHUFF_TBL *t)
+{
+  int i, n = 0;
+
+  if (!t)
+    return -1;
+  for (i = 1; i <= 16; i++)
+    n += t->bits[i];
+  return n;
+}
 
 static void kj_error_exit(j_common_ptr cinfo)
 {
@@ -152,13 +168,38 @@ int kj_read_header(kj_dec *d, const unsigned char *data, size_t len, long max_me
   h->progressive = cinfo->progressive_mode;
   h->arith = cinfo->arith_code;
   h->lossless = cinfo->master->lossless;
+  h->chroma_dc_syms = h->chroma_ac_syms = -1;
+  if (cinfo->num_components == 3 && cinfo->comps_in_scan == 3 && !cinfo->progressive_mode &&
+      !cinfo->arith_code && !h->lossless) {
+    int ci;
+
+    h->chroma_dc_syms = h->chroma_ac_syms = 0;
+    for (ci = 1; ci < 3; ci++) {
+      /* SOS table numbers are 4-bit fields that libjpeg only range-checks when the scan
+       * starts: a damaged file can name table 15 here. */
+      int dn = cinfo->comp_info[ci].dc_tbl_no, an = cinfo->comp_info[ci].ac_tbl_no;
+      int dc = dn >= 0 && dn < NUM_HUFF_TBLS ? huff_syms(cinfo->dc_huff_tbl_ptrs[dn]) : -1;
+      int ac = an >= 0 && an < NUM_HUFF_TBLS ? huff_syms(cinfo->ac_huff_tbl_ptrs[an]) : -1;
+
+      if (dc < 0 || ac < 0) {
+        h->chroma_dc_syms = h->chroma_ac_syms = -1;
+        break;
+      }
+      if (dc > h->chroma_dc_syms)
+        h->chroma_dc_syms = dc;
+      if (ac > h->chroma_ac_syms)
+        h->chroma_ac_syms = ac;
+    }
+  }
   d->state = KJ_HEADER;
   return 0;
 }
 
 /* Choose the output color space and decode at scale_num/8 (1..8; ignored for lossless files),
- * and report the resulting output size. */
-int kj_start(kj_dec *d, unsigned int scale_num, uint32_t *out_w, uint32_t *out_h)
+ * and report the resulting output size. With want_chroma, a lossy 8-bit YCbCr file also yields
+ * its chroma (see kj_decode_rows) and *has_chroma is set. */
+int kj_start(kj_dec *d, unsigned int scale_num, int want_chroma, uint32_t *out_w, uint32_t *out_h,
+             int *has_chroma)
 {
   j_decompress_ptr cinfo = &d->cinfo;
   boolean lossless;
@@ -177,6 +218,14 @@ int kj_start(kj_dec *d, unsigned int scale_num, uint32_t *out_w, uint32_t *out_h
     d->mode = KJ_FIRST;
     break;
   case JCS_YCbCr:
+    if (want_chroma && !lossless && cinfo->data_precision == 8 && cinfo->num_components == 3) {
+      /* No colour conversion; chroma is only point-sampled at half size, so plain replication
+       * is all the upsampling it needs. */
+      cinfo->out_color_space = JCS_YCbCr;
+      cinfo->do_fancy_upsampling = FALSE;
+      d->mode = KJ_YCC;
+      break;
+    }
     cinfo->out_color_space = lossless ? JCS_YCbCr : JCS_GRAYSCALE;
     d->mode = KJ_FIRST;
     break;
@@ -206,6 +255,7 @@ int kj_start(kj_dec *d, unsigned int scale_num, uint32_t *out_w, uint32_t *out_h
   jpeg_calc_output_dimensions(cinfo);
   *out_w = cinfo->output_width;
   *out_h = cinfo->output_height;
+  *has_chroma = d->mode == KJ_YCC;
   d->state = KJ_STARTED;
   return 0;
 }
@@ -253,7 +303,7 @@ static int split_rows(kj_dec *d)
 {
   j_decompress_ptr cinfo = &d->cinfo;
 
-  if (d->state != KJ_STARTED || d->mode != KJ_DIRECT || cinfo->master->lossless ||
+  if (d->state != KJ_STARTED || (d->mode != KJ_DIRECT && d->mode != KJ_YCC) || cinfo->master->lossless ||
       jpeg_has_multiple_scans(cinfo))
     return 0;
   return cinfo->min_DCT_scaled_size * cinfo->max_v_samp_factor;
@@ -272,8 +322,11 @@ int kj_split_rows(kj_dec *d)
 }
 
 /* Decode output rows [y0, y1) into `out` (row y at out + (y - y0) * output_width; out_len must
- * hold them all). y0 > 0 requires y0 to be a multiple of kj_split_rows(). */
-int kj_decode_rows(kj_dec *d, unsigned char *out, size_t out_len, uint32_t y0, uint32_t y1)
+ * hold them all). y0 > 0 requires y0 to be a multiple of kj_split_rows(). In KJ_YCC mode the
+ * chroma of every even row and column goes to `chroma` as Cb,Cr pairs: row y/2 at
+ * chroma + (y - y0) / 2 * cw * 2 with cw = (output_width + 1) / 2 (unused otherwise). */
+int kj_decode_rows(kj_dec *d, unsigned char *out, size_t out_len, unsigned char *chroma,
+                   size_t chroma_len, uint32_t y0, uint32_t y1)
 {
   j_decompress_ptr cinfo = &d->cinfo;
   JDIMENSION w, h, y, got;
@@ -305,7 +358,8 @@ int kj_decode_rows(kj_dec *d, unsigned char *out, size_t out_len, uint32_t y0, u
   prec = cinfo->data_precision;
   maxval = (1u << prec) - 1;
   n = (size_t)w * nc;
-  if (y0 > y1 || y1 > h || (size_t)w * (y1 - y0) > out_len) {
+  if (y0 > y1 || y1 > h || (size_t)w * (y1 - y0) > out_len ||
+      (d->mode == KJ_YCC && ((y0 & 1) || (size_t)(w + 1) / 2 * 2 * ((y1 - y0 + 1) / 2) > chroma_len))) {
     snprintf(d->err.msg, sizeof(d->err.msg), "rows %u..%u of %ux%u do not fit the buffer",
              (unsigned)y0, (unsigned)y1, (unsigned)w, (unsigned)h);
     return -1;
@@ -314,7 +368,10 @@ int kj_decode_rows(kj_dec *d, unsigned char *out, size_t out_len, uint32_t y0, u
     snprintf(d->err.msg, sizeof(d->err.msg), "could not skip to row %u", (unsigned)y0);
     return -1;
   }
-  if (d->mode != KJ_DIRECT) {
+  if (d->mode == KJ_YCC) {
+    /* 8-bit only (see kj_start): rows are read 16 at a time and used in place. */
+    tmp = (*cinfo->mem->alloc_sarray) ((j_common_ptr)cinfo, JPOOL_IMAGE, (JDIMENSION)n, 16);
+  } else if (d->mode != KJ_DIRECT) {
     /* alloc_sarray sizes samples by data_precision (2 bytes above 8 bits). */
     tmp = (*cinfo->mem->alloc_sarray) ((j_common_ptr)cinfo, JPOOL_IMAGE, (JDIMENSION)n, 1);
     row8 = (unsigned char *)(*cinfo->mem->alloc_large) ((j_common_ptr)cinfo, JPOOL_IMAGE, n);
@@ -327,6 +384,25 @@ int kj_decode_rows(kj_dec *d, unsigned char *out, size_t out_len, uint32_t y0, u
       for (k = 0; k < want; k++)
         rows[k] = out + (size_t)(y - y0 + k) * w;
       got = jpeg_read_scanlines(cinfo, rows, want);
+    } else if (d->mode == KJ_YCC) {
+      JDIMENSION k, x, want = y1 - y < 16 ? y1 - y : 16;
+
+      got = jpeg_read_scanlines(cinfo, tmp, want);
+      for (k = 0; k < got; k++) {
+        const unsigned char *in = tmp[k];
+        unsigned char *o = out + (size_t)(y + k - y0) * w;
+
+        for (x = 0; x < w; x++)
+          o[x] = in[3 * x];
+        if (!((y + k - y0) & 1)) {
+          unsigned char *c = chroma + (size_t)(y + k - y0) / 2 * ((w + 1) / 2) * 2;
+
+          for (x = 0; x < w; x += 2, c += 2) {
+            c[0] = in[3 * x + 1];
+            c[1] = in[3 * x + 2];
+          }
+        }
+      }
     } else if (prec <= 8) {
       got = jpeg_read_scanlines(cinfo, tmp, 1);
       for (i = 0; got && i < n; i++)
@@ -349,7 +425,7 @@ int kj_decode_rows(kj_dec *d, unsigned char *out, size_t out_len, uint32_t y0, u
       snprintf(d->err.msg, sizeof(d->err.msg), "decoder stalled at row %u", (unsigned)y);
       return -1;
     }
-    if (d->mode != KJ_DIRECT)
+    if (d->mode != KJ_DIRECT && d->mode != KJ_YCC)
       to_gray(d, row8, nc, w, out + (size_t)(y - y0) * w);
   }
   /* jpeg_finish_decompress() is skipped on purpose: every row is in `out` already, and it would

@@ -302,17 +302,144 @@ fn resample_generic(img: &Gray, r: Rect, tx: &Taps, ty: &Taps, dw: usize, dh: us
     out
 }
 
-/// Gamma tone curve as a LUT (gamma > 1 darkens midtones; e-ink usually wants ~1.2–1.6 for manga).
-pub fn gamma_lut(gamma: f32) -> [u8; 256] {
+pub fn apply_lut(img: &mut Gray, lut: &[u8; 256]) {
+    img.px.iter_mut().for_each(|v| *v = lut[*v as usize]);
+}
+
+/// Histogram of every other row (plenty for levels; four tables so successive increments do
+/// not wait on each other).
+pub fn histogram(img: &Gray) -> [u32; 256] {
+    let mut t = [[0u32; 256]; 4];
+    for row in img.px.chunks_exact(img.w.max(1)).step_by(2) {
+        let mut q = row.chunks_exact(4);
+        for c in &mut q {
+            t[0][c[0] as usize] += 1;
+            t[1][c[1] as usize] += 1;
+            t[2][c[2] as usize] += 1;
+            t[3][c[3] as usize] += 1;
+        }
+        q.remainder().iter().for_each(|&v| t[0][v as usize] += 1);
+    }
+    let mut h = [0u32; 256];
+    for (i, v) in h.iter_mut().enumerate() {
+        *v = t[0][i] + t[1][i] + t[2][i] + t[3][i];
+    }
+    h
+}
+
+/// Levels and gamma in place: a vectorised linear stretch when gamma is 1 (the default),
+/// otherwise through `tone_lut`.
+pub fn apply_tone(img: &mut Gray, black: u8, white: u8, gamma: f32) {
+    if (gamma - 1.0).abs() > 1e-3 {
+        return apply_lut(img, &tone_lut(black, white, gamma));
+    }
+    if (black, white) == (0, 255) {
+        return;
+    }
+    // v' = (v − black) · k / 128 with k = 255·128 / (white − black) ≤ 255: all in u16.
+    let k = ((255 * 128) as f32 / (white.max(black + 1) - black) as f32).round().min(255.0) as u16;
+    let mut chunks = img.px.chunks_exact_mut(16);
+    let f = |v: &mut u8| *v = ((((*v).saturating_sub(black) as u16 * k) + 64) >> 7).min(255) as u8;
+    for c in &mut chunks {
+        c.iter_mut().for_each(f);
+    }
+    chunks.into_remainder().iter_mut().for_each(f);
+}
+
+/// Black and white points for a page, from its histogram: the lower edge of the paper peak
+/// becomes white and the upper edge of the ink peak black, so a scan's gray, noisy paper and gray
+/// ink use the panel's whole range (and paper noise no longer dithers into speckles).
+/// A page without a dominant near-white paper peak (≥ 10% of pixels around a mode ≥ 220, e.g. a
+/// colour page) keeps its white point; black moves (at most to 32) only on a black-and-white
+/// page (`colour` false) with paper and an ink peak (≥ 2% around a mode ≤ 80), since the dark
+/// areas of colour art carry detail. Returns (0, 255) when there is nothing to do.
+pub fn auto_levels(h: &[u32; 256], colour: bool) -> (u8, u8) {
+    let n: u64 = h.iter().map(|&c| c as u64).sum();
+    if n == 0 {
+        return (0, 255);
+    }
+    let mass = |m: usize| h[m.saturating_sub(6)..=(m + 6).min(255)].iter().map(|&c| c as u64).sum::<u64>();
+    // Smoothed count for finding the mode.
+    let sm = |v: usize| (h[v.saturating_sub(1)] as u64 + 2 * h[v] as u64 + h[(v + 1).min(255)] as u64) / 4;
+    let mode = |lo: usize, hi: usize| (lo..=hi).max_by_key(|&v| (sm(v), v)).unwrap();
+    let mut white = 255usize;
+    let m = mode(220, 255);
+    if mass(m) * 10 >= n {
+        let floor = sm(m) / 8;
+        let mut v = m;
+        // Step over a single empty bin (quantised JPEG noise), not over two.
+        while v > 200 && (h[v - 1] as u64 > floor || h[v - 2] as u64 > floor) {
+            v -= 1;
+        }
+        white = v;
+    }
+    // Ink is only stretched on pages with paper, and never past 32: dark areas of colour art
+    // (navy, maroon, hair shading) sit at 40–60 and must keep their detail.
+    let mut black = 0usize;
+    let m = mode(0, 80);
+    if !colour && white < 255 && mass(m) * 50 >= n {
+        let floor = sm(m) / 8;
+        let mut v = m;
+        while v < 72 && (h[v + 1] as u64 > floor || h[v + 2] as u64 > floor) {
+            v += 1;
+        }
+        black = v.min(32);
+    }
+    if white < black + 128 {
+        return (0, 255);
+    }
+    (black as u8, white as u8)
+}
+
+/// Levels then gamma as one LUT: [black, white] stretched to [0, 255], then the gamma curve.
+pub fn tone_lut(black: u8, white: u8, gamma: f32) -> [u8; 256] {
+    let (b, w) = (black as f32, (white as f32).max(black as f32 + 1.0));
     let mut lut = [0u8; 256];
     for (i, v) in lut.iter_mut().enumerate() {
-        *v = ((i as f32 / 255.0).powf(gamma) * 255.0).round() as u8;
+        let t = ((i as f32 - b) / (w - b)).clamp(0.0, 1.0);
+        *v = (t.powf(gamma) * 255.0).round() as u8;
     }
     lut
 }
 
-pub fn apply_lut(img: &mut Gray, lut: &[u8; 256]) {
-    img.px.iter_mut().for_each(|v| *v = lut[*v as usize]);
+/// Unsharp mask with a 3×3 binomial blur: v + amount·(v − blur), in place. Restores the edge
+/// contrast that downscaling takes off line art and lettering (0.5 ≈ the softening of a 0.7×
+/// tent downscale). Rows are blurred horizontally into a 3-row ring before they are overwritten.
+pub fn sharpen(img: &mut Gray, amount: f32) {
+    let (w, h) = (img.w, img.h);
+    if !(amount > 0.0) || w < 3 || h < 3 {
+        return;
+    }
+    // In 1/16, so a·(v − blur) ≤ 64·255 stays inside i16 (8 Neon lanes).
+    let a = (amount.min(4.0) * 16.0).round() as i16;
+    let hblur = |row: &[u8], out: &mut [u16]| {
+        out[0] = 3 * row[0] as u16 + row[1] as u16;
+        for ((o, win), _) in out[1..w - 1].iter_mut().zip(row.windows(3)).zip(0..) {
+            *o = win[0] as u16 + 2 * win[1] as u16 + win[2] as u16;
+        }
+        out[w - 1] = row[w - 2] as u16 + 3 * row[w - 1] as u16;
+    };
+    let mut ring = vec![0u16; 3 * w];
+    let (r0, rest) = ring.split_at_mut(w);
+    let (r1, r2) = rest.split_at_mut(w);
+    let (mut prev, mut cur, mut next) = (r0, r1, r2);
+    hblur(img.row(0), cur);
+    prev.copy_from_slice(cur);
+    for y in 0..h {
+        if y + 1 < h {
+            hblur(img.row(y + 1), next);
+        } else {
+            next.copy_from_slice(cur);
+        }
+        let row = &mut img.px[y * w..(y + 1) * w];
+        for (((v, &p), &c), &n) in row.iter_mut().zip(prev.iter()).zip(cur.iter()).zip(next.iter()) {
+            let blur = ((p + 2 * c + n + 8) >> 4) as i16;
+            let d = *v as i16 - blur;
+            *v = (*v as i16 + ((a * d + 8) >> 4)).clamp(0, 255) as u8;
+        }
+        std::mem::swap(&mut prev, &mut cur);
+        std::mem::swap(&mut cur, &mut next);
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -769,6 +896,60 @@ mod tests {
         assert!(is_spread(3600, 2560) && !is_spread(1800, 2560) && !is_spread(1000, 1000) && !is_spread(1, 0));
         let (l, r) = split_spread(Rect { x: 5, y: 2, w: 7, h: 3 });
         assert_eq!((l.x, l.w, r.x, r.w), (5, 3, 8, 4));
+    }
+
+    #[test]
+    fn levels_find_paper_and_ink() {
+        // Scan-like: 70% paper around 232 (±6), 10% ink around 40 (±6), the rest in between.
+        let mut h = [0u32; 256];
+        for d in -6i32..=6 {
+            let wgt = (36 - d * d / 2) as u32;
+            h[(232 + d) as usize] += 2000 * wgt;
+            h[(40 + d) as usize] += 300 * wgt;
+        }
+        for v in 60..200 {
+            h[v] += 600;
+        }
+        let (b, w) = auto_levels(&h, false);
+        assert!(b == 32 && (222..=228).contains(&w), "{b} {w}");
+        // Clean digital page: paper exactly 255, ink exactly 0 → nothing to stretch.
+        let mut h = [0u32; 256];
+        h[255] = 80_000;
+        h[0] = 10_000;
+        h[128] = 10_000;
+        assert_eq!(auto_levels(&h, false), (0, 255));
+        // No paper peak (a colour page of mid tones): white stays.
+        let mut h = [0u32; 256];
+        for v in 60..200 {
+            h[v] = 1000;
+        }
+        assert_eq!(auto_levels(&h, false).1, 255);
+        // The fast stretch agrees with the LUT within one level.
+        for (b, w) in [(0u8, 250u8), (32, 225), (20, 160), (0, 128)] {
+            let mut g = Gray { w: 256, h: 1, px: (0..=255).collect() };
+            apply_tone(&mut g, b, w, 1.0);
+            let lut = tone_lut(b, w, 1.0);
+            assert!(g.px.iter().zip(lut.iter()).all(|(&x, &y)| (x as i32 - y as i32).abs() <= 1), "{b} {w}");
+        }
+        let lut = tone_lut(40, 230, 1.0);
+        assert_eq!((lut[0], lut[40], lut[135], lut[230], lut[255]), (0, 0, 128, 255, 255));
+    }
+
+    #[test]
+    fn sharpen_keeps_flat_and_steepens_edges() {
+        let mut g = Gray::new(16, 9, 100);
+        sharpen(&mut g, 1.0);
+        assert!(g.px.iter().all(|&v| v == 100));
+        let mut g = Gray::new(16, 3, 0);
+        for y in 0..3 {
+            for x in 0..16 {
+                g.px[y * 16 + x] = if x < 8 { 60 } else { 200 };
+            }
+        }
+        let before = g.clone();
+        sharpen(&mut g, 1.0);
+        assert!(g.px[16 + 7] < before.px[16 + 7] && g.px[16 + 8] > before.px[16 + 8]);
+        assert_eq!((g.px[16 + 2], g.px[16 + 13]), (60, 200));
     }
 
     #[test]

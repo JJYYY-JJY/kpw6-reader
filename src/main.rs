@@ -12,6 +12,8 @@
 //!                                      and reopens where the book was left (--from-start, --state F)
 //!   kpw6 cls                           clear to white (GC16 flash)
 //!   kpw6 fbshot OUT.png                save the screen's current content (no drawing)
+//!   kpw6 render FILE... --out DIR      the page pipeline to PNGs (any machine; compare options)
+//!   kpw6 jpeginfo FILE...              how each JPEG is encoded (headers only)
 //!   kpw6 selftest                      check NEON kernels against scalar oracles (no drawing)
 //!   kpw6 sim FILE... [--script S]      the flip reader without screen or touch: S is a page-turn
 //!                                      script (f = forward, b = back, r = redraw; default: to the
@@ -25,6 +27,8 @@
 //! and archive pages are read in natural order (p2 before p10).
 //!
 //! Pipeline opts: --dither bn|bayer|none  --filter tent|box  --gamma G  --no-crop  --no-split
+//!                --no-levels (keep a scan's gray paper/ink)  --sharpen A (default 0.5, 0 = off)
+//!                --luma (colour pages as plain luma, not contrast-keeping gray)
 //!                (landscape images are split into two pages at the fold, in reading order)
 //!                --webp-ref (decode WebP with pure-Rust image-webp instead of libwebp)
 //! Refresh opts:  --wfm NAME  --flash  --hwdither  --flash-every N  --ltr
@@ -61,6 +65,12 @@ struct Opts {
     dither: Dither,
     filter: Filter,
     gamma: f32,
+    /// Auto-levels: stretch a scan's paper to white and ink to black (default on).
+    levels: bool,
+    /// Unsharp-mask amount after resampling (0 = off).
+    sharpen: f32,
+    /// Colour JPEGs: keep colour contrast in gray (img::color) instead of plain luma.
+    color: bool,
     crop: bool,
     webp: WebpDecoder,
     hash: bool,
@@ -80,6 +90,8 @@ struct Opts {
     /// Reading-position file (flip: default DEFAULT_STATE; sim: only when given).
     state: Option<String>,
     from_start: bool,
+    /// render: output directory.
+    out: Option<String>,
 }
 
 /// Where `flip` remembers reading positions (under /mnt/us: the only place the app writes).
@@ -92,6 +104,9 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         dither: Dither::BlueNoise,
         filter: Filter::Tent,
         gamma: 1.0,
+        levels: true,
+        sharpen: 0.5,
+        color: true,
         crop: true,
         webp: WebpDecoder::Libwebp,
         hash: false,
@@ -110,6 +125,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         refresh_ms: 250,
         state: None,
         from_start: false,
+        out: None,
     };
     let mut it = args.iter();
     let val = |it: &mut std::slice::Iter<String>, k: &str| it.next().cloned().ok_or(format!("{k} needs a value"));
@@ -132,6 +148,15 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             }
             "--gamma" => o.gamma = val(&mut it, a)?.parse().map_err(|_| "bad --gamma")?,
             "--no-crop" => o.crop = false,
+            "--no-levels" => o.levels = false,
+            "--luma" => o.color = false,
+            "--sharpen" => {
+                o.sharpen = val(&mut it, a)?.parse().map_err(|_| "bad --sharpen")?;
+                if !(0.0..=4.0).contains(&o.sharpen) {
+                    return Err("--sharpen must be 0..4".into());
+                }
+            }
+            "--out" => o.out = Some(val(&mut it, a)?),
             "--webp-ref" => o.webp = WebpDecoder::ImageWebp,
             "--hash" => o.hash = true,
             "--wfm" => {
@@ -177,9 +202,20 @@ fn prepare(page: &book::Page, w: usize, h: usize, o: &Opts, t: &mut Timings) -> 
     let mut lap = Instant::now();
     let data = page.read()?;
     t.lap("read", &mut lap);
-    let g = img::decode::decode_gray_with(&data, o.webp).map_err(|e| format!("{}: {e}", page.name()))?;
+    let (mut g, chroma) = img::decode::decode_page(&data, o.webp, o.color).map_err(|e| format!("{}: {e}", page.name()))?;
     drop(data);
     t.lap("decode", &mut lap);
+    let colour = !chroma.is_empty() && {
+        let c = img::color::decolor(&mut g, &chroma);
+        if std::env::var_os("KPW6_DEBUG_COLOR").is_some() {
+            eprintln!("{}: {c:?}", page.name());
+        }
+        c.colourful
+    };
+    if !chroma.is_empty() {
+        drop(chroma);
+        t.lap("color", &mut lap);
+    }
     let full = pipeline::Rect { x: 0, y: 0, w: g.w, h: g.h };
     let parts = if o.split && pipeline::is_spread(g.w, g.h) {
         let (l, r) = pipeline::split_spread(full);
@@ -200,9 +236,12 @@ fn prepare(page: &book::Page, w: usize, h: usize, o: &Opts, t: &mut Timings) -> 
         let (dw, dh) = pipeline::fit(r.w, r.h, w, h);
         let mut s = pipeline::resample_rect(&g, r, dw, dh, o.filter);
         t.lap("resample", &mut lap);
-        if (o.gamma - 1.0).abs() > 1e-3 {
-            pipeline::apply_lut(&mut s, &pipeline::gamma_lut(o.gamma));
-            t.lap("gamma", &mut lap);
+        let (black, white) = if o.levels { pipeline::auto_levels(&pipeline::histogram(&s), colour) } else { (0, 255) };
+        pipeline::apply_tone(&mut s, black, white, o.gamma);
+        t.lap("tone", &mut lap);
+        if o.sharpen > 0.0 {
+            pipeline::sharpen(&mut s, o.sharpen);
+            t.lap("sharpen", &mut lap);
         }
         pipeline::quantize16(&mut s, o.dither);
         t.lap("quantize", &mut lap);
@@ -221,6 +260,13 @@ fn rss_kb() -> u64 {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let cmd = args.get(1).map(String::as_str).unwrap_or("help");
+    if cmd == "jpeginfo" {
+        for f in &args[2..] {
+            let r = std::fs::read(f).map_err(|e| e.to_string()).and_then(|d| img::decode::jpeg_info(&d));
+            println!("{f}: {}", r.unwrap_or_else(|e| format!("error: {e}")));
+        }
+        return;
+    }
     if cmd == "fbshot" {
         if let Err(e) = args.get(2).ok_or("usage: kpw6 fbshot OUT.png".to_string()).and_then(|o| cmd_fbshot(o)) {
             eprintln!("error: {e}");
@@ -252,6 +298,7 @@ fn main() {
         "cls" => cmd_cls(),
         "selftest" => img::pipeline::selftest().map(|r| print!("{r}")),
         "sim" => cmd_sim(&opts),
+        "render" => cmd_render(&opts),
         _ => {
             eprintln!("{}", include_str!("main.rs").lines().take_while(|l| l.starts_with("//!")).map(|l| l.trim_start_matches("//!")).collect::<Vec<_>>().join("\n"));
             Ok(())
@@ -303,7 +350,7 @@ fn cmd_bench(o: &Opts) -> Result<(), String> {
         if o.hash {
             // Hash the decoder output itself (before crop/resample/quantize can hide a ±1), so
             // decoders and builds can be compared across machines.
-            let g = img::decode::decode_gray_with(&f.read()?, o.webp).map_err(|e| format!("{}: {e}", f.name()))?;
+            let g = img::decode::decode_gray_with(&f.read()?, o.webp, o.color).map_err(|e| format!("{}: {e}", f.name()))?;
             println!("  decoded {}x{} fnv1a={:016x}", g.w, g.h, fnv1a(&g.px));
         }
     }
@@ -404,6 +451,21 @@ fn cmd_touch(o: &Opts) -> Result<(), String> {
             let r = d.refresh(rx, ry, s, s, wfm_by_name("DU").unwrap(), false, false)?;
             let lat = if t.mono_ts { format!("{:.1}ms", now_monotonic().saturating_sub(ev.ts).as_secs_f64() * 1000.0) } else { "n/a".into() };
             println!("Down raw=({},{}) view=({mx},{my}) refresh={:.1}ms touch→complete={lat}", ev.x, ev.y, r.complete_ms);
+        }
+    }
+    Ok(())
+}
+
+/// Run the page pipeline for the PW6 screen and save each result as PNG (no device needed).
+fn cmd_render(o: &Opts) -> Result<(), String> {
+    let dir = o.out.as_deref().ok_or("render needs --out DIR")?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("{dir}: {e}"))?;
+    for (i, page) in o.pages.iter().enumerate() {
+        let mut t = Timings::default();
+        for (k, g) in prepare(page, 1272, 1696, o, &mut t)?.iter().enumerate() {
+            let out = format!("{dir}/{:03}{}.png", i + 1, if k > 0 { "b" } else { "" });
+            ui::write_png(g, &out)?;
+            println!("{out}  {}", t.report());
         }
     }
     Ok(())

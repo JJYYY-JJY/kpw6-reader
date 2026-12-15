@@ -7,7 +7,7 @@
 fn mutated_images_never_panic() {
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/generated");
     let mut ran = 0;
-    for f in ["dark.jpg", "page_tall_lossless.webp", "page_tall.webp", "page_tall.jpg"] {
+    for f in ["dark.jpg", "page_tall_lossless.webp", "page_tall.webp", "page_tall.jpg", "color.jpg"] {
         let Ok(orig) = std::fs::read(format!("{dir}/{f}")) else { continue };
         ran += 1;
         let mut st = 0x9E37_79B9u32;
@@ -30,7 +30,9 @@ fn mutated_images_never_panic() {
                     m[at] = rnd(256) as u8;
                 }
             }
-            match std::panic::catch_unwind(|| super::decode::decode_gray(&m)) {
+            // Alternate the luma route and the colour route (chroma planes + img::color).
+            let color = i % 2 == 1;
+            match std::panic::catch_unwind(|| super::decode::decode_gray_with(&m, super::decode::WebpDecoder::Libwebp, color)) {
                 Ok(Ok(_)) => ok += 1,
                 Ok(Err(_)) => err += 1,
                 Err(_) => panic!("{f}: decoder panicked on mutation {i}"),
