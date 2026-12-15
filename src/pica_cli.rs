@@ -13,7 +13,7 @@
 use std::io::{BufRead, IsTerminal, Write};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -365,6 +365,19 @@ fn info(dir: &Path, rest: &[String]) -> Result<(), String> {
 
 pub(crate) fn last_ep_store(dir: &Path, id: &str) -> Progress {
     Progress::new(&dir.join("last-ep.txt"), &[format!("pica:{id}")])
+}
+
+/// The chapter last opened of every comic read (comic id → chapter).
+pub(crate) fn last_eps(dir: &Path) -> HashMap<String, u64> {
+    std::fs::read_to_string(dir.join("last-ep.txt"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| {
+            let mut f = l.split('\t');
+            let id = f.next()?.strip_prefix("pica:")?.to_string();
+            Some((id, f.next()?.parse().ok()?))
+        })
+        .collect()
 }
 
 pub(crate) fn last_ep(dir: &Path, id: &str) -> Option<u64> {

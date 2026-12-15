@@ -943,6 +943,8 @@ impl App {
 
     fn render_list(&mut self, l: &ListView) {
         let w = self.w();
+        // Comics read before (not the shelf's books or the cache's list, which say more).
+        let read = if matches!(l.src, Source::Shelf(_) | Source::Cached) { HashMap::new() } else { pica_cli::last_eps(&self.dir) };
         // A list the server can order: the order on the right, tap for the next one.
         let order = Self::sorts(&l.src).iter().find(|s| s.0 == l.sort);
         let right = match order {
@@ -979,8 +981,8 @@ impl App {
             if !c.author.is_empty() {
                 meta.push(c.author.clone());
             }
-            // 最近阅读: the chapter it was left at, of how many.
-            let at = matches!(l.src, Source::Recent).then(|| pica_cli::last_ep(&self.dir, &c.id)).flatten();
+            // Read before: the chapter it was left at, of how many.
+            let at = read.get(&c.id).copied();
             match at {
                 Some(o) if c.eps > 0 => meta.push(format!("读到第 {o}/{} 话", c.eps)),
                 Some(o) => meta.push(format!("读到第 {o} 话")),
@@ -2491,8 +2493,14 @@ mod tests {
         a.render();
         check_hits(&a);
         assert!(a.hits.iter().any(|(_, x)| *x == Act::Continue));
-        // Where it was left: the chapter, then the page of the chapter's saved list.
+        // The chapter each comic was left at, for the lists' "读到第 N 话".
         let id = comic(1).id;
+        pica_cli::last_ep_store(&a.dir, &id).save(3, 0, "").unwrap();
+        pica_cli::last_ep_store(&a.dir, &comic(2).id).save(1, 0, "").unwrap();
+        let eps = pica_cli::last_eps(&a.dir);
+        assert_eq!((eps.len(), eps[&id], eps[&comic(2).id]), (2, 3, 1));
+        std::fs::remove_file(a.dir.join("last-ep.txt")).unwrap();
+        // Where it was left: the chapter, then the page of the chapter's saved list.
         assert_eq!(a.continue_label(&id, 2), "继续阅读 · 第 2 话");
         crate::progress::Progress::new(Path::new(&a.state), &[format!("pica:{id}:2")]).save(4, 0, "0005.jpg").unwrap();
         assert_eq!(a.continue_label(&id, 2), "继续阅读 · 第 2 话 · 第 5 页");

@@ -643,6 +643,7 @@ def main():
             urllib.request.urlopen(f"{server}/__rate?bps=300000", timeout=5).read()
             try:
                 app.tap_act('Rank("H24")', "list")
+                app.shot("rank-read")  # comics read before say how far
                 app.tap_act("Open(2)", "comic")
                 at = app.mark()
                 app.tap_act("Download", "comic")
