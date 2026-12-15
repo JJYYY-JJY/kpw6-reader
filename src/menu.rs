@@ -95,6 +95,37 @@ fn x_of(page: usize, bar: Rect, info: &Info) -> usize {
     bar.x + (f * (bar.w - 1) as f64).round() as usize
 }
 
+/// Local hour and minute (the Kindle's time zone: /etc/localtime, or $TZ).
+fn clock() -> Option<(u32, u32)> {
+    // SAFETY: time(NULL) only returns; localtime_r writes the tm we pass and nothing else.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let t = unsafe { libc::time(std::ptr::null_mut()) };
+    (!unsafe { libc::localtime_r(&t, &mut tm) }.is_null()).then_some((tm.tm_hour as u32, tm.tm_min as u32))
+}
+
+/// Battery level in percent, and whether it is charging (from /sys/class/power_supply).
+fn battery() -> Option<(u32, bool)> {
+    let dirs = std::fs::read_dir("/sys/class/power_supply").ok()?;
+    dirs.flatten().map(|d| d.path()).find_map(|p| {
+        let read = |f: &str| std::fs::read_to_string(p.join(f)).map(|s| s.trim().to_string());
+        (read("type").ok()? == "Battery").then_some(())?;
+        let level = read("capacity").ok()?.parse().ok()?;
+        Some((level, read("status").is_ok_and(|s| s == "Charging" || s == "Full")))
+    })
+}
+
+/// "21:05 · 电量 87%" ("充电 87%" while charging); parts that are unknown are left out.
+fn status_text(clock: Option<(u32, u32)>, battery: Option<(u32, bool)>) -> String {
+    let mut parts = Vec::new();
+    if let Some((h, m)) = clock {
+        parts.push(format!("{h}:{m:02}"));
+    }
+    if let Some((level, charging)) = battery {
+        parts.push(format!("{} {level}%", if charging { "充电" } else { "电量" }));
+    }
+    parts.join(" · ")
+}
+
 fn centered(f: &Fonts, g: &mut Gray, r: Rect, size: f32, color: u8, s: &str) {
     let line = f.fit(size, s, r.w.saturating_sub(16));
     let tw = f.width(size, &line);
@@ -138,6 +169,9 @@ fn draw(f: &Fonts, page: &Gray, info: &Info, shown: usize, light: Option<(i32, i
     ui::fill(&mut g, Rect::new(0, py, w, 4), BLACK);
     let label = format!("第 {} 页，共 {} 页{}", shown + 1, info.pages, if info.rtl { "（从右往左）" } else { "" });
     f.draw(&mut g, PAD, py + 22, T_SMALL, GRAY, &label, Rect::new(0, py, w, PANEL));
+    let status = status_text(clock(), battery());
+    let sw = f.width(T_SMALL, &status);
+    f.draw(&mut g, w - PAD - sw, py + 22, T_SMALL, GRAY, &status, Rect::new(w / 2, py, w / 2, PANEL));
     let bar = bar_rect(w, h);
     let line_y = bar.y + bar.h / 2;
     ui::fill(&mut g, Rect::new(bar.x, line_y - 3, bar.w, 6), LIGHT);
@@ -300,7 +334,7 @@ pub fn run(d: &mut Display, t: &mut TouchDevice, f: &Fonts, info: &Info, last_in
     let mut shown = info.page;
     let (g, mut hits) = draw(f, page, info, shown, lt);
     show(d, &g, false)?;
-    println!("menu page {}/{} light {lt:?}", info.page + 1, info.pages);
+    println!("menu page {}/{} light {lt:?} status {}", info.page + 1, info.pages, status_text(clock(), battery()));
     print_hits(&hits);
     let bar = bar_rect(d.w(), d.h());
     let mut down: Option<(usize, usize, Option<Hit>)> = None;
@@ -338,7 +372,7 @@ pub fn run(d: &mut Display, t: &mut TouchDevice, f: &Fonts, info: &Info, last_in
                                 let (g, h) = draw(f, page, info, shown, lt);
                                 hits = h;
                                 show(d, &g, false)?;
-                                println!("menu page {}/{} light {lt:?}", info.page + 1, info.pages);
+                                println!("menu page {}/{} light {lt:?} status {}", info.page + 1, info.pages, status_text(clock(), battery()));
                                 print_hits(&hits);
                             }
                         },
@@ -386,6 +420,16 @@ mod tests {
         }
         let one = Info { title: "t", page: 0, pages: 1, chapters: &[], current: 0, rtl: true };
         assert_eq!(page_at(700, bar, &one), 0);
+    }
+
+    #[test]
+    fn status_line() {
+        assert_eq!(status_text(Some((9, 5)), Some((87, false))), "9:05 · 电量 87%");
+        assert_eq!(status_text(Some((21, 30)), Some((100, true))), "21:30 · 充电 100%");
+        assert_eq!(status_text(None, Some((5, false))), "电量 5%");
+        assert_eq!(status_text(Some((0, 0)), None), "0:00");
+        let (h, m) = clock().expect("a clock");
+        assert!(h < 24 && m < 60);
     }
 
     #[test]

@@ -132,7 +132,10 @@ class App:
     def open_menu(self):
         at = self.mark()
         self.tap(W // 2, H // 2)
-        self.wait(r"^menu page ", after=at)
+        text, _ = self.wait(r"^menu page ", after=at)
+        # The clock and the battery, on the Kindle's own time zone and power supply.
+        if not re.search(r"^menu page .* status \d{1,2}:\d\d · (电量|充电) \d{1,3}%$", text[at:], re.M):
+            raise Fail("menu status line: " + re.findall(r"^menu page .*$", text[at:], re.M)[-1])
         time.sleep(0.2)
 
     def hits(self):
