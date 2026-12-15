@@ -1,5 +1,5 @@
 //! The local shelf: comics copied onto the Kindle over USB, in /mnt/us/comics (the "comics"
-//! folder at the top of the drive; $KPW6_SHELF overrides). A `.cbz` / `.zip` file or a folder of
+//! folder at the top of the drive; $KPW6_SHELF overrides). A `.cbz` / `.zip` / `.epub` file or a folder of
 //! images is a book; a folder of books (a series, say) is a folder, opened like a listing.
 
 use std::path::{Path, PathBuf};
@@ -41,7 +41,7 @@ impl Item {
 }
 
 fn is_book_file(p: &Path) -> bool {
-    p.is_file() && book::has_ext(&p.to_string_lossy(), &["cbz", "zip"])
+    p.is_file() && book::has_ext(&p.to_string_lossy(), &book::ARCHIVE_EXT)
 }
 
 /// What a directory is: a book (it has images), a folder (it has books or folders), or neither.
@@ -126,15 +126,16 @@ mod tests {
         mk("empty/readme.txt", b"x");
         mk(".hidden/1.jpg", b"x");
         mk("bad.cbz", b"not a zip");
+        mk("Book.EPUB", b"not a zip either");
         mk("notes.txt", b"x");
         let items = scan(&d).unwrap();
         let got: Vec<(&str, &Kind)> = items.iter().map(|i| (i.name.as_str(), &i.kind)).collect();
-        assert_eq!(got, vec![("Series", &Kind::Folder(2)), ("bad", &Kind::Book(0)), ("Vol 2", &Kind::Book(2)), ("Vol 10", &Kind::Book(1))]);
+        assert_eq!(got, vec![("Series", &Kind::Folder(2)), ("bad", &Kind::Book(0)), ("Book", &Kind::Book(0)), ("Vol 2", &Kind::Book(2)), ("Vol 10", &Kind::Book(1))]);
         let inner = scan(&d.join("Series")).unwrap();
         assert_eq!(inner.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["ch1", "ch2"]);
         // Progress comes from the reader's progress file, keyed by the book's path.
         let state = d.join("progress.txt");
-        let vol2 = &items[2];
+        let vol2 = &items[3];
         assert_eq!(vol2.progress(&state), None);
         Progress::new(&state, &[vol2.arg()]).save(1, 0, "p2.png").unwrap();
         assert_eq!(vol2.progress(&state), Some((2, 2)));

@@ -1,7 +1,9 @@
 //! A book: the ordered list of page images the reader walks through.
 //!
 //! Each command-line argument is an image file, a directory of images, or a `.cbz` / `.zip`
-//! archive. Directory and archive pages are ordered by natural sort ("p2" before "p10").
+//! archive. Directory and archive pages are ordered by natural sort ("p2" before "p10"). An
+//! `.epub` (a ZIP too) is read in its spine's order, each page's images as the page names them;
+//! one whose package cannot be made sense of falls back to natural order.
 //! Archive pages are read on demand (one pread per page, stored or deflate entries), so opening
 //! a big archive only reads its central directory.
 //!
@@ -169,11 +171,21 @@ pub fn open(args: &[String]) -> Result<Vec<Page>, String> {
                 .collect();
             files.sort_by(|x, y| natural_cmp(&x.to_string_lossy(), &y.to_string_lossy()));
             pages.extend(files.into_iter().map(Page::File));
-        } else if has_ext(a, &["cbz", "zip"]) {
+        } else if has_ext(a, &ARCHIVE_EXT) {
             let z = Arc::new(p.to_path_buf());
-            let mut entries = read_central_directory(p).map_err(|e| format!("{a}: {e}"))?;
-            entries.retain(|e| is_image(&e.name));
-            entries.sort_by(|x, y| natural_cmp(&x.name, &y.name));
+            let all = read_central_directory(p).map_err(|e| format!("{a}: {e}"))?;
+            let spine = if has_ext(a, &["epub"]) { epub_order(p, &all) } else { None };
+            let entries = match spine {
+                Some(names) => {
+                    let mut by_name: std::collections::HashMap<String, Entry> = all.into_iter().map(|e| (e.name.clone(), e)).collect();
+                    names.iter().filter_map(|n| by_name.remove(n)).collect()
+                }
+                None => {
+                    let mut entries: Vec<Entry> = all.into_iter().filter(|e| is_image(&e.name)).collect();
+                    entries.sort_by(|x, y| natural_cmp(&x.name, &y.name));
+                    entries
+                }
+            };
             pages.extend(entries.into_iter().map(|e| Page::Zip(z.clone(), Arc::new(e))));
         } else {
             pages.push(Page::File(p.to_path_buf()));
@@ -183,6 +195,128 @@ pub fn open(args: &[String]) -> Result<Vec<Page>, String> {
         }
     }
     Ok(pages)
+}
+
+/// Archives read as books.
+pub const ARCHIVE_EXT: [&str; 3] = ["cbz", "zip", "epub"];
+
+/// The images of an EPUB in reading order: the spine's documents in turn, each one's images in
+/// the order it shows them (an image item in the spine is a page itself). None when the
+/// container or the package cannot be read, or they name no image that is in the archive.
+fn epub_order(path: &Path, entries: &[Entry]) -> Option<Vec<String>> {
+    let f = File::open(path).ok()?;
+    let by_name: std::collections::HashMap<&str, &Entry> = entries.iter().map(|e| (e.name.as_str(), e)).collect();
+    let read = |name: &str| -> Option<String> {
+        let e = by_name.get(name)?;
+        (e.usize <= 4 << 20).then(|| read_entry_from(&f, e).ok()).flatten().map(|b| String::from_utf8_lossy(&b).into_owned())
+    };
+    let container = read("META-INF/container.xml")?;
+    let opf_path = tags(&container, "rootfile").into_iter().find_map(|t| attr(t, "full-path"))?;
+    let opf = read(&opf_path)?;
+    let opf_dir = parent_of(&opf_path);
+    let items: Vec<(String, String, String)> = tags(&opf, "item")
+        .into_iter()
+        .filter_map(|t| Some((attr(t, "id")?, join_href(&opf_dir, &attr(t, "href")?), attr(t, "media-type").unwrap_or_default())))
+        .collect();
+    let mut out: Vec<String> = Vec::new();
+    for idref in tags(&opf, "itemref").into_iter().filter_map(|t| attr(t, "idref")) {
+        let Some((_, href, media)) = items.iter().find(|i| i.0 == idref) else { continue };
+        if media.starts_with("image/") || is_image(href) {
+            out.push(href.clone());
+            continue;
+        }
+        let Some(doc) = read(href) else { continue };
+        let dir = parent_of(href);
+        let refs = tags(&doc, "img").into_iter().filter_map(|t| attr(t, "src"));
+        let refs = refs.chain(tags(&doc, "image").into_iter().filter_map(|t| attr(t, "xlink:href").or_else(|| attr(t, "href"))));
+        // In document order (an <img> and an SVG <image> could both be there).
+        let mut found: Vec<(usize, String)> = refs.map(|r| (doc.find(r.as_str()).unwrap_or(usize::MAX), join_href(&dir, &r))).collect();
+        found.sort();
+        out.extend(found.into_iter().map(|f| f.1).filter(|n| is_image(n)));
+    }
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|n| by_name.contains_key(n.as_str()) && seen.insert(n.clone()));
+    (!out.is_empty()).then_some(out)
+}
+
+/// The inside of every `<name ...>` tag (its attributes), in document order.
+fn tags<'a>(xml: &'a str, name: &str) -> Vec<&'a str> {
+    let open = format!("<{name}");
+    let mut out = Vec::new();
+    let mut at = 0;
+    while let Some(i) = xml[at..].find(&open) {
+        let s = at + i + open.len();
+        at = s;
+        // The whole name: `<item` is not `<itemref`.
+        if !xml[s..].starts_with(|c: char| c.is_whitespace() || c == '/' || c == '>') {
+            continue;
+        }
+        let Some(e) = xml[s..].find('>') else { break };
+        out.push(&xml[s..s + e]);
+        at = s + e;
+    }
+    out
+}
+
+/// The value of attribute `name` in a tag's inside, unescaped (either quote).
+fn attr(tag: &str, name: &str) -> Option<String> {
+    let mut at = 0;
+    while let Some(i) = tag[at..].find(name) {
+        let s = at + i;
+        at = s + name.len();
+        let before_ok = s == 0 || tag[..s].ends_with(|c: char| c.is_whitespace());
+        let rest = tag[at..].trim_start();
+        if !before_ok || !rest.starts_with('=') {
+            continue;
+        }
+        let rest = rest[1..].trim_start();
+        let q = rest.chars().next().filter(|c| *c == '"' || *c == '\'')?;
+        let end = rest[1..].find(q)?;
+        let v = &rest[1..1 + end];
+        return Some(v.replace("&amp;", "&").replace("&apos;", "'").replace("&quot;", "\"").replace("&lt;", "<").replace("&gt;", ">"));
+    }
+    None
+}
+
+/// The folder part of an archive path ("OEBPS/Text/p1.xhtml" → "OEBPS/Text"; "" at the top).
+fn parent_of(p: &str) -> String {
+    p.rsplit_once('/').map_or(String::new(), |(d, _)| d.to_string())
+}
+
+/// `href` (relative, %-escaped, maybe with a #fragment) from folder `dir`, as an archive path.
+fn join_href(dir: &str, href: &str) -> String {
+    let href = href.split(['#', '?']).next().unwrap_or("");
+    let href = percent_decode(href);
+    let mut parts: Vec<&str> = if href.starts_with('/') { Vec::new() } else { dir.split('/').filter(|s| !s.is_empty()).collect() };
+    for seg in href.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            s => parts.push(s),
+        }
+    }
+    parts.join("/")
+}
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = |c: u8| (c as char).to_digit(16);
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2])) {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 pub fn has_ext(name: &str, exts: &[&str]) -> bool {
@@ -198,9 +332,11 @@ pub fn is_image(name: &str) -> bool {
 /// Natural order: digit runs compare by value ("p2" < "p10"), the rest by case-folded text.
 pub fn natural_cmp(a: &str, b: &str) -> Ordering {
     let (mut a, mut b) = (a.as_bytes(), b.as_bytes());
+    // Case and leading zeros only break ties ("Vol 2" < "vol 10"; "p01" next to "p1").
+    let mut tie = Ordering::Equal;
     loop {
         match (a.first(), b.first()) {
-            (None, None) => return Ordering::Equal,
+            (None, None) => return tie,
             (None, _) => return Ordering::Less,
             (_, None) => return Ordering::Greater,
             (Some(x), Some(y)) if x.is_ascii_digit() && y.is_ascii_digit() => {
@@ -208,17 +344,19 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
                 let db = b.iter().take_while(|c| c.is_ascii_digit()).count();
                 let (na, nb) = (trim_zeros(&a[..da]), trim_zeros(&b[..db]));
                 // Longer digit string (without leading zeros) is the bigger number.
-                let o = na.len().cmp(&nb.len()).then_with(|| na.cmp(nb)).then_with(|| da.cmp(&db));
+                let o = na.len().cmp(&nb.len()).then_with(|| na.cmp(nb));
                 if o != Ordering::Equal {
                     return o;
                 }
+                tie = tie.then(da.cmp(&db));
                 (a, b) = (&a[da..], &b[db..]);
             }
             (Some(x), Some(y)) => {
-                let o = x.to_ascii_lowercase().cmp(&y.to_ascii_lowercase()).then(x.cmp(y));
+                let o = x.to_ascii_lowercase().cmp(&y.to_ascii_lowercase());
                 if o != Ordering::Equal {
                     return o;
                 }
+                tie = tie.then(x.cmp(y));
                 (a, b) = (&a[1..], &b[1..]);
             }
         }
@@ -296,10 +434,14 @@ fn read_central_directory(path: &Path) -> Result<Vec<Entry>, String> {
 }
 
 fn read_entry(path: &Path, e: &Entry) -> Result<Vec<u8>, String> {
+    read_entry_from(&File::open(path).map_err(|e| e.to_string())?, e)
+}
+
+/// `read_entry` on an archive already open (to read many entries of it).
+fn read_entry_from(f: &File, e: &Entry) -> Result<Vec<u8>, String> {
     if e.usize > MAX_PAGE_BYTES || e.csize > MAX_PAGE_BYTES {
         return Err(format!("{} bytes is too large", e.usize.max(e.csize)));
     }
-    let f = File::open(path).map_err(|e| e.to_string())?;
     let mut lh = [0u8; 30];
     f.read_exact_at(&mut lh, e.local_offset).map_err(|e| e.to_string())?;
     if u32le(&lh, 0) != 0x0403_4b50 {
@@ -348,6 +490,11 @@ mod tests {
         assert_eq!(v, ["a/p1.jpg", "cover.jpg", "P1.jpg", "p1.jpg", "p1a.jpg", "p2.jpg", "p02.jpg", "p10.jpg"]);
         assert_eq!(natural_cmp("x0", "x00"), Ordering::Less);
         assert_eq!(natural_cmp("x099", "x100"), Ordering::Less);
+        // Case and leading zeros only break ties: what follows decides first.
+        assert_eq!(natural_cmp("vol 2", "Vol 10"), Ordering::Less);
+        assert_eq!(natural_cmp("bad", "Book"), Ordering::Less);
+        assert_eq!(natural_cmp("p01b", "p1a"), Ordering::Greater);
+        assert_eq!(natural_cmp("abc", "ABC"), Ordering::Greater);
     }
 
     /// Table-driven reference for the C/ACLE version.
@@ -451,6 +598,92 @@ mod tests {
         bad[at] = b'X';
         std::fs::write(&p, &bad).unwrap();
         assert!(pages[0].read().unwrap_err().contains("CRC"));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn epub_pages_in_spine_order() {
+        let d = tmpdir("epub");
+        let container = br#"<?xml version="1.0"?><container><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#;
+        // The spine reads p10, then p2 (natural order would be the other way), then a text page
+        // with no image, an SVG page, an image item on its own, and p2 again (not repeated).
+        let opf = br#"<package><manifest>
+            <item id="t10" href="Text/p10.xhtml" media-type="application/xhtml+xml"/>
+            <item href="Text/p%202.xhtml" id="t2" media-type="application/xhtml+xml" />
+            <item id="toc" href="Text/toc.xhtml" media-type="application/xhtml+xml"/>
+            <item id="svg" href="Text/svg.xhtml" media-type="application/xhtml+xml"/>
+            <item id="raw" href="Images/raw.png" media-type="image/png"/>
+            <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+          </manifest><spine toc="ncx">
+            <itemref idref="t10"/><itemref idref="t2" linear="yes"/><itemref idref="toc"/>
+            <itemref idref="svg"/><itemref idref="raw"/><itemref idref="t2"/>
+          </spine></package>"#;
+        let z = zip(&[
+            ("mimetype", b"application/epub+zip", false),
+            ("META-INF/container.xml", container, true),
+            ("OEBPS/content.opf", opf, true),
+            ("OEBPS/Text/p10.xhtml", br#"<html><body><div><img alt="" src="../Images/p10.jpg"/></div></body></html>"#, true),
+            ("OEBPS/Text/p 2.xhtml", br#"<html><body><img src='../Images/p2a.jpg'/><img src="../Images/p2b.jpg#x"/></body></html>"#, true),
+            ("OEBPS/Text/toc.xhtml", b"<html><body><p>Contents</p></body></html>", true),
+            ("OEBPS/Text/svg.xhtml", br#"<svg><image width="10" height="10" xlink:href="../Images/s.webp"/></svg>"#, true),
+            ("OEBPS/Images/p2a.jpg", b"2a", false),
+            ("OEBPS/Images/p2b.jpg", b"2b", false),
+            ("OEBPS/Images/p10.jpg", b"10", false),
+            ("OEBPS/Images/s.webp", b"s", false),
+            ("OEBPS/Images/raw.png", b"raw", false),
+            ("OEBPS/Images/unused.jpg", b"u", false),
+        ]);
+        let p = d.join("book.epub");
+        std::fs::write(&p, &z).unwrap();
+        let pages = open(&[p.to_string_lossy().into_owned()]).unwrap();
+        let read: Vec<Vec<u8>> = pages.iter().map(|p| p.read().unwrap()).collect();
+        assert_eq!(read, [&b"10"[..], b"2a", b"2b", b"s", b"raw"]);
+        // A package it cannot read: every image, in natural order, as for a CBZ.
+        let z = zip(&[("META-INF/container.xml", b"<container/>", false), ("b/p10.jpg", b"10", false), ("b/p2.jpg", b"2", false)]);
+        std::fs::write(&p, &z).unwrap();
+        let read: Vec<Vec<u8>> = open(&[p.to_string_lossy().into_owned()]).unwrap().iter().map(|p| p.read().unwrap()).collect();
+        assert_eq!(read, [&b"2"[..], b"10"]);
+        assert_eq!(join_href("OEBPS/Text", "../Images/a%20b.jpg#f"), "OEBPS/Images/a b.jpg");
+        assert_eq!(join_href("", "/x/./y.png"), "x/y.png");
+        assert_eq!(attr(r#" id="a" xlink:href='q&amp;r' href="h""#, "href").as_deref(), Some("h"));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// EPUB packages with mutated text (stored, so the bytes land in the XML; CJK names, so
+    /// they split characters) open or fail, never panic.
+    #[test]
+    fn corrupt_epubs_never_panic() {
+        let d = tmpdir("epubfuzz");
+        let opf = r#"<package><manifest><item id="a" href="文/第1页.xhtml" media-type="application/xhtml+xml"/><item id='b' href="图/二.png" media-type="image/png"/></manifest><spine><itemref idref="a"/><itemref idref="b"/></spine></package>"#;
+        let z = zip(&[
+            ("META-INF/container.xml", r#"<container><rootfile full-path="O/内容.opf"/></container>"#.as_bytes(), false),
+            ("O/内容.opf", opf.as_bytes(), false),
+            ("O/文/第1页.xhtml", r#"<html><img src="../图/一.jpg"/><image xlink:href='../图/%E4%BA%8C.png'/></html>"#.as_bytes(), false),
+            ("O/图/一.jpg", b"1", false),
+            ("O/图/二.png", b"2", false),
+        ]);
+        let p = d.join("f.epub");
+        let arg = [p.to_string_lossy().into_owned()];
+        std::fs::write(&p, &z).unwrap();
+        assert_eq!(open(&arg).unwrap().iter().map(|p| p.read().unwrap()).collect::<Vec<_>>(), [b"1", b"2"]);
+        let mut st = 0x1234_5678u32;
+        let mut rnd = |n: usize| {
+            st ^= st << 13;
+            st ^= st >> 17;
+            st ^= st << 5;
+            st as usize % n.max(1)
+        };
+        let mut opened = 0;
+        for _ in 0..3000 {
+            let mut m = z.clone();
+            for _ in 0..1 + rnd(4) {
+                let at = rnd(m.len());
+                m[at] = rnd(256) as u8;
+            }
+            std::fs::write(&p, &m).unwrap();
+            opened += open(&arg).is_ok() as usize;
+        }
+        assert!(opened > 1000, "{opened}");
         std::fs::remove_dir_all(&d).unwrap();
     }
 

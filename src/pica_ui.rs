@@ -1036,7 +1036,7 @@ impl App {
         if l.items.is_empty() {
             let h = self.h();
             if matches!(l.src, Source::Shelf(_)) {
-                let text = format!("这里还没有漫画。\n\n用 USB 连上电脑，在 Kindle 盘的根目录建一个 comics 文件夹，把 CBZ / ZIP 或者一话一个的图片文件夹拷进去；一个系列可以放在一个文件夹里。\n\n（{}）", shelf::root().display());
+                let text = format!("这里还没有漫画。\n\n用 USB 连上电脑，在 Kindle 盘的根目录建一个 comics 文件夹，把 CBZ / ZIP / EPUB 或者一话一个的图片文件夹拷进去；一个系列可以放在一个文件夹里。\n\n（{}）", shelf::root().display());
                 self.para(PAD, HEAD + 60, T_META, GRAY, &text, w - 2 * PAD, 12);
             } else if matches!(l.src, Source::Cached) {
                 self.para(PAD, HEAD + 60, T_META, GRAY, "还没有缓存。\n\n读过的页面和“下载全部”下好的漫画会出现在这里，可以看每本占多大，不要的删掉。", w - 2 * PAD, 8);
@@ -1486,7 +1486,13 @@ impl App {
                     shelf::Kind::Folder(n) => (format!("文件夹 · {n} 本"), shelf::first_book(&it.path).map(|p| format!("local:{}", p.display())).unwrap_or_default()),
                     shelf::Kind::Book(0) => ("打不开（没有图片，或者不是 ZIP）".to_string(), String::new()),
                     shelf::Kind::Book(n) => {
-                        let what = if it.path.is_dir() { "图片" } else { "CBZ" };
+                        let what = if it.path.is_dir() {
+                            "图片"
+                        } else if book::has_ext(&it.path.to_string_lossy(), &["epub"]) {
+                            "EPUB"
+                        } else {
+                            "CBZ"
+                        };
                         let at = it.progress(state).map(|(p, _)| format!(" · 读到 {p}")).unwrap_or_default();
                         (format!("{what} · {n} 页{at}"), format!("local:{}", it.arg()))
                     }
