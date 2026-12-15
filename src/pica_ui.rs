@@ -74,6 +74,8 @@ enum Act {
     /// symbol keys; the password shown or not; sign in.
     Login,
     LoginField(bool),
+    /// Today's 打卡.
+    Punch,
     Shift,
     Symbols,
     ShowPass,
@@ -376,7 +378,9 @@ struct App {
     covers: Covers,
     no_covers: bool,
     user: Option<String>,
-    profile_rx: Option<mpsc::Receiver<String>>,
+    /// Whether today's 打卡 is done (None: not known).
+    punched: Option<bool>,
+    profile_rx: Option<mpsc::Receiver<(String, Option<bool>)>>,
     d: Option<Display>,
     t: Option<TouchDevice>,
     since_flash: u32,
@@ -415,9 +419,9 @@ impl App {
             let c = pica_cli::client(dir, false);
             std::thread::spawn(move || {
                 let s = match c.map_err(pica::Error::Other).and_then(|c| c.profile()) {
-                    Ok(u) => user_line(&u),
-                    Err(pica::Error::Auth(_)) => "登录已过期".into(),
-                    Err(_) => "离线".into(),
+                    Ok(u) => (user_line(&u), u.get("isPunched").and_then(|p| p.as_bool())),
+                    Err(pica::Error::Auth(_)) => ("登录已过期".into(), None),
+                    Err(_) => ("离线".into(), None),
                 };
                 let _ = tx.send(s);
             });
@@ -438,6 +442,7 @@ impl App {
             hits: Vec::new(),
             slots: Vec::new(),
             user: (!api.logged_in()).then(|| "未登录".to_string()),
+            punched: None,
             api,
             covers: Covers::new(dir.join("cache").join("covers"), fetch.clone()),
             fetch,
@@ -648,7 +653,16 @@ impl App {
     fn render_home(&mut self) {
         let (w, h) = (self.w(), self.h());
         let user = self.user.clone().unwrap_or_default();
-        self.header("哔咔漫画", None, &user);
+        // Not checked in today: the account name says so, and a tap does it.
+        let punch = self.punched == Some(false);
+        let right = if punch { format!("{user} · 打卡") } else { user };
+        self.header("哔咔漫画", None, &right);
+        if punch {
+            let rw = self.fonts.width(T_META, &right).min(w / 3);
+            let r = Rect::new(w - PAD - rw - 20, 28, rw + 40, HEAD - 56);
+            ui::frame(&mut self.canvas, r, 2, GRAY);
+            self.hits.push((Rect::new(r.x, 0, w - r.x, HEAD - 4), Act::Punch));
+        }
         let bw = w - 2 * PAD;
         let mut y = HEAD + 40;
         if !self.api.logged_in() || self.user.as_deref() == Some("登录已过期") {
@@ -723,7 +737,7 @@ impl App {
     }
 
     fn settings_row_h(&self) -> usize {
-        ((self.h() - HEAD - FOOT - 20) / (ITEMS.len() + pica_cli::NET_ITEMS.len())).min(130)
+        ((self.h() - HEAD - FOOT - 20) / (ITEMS.len() + pica_cli::NET_ITEMS.len() + 1)).min(130)
     }
 
     /// One row per setting: name on the left, current choice on the right; a tap moves on to
@@ -762,6 +776,17 @@ impl App {
             self.hits.push((r, Act::Net(i)));
             y += rh;
         }
+        // The account: log in again, or as someone else.
+        let r = Rect::new(PAD, y, w - 2 * PAD, rh);
+        let ty = r.y + (rh - self.line_h(T_BTN)) / 2 + 4;
+        self.text(r.x + 8, ty, T_BTN, BLACK, "账号", 330);
+        let v = match self.user.as_deref() {
+            Some(u) if self.api.logged_in() && !u.is_empty() => format!("{u} · 换个账号"),
+            _ => "登录".to_string(),
+        };
+        let vw = self.fonts.width(T_BTN, &v).min(r.w - 360);
+        self.text(r.x + r.w - 8 - vw, ty, T_BTN, GRAY, &v, vw);
+        self.hits.push((r, Act::Login));
         let fy = h - FOOT;
         ui::fill(&mut self.canvas, Rect::new(0, fy, w, 3), BLACK);
         let bw = 300;
@@ -1514,7 +1539,9 @@ impl App {
         self.api = pica_cli::client(&self.dir, false)?;
         self.fetch = Arc::new(Images(pica_cli::client(&self.dir, false)?));
         self.profile_rx = None;
-        self.user = Some(self.api.profile().map(|u| user_line(&u)).unwrap_or_else(|_| "已登录".into()));
+        let u = self.api.profile().ok();
+        self.user = Some(u.as_ref().map(user_line).unwrap_or_else(|| "已登录".into()));
+        self.punched = u.and_then(|u| u.get("isPunched").and_then(|p| p.as_bool()));
         println!("login ok, token for {} days", pica::token_expires_in(&token).unwrap_or(0) / 86_400);
         self.stack.pop();
         if matches!(self.stack.last(), Some(View::Message(m)) if m == LOGIN_HINT) {
@@ -2090,6 +2117,14 @@ impl App {
             }
             Act::LoginField(_) | Act::Shift | Act::Symbols | Act::ShowPass => Ok(Flow::Redraw(false)),
             Act::DoLogin => self.do_login(),
+            Act::Punch => {
+                self.busy("正在打卡…");
+                let r = self.api()?.punch_in().map_err(err)?;
+                // "ok", or "fail" when it was done already (on another device, say).
+                println!("punch in: {}", r.pointer("/res/status").and_then(|s| s.as_str()).unwrap_or("?"));
+                self.punched = Some(true);
+                Ok(Flow::Redraw(false))
+            }
             Act::Key(_) | Act::Backspace | Act::ClearText | Act::Pick(_) | Act::CandPage(_) | Act::ToggleCn => {
                 // The candidates' screenfuls, for space (the first on screen) and ›.
                 let pages = match self.stack.last() {
@@ -2483,9 +2518,9 @@ impl App {
                 }
                 _ => None,
             };
-            if let Some(u) = profile {
+            if let Some((u, p)) = profile {
                 self.profile_rx = None;
-                self.user = Some(u);
+                (self.user, self.punched) = (Some(u), p);
                 if matches!(self.stack.last(), Some(View::Home)) {
                     self.render();
                     self.present(false)?;
@@ -2622,7 +2657,9 @@ pub fn shot(dir: &Path, args: &[String]) -> Result<(), String> {
     let mut app = App::new(dir, None, None, crate::parse(&[])?)?;
     app.no_covers = args.iter().any(|a| a == "--no-covers");
     if let Some(rx) = app.profile_rx.take() {
-        app.user = rx.recv_timeout(Duration::from_secs(20)).ok();
+        if let Ok((u, p)) = rx.recv_timeout(Duration::from_secs(20)) {
+            (app.user, app.punched) = (Some(u), p);
+        }
     }
     let a = match view.as_str() {
         "home" => None,
@@ -2642,6 +2679,7 @@ pub fn shot(dir: &Path, args: &[String]) -> Result<(), String> {
             app.stack.push(View::Message(LOGIN_HINT.into()));
             None
         }
+        "login" => Some(Act::Login),
         v => {
             if let Some(name) = v.strip_prefix("cat:") {
                 Some(Act::Cat(name.into()))
@@ -2764,7 +2802,21 @@ mod tests {
         assert_eq!((a.stack.len(), a.user.as_deref()), (1, Some("tester  Lv.3")));
         assert!(a.api.logged_in());
         a.render();
+        check_hits(&a);
         assert!(!a.hits.iter().any(|(_, x)| *x == Act::Login));
+        // Not checked in today: 打卡 is in the header until it is done.
+        assert_eq!(a.punched, Some(false));
+        assert!(a.hits.iter().any(|(_, x)| *x == Act::Punch));
+        a.act(Act::Punch).unwrap();
+        a.render();
+        assert_eq!(a.punched, Some(true));
+        assert!(!a.hits.iter().any(|(_, x)| *x == Act::Punch));
+        // Settings: the account, and logging in as someone else.
+        a.act(Act::Settings).unwrap();
+        a.render();
+        check_hits(&a);
+        assert!(a.hits.iter().any(|(_, x)| *x == Act::Login));
+        a.act(Act::Back).unwrap();
         // Nothing else was written: the password is in no file.
         let files: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
         for name in &files {

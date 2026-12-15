@@ -1029,7 +1029,9 @@ pub(crate) mod tests {
                         } else if path.starts_with("comics/aaaaaaaaaaaaaaaaaaaaaaaa/eps") {
                             j(serde_json::json!({ "code": 200, "message": "success", "data": { "eps": { "docs": [{ "title": "Two", "order": 2 }, { "title": "One", "order": 1 }], "total": 2, "limit": 40, "page": 1, "pages": 1 } } }))
                         } else if path == "users/profile" {
-                            j(serde_json::json!({ "code": 200, "message": "success", "data": { "user": { "name": "tester", "level": 3 } } }))
+                            j(serde_json::json!({ "code": 200, "message": "success", "data": { "user": { "name": "tester", "level": 3, "isPunched": false } } }))
+                        } else if path == "users/punch-in" {
+                            j(serde_json::json!({ "code": 200, "message": "success", "data": { "res": { "status": "ok" } } }))
                         } else {
                             (404, "application/json", br#"{"code":404,"message":"not found"}"#.to_vec())
                         }

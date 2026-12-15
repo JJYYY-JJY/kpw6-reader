@@ -17,7 +17,8 @@ Kindle Paperwhite 6（Bellatrix4 / MTK HWTCON）上的独立漫画阅读引擎�
 接口和签名与 [picacg-qt](https://github.com/tonquer/picacg-qt) 一致。
 
 1. 登录：打开哔咔后在主页点“登录”，用屏幕键盘输邮箱和密码（“符号”键切到符号，⇧ 下一个字母大写，
-   “显示”看输入的密码）；令牌过期了，主页和出错的提示里也有“登录”。也可以在电脑上登录：
+   “显示”看输入的密码）；令牌过期了，主页和出错的提示里也有“登录”，换账号在设置的“账号”一行。
+   主页右上角是账号名，今天还没打卡时后面有“打卡”，点一下就打。也可以在电脑上登录：
    `ssh -t kindle /mnt/us/kpw6/kpw6 pica login`。
    两种都不保存密码、不把它写进日志，只保存令牌（`/mnt/us/kpw6/pica/token`，`pica logout` 删除）。
 2. 把 `dist/PicACG.sh` 放进 `/mnt/us/documents/`，图书馆里会出现“哔咔漫画”（需要 KMC 的脚本入口，

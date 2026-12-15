@@ -786,6 +786,16 @@ def main():
             # The token stops working: the hint offers 登录. On the sign-in screen, keys go to the
             # field tapped, and the log has only lengths. Nothing is sent (返回, not 登录).
             server = f"http://{a.host}:{a.port}"
+            # 打卡 from the home screen's header (the fake account has not checked in today).
+            app.tap_act("Punch", "home")
+            app.wait(r"^punch in: ok$")
+            if "Punch" in app.hits():
+                raise Fail("打卡 still offered after it was done")
+            # Settings: the account row leads to the sign-in screen.
+            app.tap_act("Settings", "settings")
+            app.tap_act("Login", "login")
+            app.tap_act("Back", "settings")
+            app.tap_act("Back", "home")
             urllib.request.urlopen(f"{server}/__auth?ok=0", timeout=5).read()
             at = app.mark()
             try:
