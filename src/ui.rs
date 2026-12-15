@@ -128,6 +128,11 @@ pub struct Fonts {
     cache: RefCell<HashMap<(usize, u16, u32), Rc<Glyph>>>,
 }
 
+/// Punctuation a line may not start with (closing marks, stops, small kana-like marks) and may
+/// not end with (opening marks).
+const NO_START: &str = "，。、；：！？）」』”’》〉】〕｝…—～·%,.;:!?)]}";
+const NO_END: &str = "（「『“‘《〈【〔｛([{";
+
 impl Fonts {
     pub fn load() -> Result<Self, String> {
         let list: Vec<String> = match std::env::var("KPW6_FONTS") {
@@ -239,7 +244,8 @@ impl Fonts {
     }
 
     /// Break `s` into at most `max_lines` lines of at most `max_w` pixels (anywhere: CJK has no
-    /// spaces; Latin words are kept whole when they fit). An overflowing last line ends in "…".
+    /// spaces; Latin words are kept whole when they fit; no line starts with closing punctuation
+    /// or ends with opening punctuation). An overflowing last line ends in "…".
     pub fn wrap(&self, size: f32, s: &str, max_w: usize, max_lines: usize) -> Vec<String> {
         let max_w = max_w as f32;
         let mut lines: Vec<String> = Vec::new();
@@ -255,24 +261,39 @@ impl Fonts {
             }
             let a = self.glyph(c, size).advance;
             if w + a > max_w && !cur.is_empty() {
-                // Move a partial Latin word to the next line when it fits there.
-                if c.is_ascii_alphanumeric() {
+                // Move a partial Latin word (and the punctuation after it) to the next line when
+                // it fits there.
+                let mut carry = String::new();
+                if c.is_ascii_alphanumeric() || ",.;:!?)]}'\"%".contains(c) {
                     if let Some(sp) = cur.rfind(' ') {
-                        let tail: String = cur[sp + 1..].to_string();
-                        if !tail.is_empty() && self.width(size, &tail) as f32 + a <= max_w * 0.6 {
+                        let tail = &cur[sp + 1..];
+                        if !tail.is_empty() && self.width(size, tail) as f32 + a <= max_w * 0.6 {
+                            carry = tail.to_string();
                             cur.truncate(sp);
-                            lines.push(std::mem::take(&mut cur));
-                            w = self.width(size, &tail) as f32;
-                            cur = tail;
-                            continue;
                         }
                     }
                 }
+                // CJK: carry a character or two over rather than start the next line with "，"
+                // or end this one with "（" (never the whole line; not on the last line, which
+                // is cut short anyway).
+                if carry.is_empty() && lines.len() + 1 < max_lines {
+                    let mut first = c;
+                    while carry.chars().count() < 3 && cur.chars().count() > 1 {
+                        let last = cur.chars().last().unwrap();
+                        if !(NO_START.contains(first) || NO_END.contains(last)) {
+                            break;
+                        }
+                        cur.pop();
+                        carry.insert(0, last);
+                        first = last;
+                    }
+                }
                 lines.push(std::mem::take(&mut cur));
-                w = 0.0;
                 if lines.len() == max_lines {
                     break;
                 }
+                w = self.width(size, &carry) as f32;
+                cur = carry;
                 continue;
             }
             cur.push(c);
@@ -344,6 +365,16 @@ mod tests {
         let w = f.width(s, "hello world");
         let l = f.wrap(s, "hello world", w - 5, 2);
         assert_eq!(l, vec!["hello".to_string(), "world".to_string()]);
+        // Line-breaking rules: no "，" or "」" starting a line, no "（" ending one.
+        let three = one * 3 + 2;
+        assert_eq!(f.wrap(s, "一二三，四五", three, 5), ["一二", "三，四", "五"]);
+        assert_eq!(f.wrap(s, "一二（三四", three, 5), ["一二", "（三四"]);
+        assert_eq!(f.wrap(s, "一二。」三", three, 5), ["一", "二。」", "三"]);
+        assert_eq!(f.wrap(s, "一二三四五六", three, 5), ["一二三", "四五六"], "plain text as before");
+        // Never more lines than asked for, Latin words moved or not.
+        let word = f.width(s, "aaaa ");
+        let l = f.wrap(s, "aaa bbb ccc ddd eee fff", word, 2);
+        assert!(l.len() == 2 && l[1].ends_with('…'), "{l:?}");
         let mut g = Gray::new(200, 60, WHITE);
         let drawn = f.draw(&mut g, 4, 4, s, BLACK, "漫画", Rect::new(0, 0, 200, 60));
         assert!(drawn >= 2 * one - 1);
