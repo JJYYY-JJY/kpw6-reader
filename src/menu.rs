@@ -1,7 +1,7 @@
 //! The reading menu: a tap in the middle of a page lays a top bar and a bottom panel over it
 //! with where you are (chapter, page n of N), a progress bar to jump anywhere in the chapter,
-//! previous/next chapter (when the caller has chapters) and the front light. A tap on the page
-//! area between them closes the menu.
+//! previous/next chapter and a list of all of them (when the caller has chapters) and the front
+//! light. A tap on the page area between them closes the menu.
 
 use std::time::{Duration, Instant};
 
@@ -22,8 +22,9 @@ pub struct Info<'a> {
     /// Current file (0-based) and how many there are.
     pub page: usize,
     pub pages: usize,
-    pub prev_chapter: bool,
-    pub next_chapter: bool,
+    /// The chapters (or a folder's books) and which one this is; empty: none.
+    pub chapters: &'a [String],
+    pub current: usize,
     /// Manga order: page 1 sits at the right end of the progress bar.
     pub rtl: bool,
 }
@@ -37,6 +38,17 @@ pub enum Out {
     Quit,
     /// The previous (false) or next (true) chapter.
     Chapter(bool),
+    /// Chapter i of `Info::chapters`, picked from the list.
+    Goto(usize),
+}
+
+impl Info<'_> {
+    fn prev_chapter(&self) -> bool {
+        self.current > 0 && self.current < self.chapters.len()
+    }
+    fn next_chapter(&self) -> bool {
+        self.current + 1 < self.chapters.len()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,6 +58,8 @@ enum Hit {
     Chapter(bool),
     Light(i32),
     Close,
+    /// The chapter list.
+    Toc,
 }
 
 /// Front light level 0..=max through powerd (None off a Kindle).
@@ -102,9 +116,19 @@ fn draw(f: &Fonts, page: &Gray, info: &Info, shown: usize, light: Option<(i32, i
     centered(f, &mut g, back, T_BIG, BLACK, "返回");
     hits.push((back, Hit::Quit));
     ui::fill(&mut g, Rect::new(230, 30, 2, TOP - 64), LIGHT);
-    let pg = format!("{} / {}", shown + 1, info.pages);
-    let pw = f.width(T_SMALL, &pg);
-    f.draw(&mut g, w - PAD - pw, (TOP - 46) / 2, T_SMALL, GRAY, &pg, Rect::new(0, 0, w, TOP));
+    // Right: the chapter list when there are chapters, else the page number.
+    let pw = if info.chapters.len() > 1 {
+        let r = Rect::new(w - 230, 0, 230, TOP - 4);
+        ui::fill(&mut g, Rect::new(w - 232, 30, 2, TOP - 64), LIGHT);
+        centered(f, &mut g, r, T_BIG, BLACK, "目录");
+        hits.push((r, Hit::Toc));
+        230 - PAD
+    } else {
+        let pg = format!("{} / {}", shown + 1, info.pages);
+        let pw = f.width(T_SMALL, &pg);
+        f.draw(&mut g, w - PAD - pw, (TOP - 46) / 2, T_SMALL, GRAY, &pg, Rect::new(0, 0, w, TOP));
+        pw
+    };
     let tw = w - 260 - pw - PAD - 30;
     let title = f.fit(T_BIG, info.title, tw);
     f.draw(&mut g, 260, (TOP - 64) / 2, T_BIG, BLACK, &title, Rect::new(260, 0, tw, TOP));
@@ -127,11 +151,11 @@ fn draw(f: &Fonts, page: &Gray, info: &Info, shown: usize, light: Option<(i32, i
     let bw = (w - 2 * PAD - 4 * 20) / 5;
     let light_label = light.map_or("—".to_string(), |(v, m)| if v == 0 { "灯 关".into() } else { format!("灯 {v}/{m}") });
     let buttons: [(&str, Option<Hit>); 5] = [
-        ("上一话", info.prev_chapter.then_some(Hit::Chapter(false))),
+        ("上一话", info.prev_chapter().then_some(Hit::Chapter(false))),
         ("暗", light.filter(|l| l.0 > 0).map(|_| Hit::Light(-1))),
         (&light_label, None),
         ("亮", light.filter(|l| l.0 < l.1).map(|_| Hit::Light(1))),
-        ("下一话", info.next_chapter.then_some(Hit::Chapter(true))),
+        ("下一话", info.next_chapter().then_some(Hit::Chapter(true))),
     ];
     for (i, (label, hit)) in buttons.into_iter().enumerate() {
         let r = Rect::new(PAD + i * (bw + 20), by, bw, 150);
@@ -146,6 +170,110 @@ fn draw(f: &Fonts, page: &Gray, info: &Info, shown: usize, light: Option<(i32, i
     }
     hits.push((Rect::new(0, TOP, w, py - TOP), Hit::Close));
     (g, hits)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TocHit {
+    Close,
+    Screen(bool),
+    Pick(usize),
+}
+
+const TOC_COLS: usize = 2;
+const TOC_ROW: usize = 124;
+const TOC_FOOT: usize = 150;
+
+fn toc_per_screen(h: usize) -> usize {
+    TOC_COLS * ((h - TOP - 30 - TOC_FOOT) / TOC_ROW).max(1)
+}
+
+/// The chapter list, a screen at a time: the current one dark, a tap picks one.
+fn draw_toc(f: &Fonts, w: usize, h: usize, info: &Info, screen: usize) -> (Gray, Vec<(Rect, TocHit)>) {
+    let mut g = Gray::new(w, h, WHITE);
+    let mut hits = Vec::new();
+    let per = toc_per_screen(h);
+    let screens = info.chapters.len().div_ceil(per).max(1);
+    f.draw(&mut g, PAD, (TOP - 64) / 2, T_BIG, BLACK, &format!("目录（共 {} 话）", info.chapters.len()), Rect::new(0, 0, w - 240, TOP));
+    let close = Rect::new(w - 230, 0, 230, TOP - 4);
+    ui::fill(&mut g, Rect::new(w - 232, 30, 2, TOP - 64), LIGHT);
+    centered(f, &mut g, close, T_BIG, BLACK, "关闭");
+    hits.push((close, TocHit::Close));
+    ui::fill(&mut g, Rect::new(0, TOP - 4, w, 4), BLACK);
+    let cw = (w - 2 * PAD - (TOC_COLS - 1) * 20) / TOC_COLS;
+    for (k, label) in info.chapters.iter().enumerate().skip(screen * per).take(per) {
+        let j = k - screen * per;
+        // Down the first column, then the second: the list reads like a book's contents.
+        let rows = per / TOC_COLS;
+        let r = Rect::new(PAD + (j / rows) * (cw + 20), TOP + 30 + (j % rows) * TOC_ROW, cw, TOC_ROW - 20);
+        if k == info.current {
+            ui::fill(&mut g, r, BLACK);
+            centered(f, &mut g, r, T_SMALL, WHITE, label);
+        } else {
+            ui::frame(&mut g, r, 3, BLACK);
+            centered(f, &mut g, r, T_SMALL, BLACK, label);
+        }
+        hits.push((r, TocHit::Pick(k)));
+    }
+    let fy = h - TOC_FOOT;
+    ui::fill(&mut g, Rect::new(0, fy, w, 3), BLACK);
+    let third = w / 3;
+    for (fwd, x, label, on) in [(false, 0, "上一页", screen > 0), (true, w - third, "下一页", screen + 1 < screens)] {
+        let r = Rect::new(x, fy + 3, third, TOC_FOOT - 3);
+        centered(f, &mut g, r, T_BIG, if on { BLACK } else { LIGHT }, label);
+        if on {
+            hits.push((r, TocHit::Screen(fwd)));
+        }
+    }
+    centered(f, &mut g, Rect::new(third, fy + 3, third, TOC_FOOT - 3), T_SMALL, GRAY, &format!("{} / {screens}", screen + 1));
+    (g, hits)
+}
+
+/// The chapter list until one is picked (Some) or it is closed (None).
+fn toc(d: &mut Display, t: &mut TouchDevice, f: &Fonts, info: &Info, last_input: &mut Instant, idle: Duration) -> Result<Option<usize>, String> {
+    let per = toc_per_screen(d.h());
+    let mut screen = info.current / per;
+    let (g, mut hits) = draw_toc(f, d.w(), d.h(), info, screen);
+    show(d, &g, false)?;
+    println!("menu toc {}/{}", screen + 1, info.chapters.len().div_ceil(per));
+    if std::env::var_os("KPW6_TAP_FIFO").is_some() {
+        for (r, h) in &hits {
+            println!("toc-hit {h:?} {} {} {} {}", r.x, r.y, r.w, r.h);
+        }
+    }
+    let mut down: Option<Option<TocHit>> = None;
+    while last_input.elapsed() < idle {
+        for ev in t.poll(Duration::from_millis(250)).map_err(|e| e.to_string())? {
+            let (x, y) = crate::map_touch(t, d, &ev);
+            let at = hits.iter().find(|(r, _)| r.contains(x, y)).map(|(_, h)| *h);
+            match ev.phase {
+                Phase::Down => down = Some(at),
+                Phase::Move => {}
+                Phase::Up => {
+                    let Some(first) = down.take() else { continue };
+                    if first != at || at.is_none() || !crate::accept_tap(last_input) {
+                        continue;
+                    }
+                    match at.unwrap() {
+                        TocHit::Close => return Ok(None),
+                        TocHit::Pick(k) => return Ok(Some(k)),
+                        TocHit::Screen(fwd) => {
+                            screen = if fwd { screen + 1 } else { screen.saturating_sub(1) };
+                            let (g, h) = draw_toc(f, d.w(), d.h(), info, screen);
+                            hits = h;
+                            show(d, &g, false)?;
+                            println!("menu toc {}/{}", screen + 1, info.chapters.len().div_ceil(per));
+                            if std::env::var_os("KPW6_TAP_FIFO").is_some() {
+                                for (r, h) in &hits {
+                                    println!("toc-hit {h:?} {} {} {} {}", r.x, r.y, r.w, r.h);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// Under test (synthetic taps), say where the buttons are, like pica ui's screens.
@@ -203,6 +331,17 @@ pub fn run(d: &mut Display, t: &mut TouchDevice, f: &Fonts, info: &Info, last_in
                         Some(Hit::Quit) if at == first => return Ok(Out::Quit),
                         Some(Hit::Close) if at == first => return Ok(Out::Close),
                         Some(Hit::Chapter(n)) if at == first => return Ok(Out::Chapter(n)),
+                        Some(Hit::Toc) if at == first => match toc(d, t, f, info, last_input, idle)? {
+                            Some(k) if k == info.current => return Ok(Out::Close),
+                            Some(k) => return Ok(Out::Goto(k)),
+                            None => {
+                                let (g, h) = draw(f, page, info, shown, lt);
+                                hits = h;
+                                show(d, &g, false)?;
+                                println!("menu page {}/{} light {lt:?}", info.page + 1, info.pages);
+                                print_hits(&hits);
+                            }
+                        },
                         Some(Hit::Bar) => {
                             let p = page_at(x, bar, info);
                             return Ok(if p == info.page { Out::Close } else { Out::Jump(p) });
@@ -238,14 +377,14 @@ mod tests {
     fn bar_maps_both_ways_in_both_directions() {
         let bar = bar_rect(1272, 1696);
         for rtl in [false, true] {
-            let info = Info { title: "t", page: 0, pages: 37, prev_chapter: false, next_chapter: true, rtl };
+            let info = Info { title: "t", page: 0, pages: 37, chapters: &[], current: 0, rtl };
             for p in 0..37 {
                 assert_eq!(page_at(x_of(p, bar, &info), bar, &info), p);
             }
             let left = page_at(0, bar, &info);
             assert_eq!(left, if rtl { 36 } else { 0 });
         }
-        let one = Info { title: "t", page: 0, pages: 1, prev_chapter: false, next_chapter: false, rtl: true };
+        let one = Info { title: "t", page: 0, pages: 1, chapters: &[], current: 0, rtl: true };
         assert_eq!(page_at(700, bar, &one), 0);
     }
 
@@ -253,15 +392,32 @@ mod tests {
     fn menu_draws_inside_the_page() {
         let Ok(f) = Fonts::load() else { return };
         let page = Gray::new(1272, 1696, 0x88);
-        let info = Info { title: "第 3 话 · 一个很长很长很长很长很长很长很长很长很长很长的标题", page: 5, pages: 20, prev_chapter: true, next_chapter: false, rtl: true };
+        let chapters: Vec<String> = (1..=45).map(|i| format!("第 {i} 话 · 标题")).collect();
+        let info = Info { title: "第 3 话 · 一个很长很长很长很长很长很长很长很长很长很长的标题", page: 5, pages: 20, chapters: &chapters[..3], current: 2, rtl: true };
         let (g, hits) = draw(&f, &page, &info, 5, Some((0, 24)));
         assert_eq!((g.w, g.h), (1272, 1696));
         for (r, _) in &hits {
             assert!(r.x + r.w <= 1272 && r.y + r.h <= 1696, "{r:?}");
         }
         let has = |h: Hit| hits.iter().any(|(_, x)| *x == h);
-        assert!(has(Hit::Chapter(false)) && !has(Hit::Chapter(true)) && has(Hit::Light(1)) && !has(Hit::Light(-1)));
+        assert!(has(Hit::Chapter(false)) && !has(Hit::Chapter(true)) && has(Hit::Light(1)) && !has(Hit::Light(-1)) && has(Hit::Toc));
         // The page shows between the bars.
         assert_eq!(g.px[800 * 1272 + 600], 0x88);
+        // The list: every chapter on exactly one screen, inside it, the current one included.
+        let info = Info { chapters: &chapters, current: 30, ..info };
+        let per = toc_per_screen(1696);
+        let screens = chapters.len().div_ceil(per);
+        let mut seen = vec![0; chapters.len()];
+        for screen in 0..screens {
+            let (_, hits) = draw_toc(&f, 1272, 1696, &info, screen);
+            for (r, h) in &hits {
+                assert!(r.x + r.w <= 1272 && r.y + r.h <= 1696 - TOC_FOOT || !matches!(h, TocHit::Pick(_)), "{r:?}");
+                if let TocHit::Pick(k) = h {
+                    seen[*k] += 1;
+                }
+            }
+            assert_eq!(hits.iter().any(|(_, h)| *h == TocHit::Screen(true)), screen + 1 < screens);
+        }
+        assert!(seen.iter().all(|&n| n == 1), "{seen:?}");
     }
 }

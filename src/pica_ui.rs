@@ -937,15 +937,17 @@ impl App {
             o.from_start = from_start;
             let bm = crate::Bookmark::new(&o, Some(self.state.as_str()));
             println!("reading local {} ({} files)", b.name, o.pages.len());
-            let ctx = crate::ReadCtx { stop_at_end: i + 1 < books.len(), title: &b.name, prev_chapter: i > 0, next_chapter: i + 1 < books.len() };
+            let names: Vec<String> = books.iter().map(|b| b.name.clone()).collect();
+            let ctx = crate::ReadCtx { stop_at_end: i + 1 < books.len(), title: &b.name, chapters: &names, current: i };
             match crate::flip_loop(d, t, &o, &bm, &ctx)? {
                 Outcome::Quit => return Ok(Flow::Redraw(true)),
                 Outcome::Idle => return Ok(Flow::Exit),
-                Outcome::End | Outcome::Chapter(true) if i + 1 < books.len() => i += 1,
-                Outcome::Chapter(false) if i > 0 => i -= 1,
+                Outcome::End | Outcome::Chapter(true) if i + 1 < books.len() => (i, from_start) = (i + 1, true),
+                Outcome::Chapter(false) if i > 0 => (i, from_start) = (i - 1, true),
+                // Picked from the list: where it was left, like opening it from the shelf.
+                Outcome::Goto(k) if k < books.len() => (i, from_start) = (k, false),
                 _ => return Ok(Flow::Redraw(true)),
             }
-            from_start = true;
         }
     }
 
@@ -1177,12 +1179,12 @@ impl App {
 
     /// Read from chapter `order` of the comic on top; at the end of a chapter go on to the next.
     fn read(&mut self, order: u64) -> Result<Flow, String> {
-        let (comic, orders) = match self.stack.last() {
-            Some(View::Comic(v)) => (v.comic.clone(), v.eps.iter().map(|e| e.order).collect::<Vec<_>>()),
+        let (comic, orders, labels) = match self.stack.last() {
+            Some(View::Comic(v)) => (v.comic.clone(), v.eps.iter().map(|e| e.order).collect::<Vec<_>>(), v.eps.iter().map(ep_label).collect::<Vec<_>>()),
             _ => return Err("没有打开漫画".into()),
         };
         let (Some(mut d), Some(mut t)) = (self.d.take(), self.t.take()) else { return Err("没有屏幕（shot 模式不能阅读）".into()) };
-        let r = self.read_loop(&mut d, &mut t, &comic, &orders, order);
+        let r = self.read_loop(&mut d, &mut t, &comic, &orders, &labels, order);
         self.d = Some(d);
         self.t = Some(t);
         self.since_flash = 99;
@@ -1193,7 +1195,7 @@ impl App {
         r
     }
 
-    fn read_loop(&mut self, d: &mut Display, t: &mut TouchDevice, comic: &Comic, orders: &[u64], mut order: u64) -> Result<Flow, String> {
+    fn read_loop(&mut self, d: &mut Display, t: &mut TouchDevice, comic: &Comic, orders: &[u64], labels: &[String], mut order: u64) -> Result<Flow, String> {
         let id = &comic.id;
         let mut from_start = false;
         loop {
@@ -1212,8 +1214,8 @@ impl App {
             let ctx = crate::ReadCtx {
                 stop_at_end: true,
                 title: &format!("{} · {}", if title.trim().is_empty() { format!("第 {order} 话") } else { title.trim().to_string() }, comic.title),
-                prev_chapter: orders.iter().any(|&n| n < order),
-                next_chapter: orders.iter().any(|&n| n > order),
+                chapters: labels,
+                current: orders.iter().position(|&n| n == order).unwrap_or(0),
             };
             let out = crate::flip_loop(d, t, &o, &bm, &ctx);
             stop.store(true, Ordering::Relaxed);
@@ -1231,6 +1233,14 @@ impl App {
                     Some(&n) => {
                         order = n;
                         from_start = true;
+                    }
+                    None => return Ok(Flow::Redraw(true)),
+                },
+                // Picked from the list: where it was left, like opening it from the comic screen.
+                Outcome::Goto(i) => match orders.get(i) {
+                    Some(&n) => {
+                        order = n;
+                        from_start = false;
                     }
                     None => return Ok(Flow::Redraw(true)),
                 },

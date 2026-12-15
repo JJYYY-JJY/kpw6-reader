@@ -768,7 +768,7 @@ fn cmd_flip(o: &Opts) -> Result<(), String> {
     // Only on the Kindle by default: never drop state files into a host's /mnt/us.
     let bm = Bookmark::new(o, Path::new("/mnt/us/kpw6").is_dir().then_some(DEFAULT_STATE));
     let title = o.files.iter().map(|f| Path::new(f).file_name().map_or(f.clone(), |n| n.to_string_lossy().into_owned())).collect::<Vec<_>>().join(", ");
-    flip_loop(&mut d, &mut t, o, &bm, &ReadCtx { stop_at_end: false, title: &title, prev_chapter: false, next_chapter: false })?;
+    flip_loop(&mut d, &mut t, o, &bm, &ReadCtx { stop_at_end: false, title: &title, chapters: &[], current: 0 })?;
     Ok(())
 }
 
@@ -777,9 +777,10 @@ struct ReadCtx<'a> {
     /// A forward turn on the last page ends the loop (Outcome::End) instead of doing nothing.
     stop_at_end: bool,
     title: &'a str,
-    /// Offer previous / next chapter in the menu (Outcome::Chapter).
-    prev_chapter: bool,
-    next_chapter: bool,
+    /// The chapters (or books of a folder) around this one, for the menu's previous / next
+    /// (Outcome::Chapter) and its list (Outcome::Goto); `current` is this one's index.
+    chapters: &'a [String],
+    current: usize,
 }
 
 /// Why `flip_loop` returned.
@@ -793,6 +794,8 @@ enum Outcome {
     End,
     /// Previous (false) or next (true) chapter, chosen in the menu.
     Chapter(bool),
+    /// A chapter picked from the menu's list (index into `ReadCtx::chapters`).
+    Goto(usize),
 }
 
 /// The reader on an open screen and touchscreen. A forward turn on the last page returns
@@ -845,13 +848,14 @@ fn flip_loop(d: &mut Display, t: &mut TouchDevice, o: &Opts, bm: &Bookmark, ctx:
                     title: ctx.title,
                     page: cur.0,
                     pages: o.pages.len(),
-                    prev_chapter: ctx.prev_chapter,
-                    next_chapter: ctx.next_chapter,
+                    chapters: ctx.chapters,
+                    current: ctx.current,
                     rtl: !o.ltr,
                 };
                 match menu::run(d, t, f, &info, &mut last_input, idle)? {
                     menu::Out::Quit => return Ok(Outcome::Quit),
                     menu::Out::Chapter(next) => return Ok(Outcome::Chapter(next)),
+                    menu::Out::Goto(i) => return Ok(Outcome::Goto(i)),
                     menu::Out::Close => {
                         r.show(d, cur, heading, false)?;
                     }

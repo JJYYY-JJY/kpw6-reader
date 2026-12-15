@@ -110,6 +110,18 @@ class App:
         last = text.rfind("menu-hit Quit ")
         return {m.group(1): tuple(map(int, m.group(2, 3, 4, 5))) for m in re.finditer(r"^menu-hit (.+) (\d+) (\d+) (\d+) (\d+)$", text[last:], re.M)}
 
+    def toc_hits(self):
+        text = self.log()
+        last = text.rfind("menu toc ")
+        return {m.group(1): tuple(map(int, m.group(2, 3, 4, 5))) for m in re.finditer(r"^toc-hit (.+) (\d+) (\d+) (\d+) (\d+)$", text[last:], re.M)}
+
+    def tap_toc(self, name):
+        h = self.toc_hits()
+        if name not in h:
+            raise Fail(f"no {name} in the chapter list; have {sorted(h)}")
+        x, y, w, hh = h[name]
+        self.tap(x + w // 2, y + hh // 2)
+
     def tap_menu(self, name):
         h = self.menu_hits()
         if name not in h:
@@ -315,10 +327,29 @@ def main():
                 at = app.mark()
                 app.tap_menu("Light(-1)")
                 app.wait(r"^light (\d+) -> ", after=at)
+            # The chapter list: the second screen, then a chapter from it.
+            at = app.mark()
+            app.tap_menu("Toc")
+            _, pos = app.wait(r"^menu toc 1/(\d+)$", after=at)
+            time.sleep(0.3)
+            app.shot("toc")
+            at = app.mark()
+            app.tap_toc("Screen(true)")
+            app.wait(r"^menu toc 2/", after=at)
+            time.sleep(0.3)
+            picks = sorted((int(k[5:-1]) for k in app.toc_hits() if k.startswith("Pick(")))
+            at = app.mark()
+            app.tap_toc(f"Pick({picks[0]})")
+            _, pos = app.wait(rf"^reading c0\S+ chapter {picks[0] + 1} ", after=at)
+            app.wait(r"^page 1/12 ", after=pos)
+            last_chapter[0] = picks[0] + 1
             # Back from the menu leaves the reader.
+            app.open_menu()
             at = app.mark()
             app.tap_menu("Quit")
             app.wait(r"^screen comic$", after=at)
+
+        last_chapter = [2]  # the chapter read last (the list step changes it)
 
         def resume():
             app.tap_act("Back", "list")
@@ -328,7 +359,7 @@ def main():
             app.shot("home-continue")
             at = app.mark()
             app.tap_act("Continue")
-            app.wait(r"^reading c0\S+ chapter 2 ", after=at)
+            app.wait(rf"^reading c0\S+ chapter {last_chapter[0]} ", after=at)
             app.wait(r"^resuming at file", after=at)
             at = app.mark()
             app.tap(W // 2, 40)
