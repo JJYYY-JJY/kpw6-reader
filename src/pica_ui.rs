@@ -19,7 +19,8 @@ use crate::img::decode::{decode_gray_with, WebpDecoder};
 use crate::img::pipeline::{self, Filter, Gray};
 use crate::pica::{self, Client, Comic, Ep, Listing};
 use crate::pica_cli::{self, DlStatus, Download, Images};
-use crate::settings::{Settings, ITEMS};
+use crate::settings::{self, Settings, ITEMS};
+use crate::calib;
 use crate::shelf;
 use crate::ui::{self, Fonts, Rect, BLACK, GRAY, LIGHT, WHITE};
 use crate::{Opts, Outcome};
@@ -65,6 +66,8 @@ enum Act {
     Tag(String),
     /// The local shelf (comics copied onto the Kindle).
     Shelf,
+    /// The gray-scale test page.
+    Calib,
 }
 
 #[derive(Clone, Debug)]
@@ -109,6 +112,7 @@ enum View {
     Cats { names: Vec<String>, screen: usize },
     Comic(ComicView),
     Settings,
+    Calib,
     Message(String),
 }
 
@@ -490,6 +494,7 @@ impl App {
             View::Cats { names, screen } => self.render_cats(names, *screen),
             View::Comic(c) => self.render_comic(c),
             View::Settings => self.render_settings(),
+            View::Calib => self.render_calib(),
             View::Message(m) => {
                 self.header("提示", Some("返回"), "");
                 let w = self.w();
@@ -584,7 +589,84 @@ impl App {
         }
         let fy = h - FOOT;
         ui::fill(&mut self.canvas, Rect::new(0, fy, w, 3), BLACK);
-        self.para(PAD, fy + 24, T_META, GRAY, "点一行换到下一个选项，马上保存；画质从下一次打开漫画起生效。", w - 2 * PAD, 2);
+        let bw = 300;
+        self.button(Rect::new(w - PAD - bw, fy + 25, bw, FOOT - 50), "灰阶测试页", T_META, Some(Act::Calib), false);
+        self.para(PAD, fy + 24, T_META, GRAY, "点一行换到下一个选项，马上保存；画质从下一次打开漫画起生效。", w - 3 * PAD - bw, 2);
+    }
+
+    /// The gray-scale test page: the 16 panel levels, a ramp through each dither and each gamma
+    /// choice, both ends of the range, and fine detail, all through the reader's own tone curve
+    /// and quantizer (current settings unless a row says otherwise). A tap anywhere goes back.
+    fn render_calib(&mut self) {
+        let w = self.w();
+        self.header("灰阶测试页", Some("返回"), "");
+        let (gamma, dither) = (self.o.gamma, self.o.dither);
+        let name = |key: &str, v: &str| settings::choices(key).iter().find(|c| c.0 == v).map_or("", |c| c.1);
+        let (cur_d, cur_g) = (self.settings.value("dither"), self.settings.value("gamma"));
+        let lh = self.line_h(T_META);
+        let (lab_w, x0) = (190, PAD + 190);
+        let sw = w - PAD - x0;
+        let mut y = HEAD + 14;
+        let heading = |app: &mut Self, y: &mut usize, s: &str| {
+            app.text(PAD, *y, T_META, BLACK, s, w - 2 * PAD);
+            *y += lh + 6;
+        };
+        let put = |app: &mut Self, y: &mut usize, label: &str, strong: bool, g: Gray| {
+            let ty = *y + g.h.saturating_sub(lh) / 2 + 2;
+            app.text(PAD, ty, T_META - 4.0, if strong { BLACK } else { GRAY }, label, lab_w - 12);
+            ui::blit(&mut app.canvas, &g, x0, *y);
+            *y += g.h + 8;
+        };
+
+        heading(self, &mut y, "16 级灰阶（面板能显示的全部灰度）");
+        let pw = (w - 2 * PAD) / 8;
+        for row in 0..2 {
+            for i in 0..8 {
+                let n = row * 8 + i;
+                let r = Rect::new(PAD + i * pw, y, pw, 96);
+                ui::fill(&mut self.canvas, r, (n * 17) as u8);
+                self.centered(r, T_META - 4.0, if n < 8 { WHITE } else { BLACK }, &n.to_string());
+            }
+            y += 96;
+        }
+        ui::frame(&mut self.canvas, Rect::new(PAD, y - 192, pw * 8, 192), 2, GRAY);
+        y += 14;
+
+        heading(self, &mut y, &format!("抖动（当前：{}）", name("dither", cur_d)));
+        for &(v, label) in settings::choices("dither") {
+            let g = calib::finish(calib::ramp(sw, 80, 0, 255), gamma, settings::dither_of(v));
+            put(self, &mut y, label, v == cur_d, g);
+        }
+        y += 6;
+
+        heading(self, &mut y, &format!("灰度（当前：{}）", name("gamma", cur_g)));
+        for &(v, label) in settings::choices("gamma") {
+            let g = calib::finish(calib::ramp(sw, 56, 0, 255), v.parse().unwrap_or(1.0), dither);
+            put(self, &mut y, label, v == cur_g, g);
+        }
+        y += 6;
+
+        heading(self, &mut y, "亮部 224–255、暗部 0–48（放大看两头能分出几级）");
+        put(self, &mut y, "亮部", false, calib::finish(calib::ramp(sw, 64, 224, 255), gamma, dither));
+        put(self, &mut y, "暗部", false, calib::finish(calib::ramp(sw, 64, 0, 48), gamma, dither));
+        y += 6;
+
+        heading(self, &mut y, "细节：同心圆、1 像素竖线、棋盘格、2 像素横线、网点");
+        let h = self.h();
+        let side = (h.saturating_sub(y + 12)).min((w - 2 * PAD - 4 * 20) / 5);
+        let tiles = [
+            calib::finish(calib::zone_plate(side, side), gamma, dither),
+            calib::stripes(side, side, 2, true),
+            calib::checker(side, side),
+            calib::stripes(side, side, 4, false),
+            calib::finish(calib::screentone(side, side, 6.0, 0.3), gamma, dither),
+        ];
+        for (i, t) in tiles.iter().enumerate() {
+            ui::blit(&mut self.canvas, t, PAD + i * (side + 20), y);
+        }
+        // The whole page (返回 included) is one target.
+        self.hits.clear();
+        self.hits.push((Rect::new(0, 0, w, h), Act::Back));
     }
 
     fn render_list(&mut self, l: &ListView) {
@@ -741,6 +823,7 @@ impl App {
             Some(View::Cats { .. }) => "cats",
             Some(View::Comic(_)) => "comic",
             Some(View::Settings) => "settings",
+            Some(View::Calib) => "calib",
             Some(View::Message(_)) => "message",
         }
     }
@@ -1068,6 +1151,10 @@ impl App {
                 self.stack.push(View::Settings);
                 Ok(Flow::Redraw(true))
             }
+            Act::Calib => {
+                self.stack.push(View::Calib);
+                Ok(Flow::Redraw(true))
+            }
             Act::ToggleFav => {
                 let id = self.top_comic()?.id.clone();
                 let now = self.api()?.favourite(&id).map_err(err)?;
@@ -1352,7 +1439,7 @@ pub fn run(dir: &Path, args: &[String]) -> Result<(), String> {
 /// `kpw6 pica shot VIEW OUT.png [--no-covers]`.
 pub fn shot(dir: &Path, args: &[String]) -> Result<(), String> {
     let (Some(view), Some(out)) = (args.first(), args.get(1)) else {
-        return Err("用法：kpw6 pica shot home|fav|rank|cats|cat:名称|recent|comic:ID|shelf[:子文件夹]|settings|msg 输出.png [--no-covers] [--next N]".into());
+        return Err("用法：kpw6 pica shot home|fav|rank|cats|cat:名称|recent|comic:ID|shelf[:子文件夹]|settings|calib|msg 输出.png [--no-covers] [--next N]".into());
     };
     let mut app = App::new(dir, None, None, crate::parse(&[])?)?;
     app.no_covers = args.iter().any(|a| a == "--no-covers");
@@ -1366,6 +1453,10 @@ pub fn shot(dir: &Path, args: &[String]) -> Result<(), String> {
         "cats" => Some(Act::Cats),
         "recent" => Some(Act::Recent),
         "settings" => Some(Act::Settings),
+        "calib" => {
+            app.stack.push(View::Settings);
+            Some(Act::Calib)
+        }
         "msg" => {
             app.stack.push(View::Message(LOGIN_HINT.into()));
             None
@@ -1526,6 +1617,19 @@ mod tests {
         assert!(!a.o.ltr);
         a.act(Act::Toggle(dir_i)).unwrap();
         assert!(a.o.ltr && a.settings.read_hint().contains("点右侧下一页"));
+        // The gray-scale test page: all 16 levels in its patch rows, one target that goes back.
+        a.act(Act::Calib).unwrap();
+        a.render();
+        check_hits(&a);
+        assert_eq!(a.view_name(), "calib");
+        assert_eq!(a.hits.len(), 1);
+        let row = |y: usize| a.canvas.px[y * a.w()..(y + 1) * a.w()].to_vec();
+        let mut levels: Vec<u8> = [HEAD + 80, HEAD + 170].iter().flat_map(|&y| row(y)).filter(|v| v % 17 == 0).collect();
+        levels.sort();
+        levels.dedup();
+        assert_eq!(levels.len(), 16, "{levels:?}");
+        a.act(Act::Back).unwrap();
+        assert_eq!(a.view_name(), "settings");
         a.act(Act::Back).unwrap();
         a.act(Act::Toggle(dir_i)).unwrap();
         assert!(!a.o.ltr);

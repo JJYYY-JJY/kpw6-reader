@@ -27,6 +27,21 @@ pub const ITEMS: &[Item] = &[
     Item { key: "crop", label: "白边", choices: &[("on", "裁掉"), ("off", "保留")] },
 ];
 
+/// The quantizer a stored "dither" value stands for.
+pub fn dither_of(v: &str) -> Dither {
+    match v {
+        "bn" => Dither::BlueNoise,
+        "bayer" => Dither::Bayer,
+        "none" => Dither::None,
+        _ => Dither::Fs,
+    }
+}
+
+/// The (stored value, shown name) choices of setting `key`.
+pub fn choices(key: &str) -> &'static [(&'static str, &'static str)] {
+    ITEMS.iter().find(|it| it.key == key).expect("known setting").choices
+}
+
 pub struct Settings {
     path: PathBuf,
     /// Index into ITEMS[i].choices.
@@ -71,12 +86,7 @@ impl Settings {
         o.levels = self.value("levels") == "on";
         o.sharpen = self.value("sharpen").parse().unwrap_or(0.5);
         o.gamma = self.value("gamma").parse().unwrap_or(1.0);
-        o.dither = match self.value("dither") {
-            "bn" => Dither::BlueNoise,
-            "bayer" => Dither::Bayer,
-            "none" => Dither::None,
-            _ => Dither::Fs,
-        };
+        o.dither = dither_of(self.value("dither"));
         o.ltr = self.value("direction") == "ltr";
         o.flash_every = self.value("flash").parse().unwrap_or(u32::MAX);
         o.split = self.value("split") == "on";

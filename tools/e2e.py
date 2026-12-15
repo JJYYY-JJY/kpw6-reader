@@ -432,6 +432,12 @@ def main():
             # Switch to left-to-right: the home hint changes and a right-side tap turns forward.
             app.tap_act("Settings", "settings")
             app.shot("settings")
+            # The gray-scale test page, then a tap anywhere back to the settings.
+            app.tap_act("Calib", "calib")
+            app.shot("calib")
+            at = app.mark()
+            app.tap(W // 2, 1500)
+            app.wait(r"^screen settings$", after=at)
             h = app.hits()
             toggles = sorted((k for k in h if k.startswith("Toggle(")), key=lambda k: h[k][1])
             if len(toggles) < 6:

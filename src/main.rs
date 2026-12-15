@@ -36,6 +36,7 @@
 //! Refresh opts:  --wfm NAME  --flash  --hwdither  --flash-every N  --ltr
 
 mod book;
+mod calib;
 mod hal;
 mod img;
 mod menu;
