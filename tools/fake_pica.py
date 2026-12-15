@@ -16,6 +16,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import sys
 import time
 import urllib.parse
@@ -213,6 +214,11 @@ class Handler(BaseHTTPRequestHandler):
             v = q[key][0]
             docs = [comic(i, self.base) for i in range(1, 13) if (v == comic(i, self.base)[field] if field == "author" else v in comic(i, self.base)[field])]
             return self.ok({"comics": paged(sort_docs(docs, q.get("s", ["dd"])[0]), page, 20)})
+        if len(parts) == 3 and parts[0] == "comments" and parts[2] == "childrens" and re.fullmatch(r"m\d{6}", parts[1]):
+            # Comment k on comic n has k % 4 replies, oldest first.
+            n, k = int(parts[1][1:3]), int(parts[1][3:])
+            docs = [{"_id": f"r{n:02d}{k:04d}{j}", "content": f"回复 {j}：同意第 {k} 条。", "_user": {"name": f"回复者{j}", "level": j}, "created_at": f"2026-12-0{j}T09:00:00.000Z", "likesCount": j, "commentsCount": 0} for j in range(1, k % 4 + 1)]
+            return self.ok({"comments": paged(docs, page, 20)})
         if len(parts) >= 2 and parts[0] == "comics" and parts[1].startswith("c0"):
             n = int(parts[1], 16) & 0xFFFF
             if not 1 <= n <= 12:

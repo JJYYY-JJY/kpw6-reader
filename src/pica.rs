@@ -556,6 +556,11 @@ impl Client {
         comments_from(&self.call("GET", &format!("comics/{id}/comments?page={page}"), None)?)
     }
 
+    /// The replies to comment `id` (oldest first, as the server lists them).
+    pub fn replies(&self, id: &str, page: u64) -> Result<Comments> {
+        comments_from(&self.call("GET", &format!("comments/{id}/childrens?page={page}"), None)?)
+    }
+
     pub fn eps(&self, id: &str) -> Result<Vec<Ep>> {
         check_id(id)?;
         let mut all = Vec::new();

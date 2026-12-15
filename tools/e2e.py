@@ -257,6 +257,12 @@ def main():
             app.tap_act("Comments", "comments")
             app.wait(r"^comments c0+7 page 1/2 \(21 of 27\)$", after=at)
             app.shot("comments")
+            # The newest comment (27th) has 3 replies: they open under it; back to the comments.
+            at2 = app.mark()
+            app.tap_act("Replies(1)", "comments")
+            app.wait(r"^replies m070027 page 1/1 \(3 of 3\)$", after=at2)
+            app.shot("replies")
+            app.tap_act("Back", "comments")
             for k in range(20):
                 if "Next" not in app.hits():
                     break

@@ -92,8 +92,9 @@ enum Act {
     CandPage(bool),
     /// Delete the cache of item i of the 已下载 listing (the second tap on the same row).
     Delete(usize),
-    /// The comments on the comic on top.
+    /// The comments on the comic on top; the replies to comment i of the comments on top.
     Comments,
+    Replies(usize),
 }
 
 #[derive(Clone, Debug)]
@@ -146,9 +147,12 @@ struct ComicView {
     comments: u64,
 }
 
-/// A comic's comments, a screen at a time (as many as fit: they differ in length).
+/// A comic's comments, or the replies to a comment, a screen at a time (as many as fit: they
+/// differ in length).
 struct CommentsView {
+    /// The comic's id; or the comment's, for its replies (then the comment itself is item 0).
     id: String,
+    replies: bool,
     items: Vec<pica::Comment>,
     /// Server pages loaded, of how many; comments in all.
     page: u64,
@@ -1007,14 +1011,15 @@ impl App {
 
     fn render_comments(&mut self, v: &mut CommentsView) {
         let (w, h) = (self.w(), self.h());
-        self.header("评论", Some("返回"), &format!("共 {} 条", v.total));
+        self.header(if v.replies { "回复" } else { "评论" }, Some("返回"), &format!("共 {} 条", v.total));
         let (lh, mh) = (self.line_h(T_BODY), self.line_h(T_META));
         let bottom = h - FOOT - 10;
         let tw = w - 2 * PAD;
         let mut y = HEAD + 24;
         let mut i = v.starts[v.screen];
-        if v.items.is_empty() {
-            self.para(PAD, HEAD + 80, T_BTN, GRAY, "还没有评论。", tw, 2);
+        if v.items.len() <= usize::from(v.replies) {
+            let none = if v.replies { "还没有回复。" } else { "还没有评论。" };
+            self.para(PAD, HEAD + 80 + if v.replies { 300 } else { 0 }, T_BTN, GRAY, none, tw, 2);
         }
         while let Some(c) = v.items.get(i) {
             let room = bottom.saturating_sub(y + mh + 8) / lh;
@@ -1043,7 +1048,16 @@ impl App {
             if c.replies > 0 {
                 meta.push(format!("{} 条回复", c.replies));
             }
-            let meta = format!("{}{}", if c.top { "置顶 · " } else { "" }, meta.join(" · "));
+            // The comment replied to (first, in its replies); one with replies opens them.
+            let first = v.replies && i == 0;
+            let opens = !v.replies && c.replies > 0;
+            if opens {
+                if let Some(m) = meta.last_mut() {
+                    m.push_str(" ›");
+                }
+            }
+            let meta = format!("{}{}", if first { "原评论 · " } else if c.top { "置顶 · " } else { "" }, meta.join(" · "));
+            let top = y;
             self.text(PAD, y, T_META, GRAY, &meta, tw);
             y += mh + 8;
             for l in &lines {
@@ -1052,13 +1066,21 @@ impl App {
                 y += lh;
             }
             y += 18;
-            ui::fill(&mut self.canvas, Rect::new(PAD, y, tw, 1), LIGHT);
+            if opens {
+                let y0 = top.saturating_sub(10);
+                self.hits.push((Rect::new(0, y0, w, y.min(bottom).saturating_sub(y0)), Act::Replies(i)));
+            }
+            // Under the comment replied to, a heavier line.
+            ui::fill(&mut self.canvas, Rect::new(PAD, y, tw, if first { 3 } else { 1 }), if first { BLACK } else { LIGHT });
             y += 22;
             i += 1;
         }
         v.end = i;
         let more = v.end < v.items.len() || v.page < v.pages;
-        let label = if v.items.is_empty() { String::new() } else { format!("第 {}–{} 条", v.starts[v.screen] + 1, v.end) };
+        // (Counted without the comment replied to.)
+        let skip = usize::from(v.replies);
+        let (from, to) = ((v.starts[v.screen] + 1).saturating_sub(skip).max(1), v.end.saturating_sub(skip));
+        let label = if to == 0 { String::new() } else { format!("第 {from}–{to} 条") };
         self.footer_with(v.screen > 0, more, &label);
     }
 
@@ -1395,8 +1417,6 @@ impl App {
         Ok(ListView { title: title.into(), src: Source::Shelf(dir.to_path_buf()), items, total, server_page: 1, server_pages: 1, screen: 0, local, right: String::new(), confirm: None, sort: "" })
     }
 
-    /// The comics in the cache as a listing: complete chapters and size per comic, the total and
-    /// the space left in the header.
     /// 已下载, on top, read again (a comic deleted or downloaded): the same screen of it, and a
     /// 确认删除 still on the comic it was on.
     fn refresh_cached(&mut self) {
@@ -1409,6 +1429,8 @@ impl App {
         *self.stack.last_mut().unwrap() = View::List(v);
     }
 
+    /// The comics in the cache as a listing: complete chapters and size per comic, the total and
+    /// the space left in the header.
     fn cached_view(&self) -> ListView {
         let all = pica_cli::cached(&self.dir);
         let total: u64 = all.iter().map(|c| c.bytes).sum();
@@ -1628,7 +1650,18 @@ impl App {
                 self.busy("正在加载评论…");
                 let c = self.api()?.comments(&id, 1).map_err(err)?;
                 println!("comments {id} page 1/{} ({} of {})", c.pages, c.items.len(), c.total);
-                self.stack.push(View::Comments(CommentsView { id, items: c.items, page: 1, pages: c.pages, total: c.total, starts: vec![0], screen: 0, end: 0 }));
+                self.stack.push(View::Comments(CommentsView { id, replies: false, items: c.items, page: 1, pages: c.pages, total: c.total, starts: vec![0], screen: 0, end: 0 }));
+                Ok(Flow::Redraw(true))
+            }
+            Act::Replies(i) => {
+                let Some(View::Comments(v)) = self.stack.last() else { return Err("没有打开评论".into()) };
+                let parent = v.items.get(i).cloned().ok_or("评论已经变了")?;
+                self.busy("正在加载回复…");
+                let c = self.api()?.replies(&parent.id, 1).map_err(err)?;
+                println!("replies {} page 1/{} ({} of {})", parent.id, c.pages, c.items.len(), c.total);
+                let id = parent.id.clone();
+                let items = std::iter::once(pica::Comment { top: false, ..parent }).chain(c.items).collect();
+                self.stack.push(View::Comments(CommentsView { id, replies: true, items, page: 1, pages: c.pages, total: c.total, starts: vec![0], screen: 0, end: 0 }));
                 Ok(Flow::Redraw(true))
             }
             Act::ToggleFav => {
@@ -1890,9 +1923,10 @@ impl App {
                 return Ok(());
             }
             if v.end >= v.items.len() && v.page < v.pages {
-                let (id, page) = (v.id.clone(), v.page + 1);
+                let (id, page, replies) = (v.id.clone(), v.page + 1, v.replies);
                 self.busy("正在加载评论…");
-                let got = self.api()?.comments(&id, page).map_err(err)?;
+                let api = self.api()?;
+                let got = if replies { api.replies(&id, page) } else { api.comments(&id, page) }.map_err(err)?;
                 if let Some(View::Comments(v)) = self.stack.last_mut() {
                     // (The pinned ones came with the first page.)
                     let seen: HashSet<String> = v.items.iter().map(|c| c.id.clone()).collect();
@@ -2349,7 +2383,7 @@ mod tests {
         let items: Vec<pica::Comment> = (0..30)
             .map(|k| pica::Comment { id: format!("m{k}"), user: format!("读者{k}"), level: 3, content: says(k), date: "2026-11-03".into(), likes: k as u64, replies: 1, top: k == 0 })
             .collect();
-        a.stack.push(View::Comments(CommentsView { id: comic(7).id, items, page: 1, pages: 1, total: 30, starts: vec![0], screen: 0, end: 0 }));
+        a.stack.push(View::Comments(CommentsView { id: comic(7).id, replies: false, items, page: 1, pages: 1, total: 30, starts: vec![0], screen: 0, end: 0 }));
         let mut seen = 0;
         for k in 0..30 {
             a.render();
@@ -2369,7 +2403,14 @@ mod tests {
         a.render();
         assert!(matches!(a.stack.last(), Some(View::Comments(v)) if v.screen + 2 == v.starts.len()));
         // A comment longer than a screen is cut short rather than skipped.
-        a.stack.push(View::Comments(CommentsView { id: comic(7).id, items: vec![pica::Comment { content: "长".repeat(5000), ..pica::Comment::default() }], page: 1, pages: 1, total: 1, starts: vec![0], screen: 0, end: 0 }));
+        // Every comment here has replies: each opens them (a login is needed for that here).
+        let first = match a.stack.last() {
+            Some(View::Comments(v)) => v.starts[v.screen],
+            _ => panic!(),
+        };
+        assert!(a.hits.iter().any(|(_, x)| *x == Act::Replies(first)));
+        assert!(a.act(Act::Replies(first)).err().unwrap().contains("pica login"));
+        a.stack.push(View::Comments(CommentsView { id: comic(7).id, replies: false, items: vec![pica::Comment { content: "长".repeat(5000), ..pica::Comment::default() }], page: 1, pages: 1, total: 1, starts: vec![0], screen: 0, end: 0 }));
         a.render();
         assert!(matches!(a.stack.last(), Some(View::Comments(v)) if v.end == 1));
         a.stack.truncate(a.stack.len() - 3);
