@@ -1298,6 +1298,18 @@ impl App {
 
     /// The comics in the cache as a listing: complete chapters and size per comic, the total and
     /// the space left in the header.
+    /// 已下载, on top, read again (a comic deleted or downloaded): the same screen of it, and a
+    /// 确认删除 still on the comic it was on.
+    fn refresh_cached(&mut self) {
+        let Some(View::List(old)) = self.stack.last().filter(|v| matches!(v, View::List(l) if matches!(l.src, Source::Cached))) else { return };
+        let sure = old.confirm.and_then(|i| old.items.get(i)).map(|c| c.id.clone());
+        let screen = old.screen;
+        let mut v = self.cached_view();
+        v.screen = screen.min(v.items.len().saturating_sub(1) / self.rows_per_screen());
+        v.confirm = sure.and_then(|id| v.items.iter().position(|c| c.id == id));
+        *self.stack.last_mut().unwrap() = View::List(v);
+    }
+
     fn cached_view(&self) -> ListView {
         let all = pica_cli::cached(&self.dir);
         let total: u64 = all.iter().map(|c| c.bytes).sum();
@@ -1666,14 +1678,7 @@ impl App {
                 self.busy("正在删除…");
                 pica_cli::remove_cached(&self.dir, &id)?;
                 println!("deleted cache {id}");
-                let screen = match self.stack.last() {
-                    Some(View::List(l)) => l.screen,
-                    _ => 0,
-                };
-                let mut v = self.cached_view();
-                v.screen = screen.min(v.items.len().saturating_sub(1) / self.rows_per_screen());
-                self.stack.pop();
-                self.stack.push(View::List(v));
+                self.refresh_cached();
                 Ok(Flow::Redraw(true))
             }
             Act::Toggle(i) => {
@@ -1730,6 +1735,13 @@ impl App {
             } else {
                 self.start_queued();
             }
+        }
+        // 已下载 on screen: a comic done (and the next one started) changes it.
+        if st.finished && matches!(self.stack.last(), Some(View::List(l)) if matches!(l.src, Source::Cached)) {
+            self.refresh_cached();
+            println!("cached list refreshed");
+            self.render();
+            return self.present(false);
         }
         let on_top = matches!(self.stack.last(), Some(View::Comic(v)) if v.comic.id == id);
         if st.finished && st.low_space && on_top {

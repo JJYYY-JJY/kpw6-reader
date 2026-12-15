@@ -145,6 +145,10 @@ class Handler(BaseHTTPRequestHandler):
         if p.path == "__down":
             Handler.down = q.get("on", ["1"])[0] == "1"
             return self.send(200, b"ok", "text/plain")
+        if p.path == "__rate":
+            # GET /__rate?bps=N: image bytes per second from now on.
+            Handler.rate = max(1000, int(q.get("bps", ["4000000"])[0]))
+            return self.send(200, str(Handler.rate).encode(), "text/plain")
         if Handler.down:
             return self.send(503, b"down", "text/plain")
         if p.path.startswith("static/"):

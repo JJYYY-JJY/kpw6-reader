@@ -593,6 +593,29 @@ def main():
             app.tap_act("Back", "home")
 
         def downloads():
+            # A download finishing while 已下载 is open: the list follows it. (Comic 3 has one
+            # chapter; its pages come slowly, so the list is open before it is done.)
+            server = f"http://{a.host}:{a.port}"
+            urllib.request.urlopen(f"{server}/__rate?bps=300000", timeout=5).read()
+            try:
+                app.tap_act('Rank("H24")', "list")
+                app.tap_act("Open(2)", "comic")
+                at = app.mark()
+                app.tap_act("Download", "comic")
+                app.wait(r"^download c00000000000000000000003 started \(1 chapters\)$", after=at)
+                app.tap_act("Back", "list")
+                app.tap_act("Back", "home")
+                app.tap_act("Cached", "list")
+                opened = app.mark()
+                if re.search(r"^download c0+3 .*, done$", app.log()[at:], re.M):
+                    raise Fail("comic 3 was done before 已下载 opened")
+                app.shot("cached-downloading")
+            finally:
+                urllib.request.urlopen(f"{server}/__rate?bps=4000000", timeout=5).read()
+            _, pos = app.wait(r"^download c00000000000000000000003 1/1 chapters, 0 failed, 12 pages, done$", after=opened, timeout=120)
+            app.wait(r"^cached list refreshed$", after=pos, timeout=10)
+            app.wait(r"^screen list$", after=pos, timeout=10)
+            app.tap_act("Back", "home")
             # 已下载: the comics in the cache with sizes; 删除 asks once, then deletes.
             app.tap_act("Cached", "list")
             app.shot("cached")
