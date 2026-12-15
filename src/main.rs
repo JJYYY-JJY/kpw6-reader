@@ -40,6 +40,7 @@ mod pica;
 mod pica_cli;
 mod pica_ui;
 mod progress;
+mod settings;
 mod ui;
 
 use std::path::Path;

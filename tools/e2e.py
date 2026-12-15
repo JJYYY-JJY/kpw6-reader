@@ -230,6 +230,39 @@ def main():
             app.tap_act("Back", "cats")
             app.tap_act("Back", "home")
 
+        def settings():
+            # Switch to left-to-right: the home hint changes and a right-side tap turns forward.
+            app.tap_act("Settings", "settings")
+            app.shot("settings")
+            h = app.hits()
+            toggles = sorted((k for k in h if k.startswith("Toggle(")), key=lambda k: h[k][1])
+            if len(toggles) < 6:
+                raise Fail(f"settings rows: {toggles}")
+            at = app.mark()
+            app.tap_act("Toggle(5)", "settings")
+            app.wait(r"^setting direction=ltr$", after=at)
+            app.tap_act("Back", "home")
+            app.shot("home-ltr")
+            at = app.mark()
+            app.tap_act("Continue")
+            _, pos = app.wait(r"^resuming at file", after=at)
+            app.wait(r"^page \d+(\.\d)?/12 ", after=pos)
+            at = app.mark()
+            app.tap(W - 150, 900)  # right = next page in LTR
+            app.wait(r"^page \d+(\.\d)?/12 ", after=at)
+            at = app.mark()
+            app.tap(W // 2, 40)
+            app.wait(r"^screen comic$", after=at)
+            app.tap_act("Back", "home")
+            app.tap_act("Settings", "settings")
+            at = app.mark()
+            app.tap_act("Toggle(5)", "settings")
+            app.wait(r"^setting direction=rtl$", after=at)
+            saved = out(f"cat {DEV_DIR}/settings.txt")
+            if "direction=rtl" not in saved or "sharpen=0.5" not in saved:
+                raise Fail(f"settings.txt: {saved!r}")
+            app.tap_act("Back", "home")
+
         def quit_():
             app.tap_act("Quit")
             end = time.time() + 20
@@ -240,7 +273,8 @@ def main():
             raise Fail("kpw6-run.sh did not finish after Quit")
 
         for name, fn in [("start", start), ("ranking + swipe", ranking), ("comic", comic_page), ("read + back", read),
-                         ("next chapter", next_chapter), ("continue", resume), ("categories", categories), ("quit", quit_)]:
+                         ("next chapter", next_chapter), ("continue", resume), ("categories", categories), ("settings", settings),
+                         ("quit", quit_)]:
             step(name, fn)
     except Fail:
         pass
@@ -256,7 +290,7 @@ def main():
         print(f"{'PASS' if ok else 'FAIL'}  {name:18} {info}")
     peak = max([int(m) for m in re.findall(r"rss=(\d+)KB", open(os.path.join(a.out, "ui.log")).read())] or [0])
     print(f"peak RSS while reading: {peak} KB; screenshots and ui.log in {a.out}")
-    sys.exit(0 if results and all(ok for _, ok, _ in results) and len(results) == 8 else 1)
+    sys.exit(0 if results and all(ok for _, ok, _ in results) and len(results) == 9 else 1)
 
 
 if __name__ == "__main__":

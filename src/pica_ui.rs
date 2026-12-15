@@ -4,7 +4,7 @@
 //! Logging in stays on the computer (`kpw6 pica login`): there is no keyboard here.
 //!
 //! `kpw6 pica shot VIEW OUT.png [--no-covers]` renders one screen into a PNG instead (no screen,
-//! no touch): VIEW is home, fav, rank, cats, cat:NAME, recent, comic:ID or msg.
+//! no touch): VIEW is home, fav, rank, cats, cat:NAME, recent, comic:ID, settings or msg.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -19,11 +19,11 @@ use crate::img::decode::{decode_gray_with, WebpDecoder};
 use crate::img::pipeline::{self, Filter, Gray};
 use crate::pica::{self, Client, Comic, Ep, Listing};
 use crate::pica_cli::{self, Images};
+use crate::settings::{Settings, ITEMS};
 use crate::ui::{self, Fonts, Rect, BLACK, GRAY, LIGHT, WHITE};
 use crate::{Opts, Outcome};
 
 const LOGIN_HINT: &str = "还没有登录，或者登录已过期。\n请在电脑上运行：\nssh -t kindle /mnt/us/kpw6/kpw6 pica login\n然后重新打开哔咔。";
-const READ_HINT: &str = "阅读时：点左侧下一页，点右侧上一页，点顶部中间返回";
 
 const HEAD: usize = 130;
 const FOOT: usize = 140;
@@ -52,6 +52,9 @@ enum Act {
     Prev,
     Next,
     Read(u64),
+    Settings,
+    /// Next choice of settings item i.
+    Toggle(usize),
 }
 
 #[derive(Clone, Debug)]
@@ -85,6 +88,7 @@ enum View {
     List(ListView),
     Cats { names: Vec<String>, screen: usize },
     Comic(ComicView),
+    Settings,
     Message(String),
 }
 
@@ -231,10 +235,13 @@ struct App {
     d: Option<Display>,
     t: Option<TouchDevice>,
     since_flash: u32,
+    settings: Settings,
 }
 
 impl App {
-    fn new(dir: &Path, d: Option<Display>, t: Option<TouchDevice>, o: Opts) -> Result<Self, String> {
+    fn new(dir: &Path, d: Option<Display>, t: Option<TouchDevice>, mut o: Opts) -> Result<Self, String> {
+        let settings = Settings::load(dir);
+        settings.apply(&mut o);
         let (w, h) = d.as_ref().map_or((1272, 1696), |d| (d.w(), d.h()));
         let api = pica_cli::client(dir, false)?;
         let fetch: Arc<dyn Fetch> = Arc::new(Images(pica_cli::client(dir, false)?));
@@ -278,6 +285,7 @@ impl App {
             d,
             t,
             since_flash: 0,
+            settings,
         })
     }
 
@@ -420,6 +428,7 @@ impl App {
             View::List(l) => self.render_list(l),
             View::Cats { names, screen } => self.render_cats(names, *screen),
             View::Comic(c) => self.render_comic(c),
+            View::Settings => self.render_settings(),
             View::Message(m) => {
                 self.header("提示", Some("返回"), "");
                 let w = self.w();
@@ -477,13 +486,43 @@ impl App {
         let half = (bw - 30) / 2;
         self.button(Rect::new(PAD, y, half, 150), "分类", T_BTN, Some(Act::Cats), false);
         self.button(Rect::new(PAD + half + 30, y, half, 150), "最近阅读", T_BTN, Some(Act::Recent), false);
+        y += 150 + 40;
+        self.button(Rect::new(PAD, y, bw, 150), "设置（画质、翻页方向）", T_BTN, Some(Act::Settings), false);
         // Bottom: how to read, and the way out.
         let fy = h - FOOT;
         ui::fill(&mut self.canvas, Rect::new(0, fy, w, 3), BLACK);
         self.button(Rect::new(PAD, fy + 25, 300, FOOT - 50), "退出", T_BTN, Some(Act::Quit), false);
         let hint_w = w - PAD * 2 - 340;
-        let lines = self.fonts.wrap(T_META, READ_HINT, hint_w, 2).len();
-        self.para(PAD + 340, fy + (FOOT - lines * self.line_h(T_META)) / 2, T_META, GRAY, READ_HINT, hint_w, 2);
+        let hint = self.settings.read_hint();
+        let lines = self.fonts.wrap(T_META, hint, hint_w, 2).len();
+        self.para(PAD + 340, fy + (FOOT - lines * self.line_h(T_META)) / 2, T_META, GRAY, hint, hint_w, 2);
+    }
+
+    fn settings_row_h(&self) -> usize {
+        ((self.h() - HEAD - FOOT - 20) / ITEMS.len()).min(130)
+    }
+
+    /// One row per setting: name on the left, current choice on the right; a tap moves on to
+    /// the next choice.
+    fn render_settings(&mut self) {
+        let (w, h) = (self.w(), self.h());
+        self.header("设置", Some("返回"), "");
+        let rh = self.settings_row_h();
+        let mut y = HEAD + 10;
+        for (i, it) in ITEMS.iter().enumerate() {
+            let r = Rect::new(PAD, y, w - 2 * PAD, rh);
+            let ty = r.y + (rh - self.line_h(T_BTN)) / 2 + 4;
+            self.text(r.x + 8, ty, T_BTN, BLACK, it.label, 330);
+            let v = self.settings.shown(i);
+            let vw = self.fonts.width(T_BTN, v).min(r.w - 360);
+            self.text(r.x + r.w - 8 - vw, ty, T_BTN, GRAY, v, vw);
+            ui::fill(&mut self.canvas, Rect::new(r.x, r.y + rh - 2, r.w, 2), LIGHT);
+            self.hits.push((r, Act::Toggle(i)));
+            y += rh;
+        }
+        let fy = h - FOOT;
+        ui::fill(&mut self.canvas, Rect::new(0, fy, w, 3), BLACK);
+        self.para(PAD, fy + 24, T_META, GRAY, "点一行换到下一个选项，马上保存；画质从下一次打开漫画起生效。", w - 2 * PAD, 2);
     }
 
     fn render_list(&mut self, l: &ListView) {
@@ -578,7 +617,8 @@ impl App {
         };
         self.button(Rect::new(PAD, y, w - 2 * PAD, 130), &label, T_BTN, (order > 0).then_some(Act::Read(order)), order > 0);
         y += 130 + 30;
-        self.text(PAD, y, T_META, GRAY, &format!("章节（共 {} 话）    {READ_HINT}", v.eps.len()), w - 2 * PAD);
+        let hint = self.settings.read_hint();
+        self.text(PAD, y, T_META, GRAY, &format!("章节（共 {} 话）    {hint}", v.eps.len()), w - 2 * PAD);
         y += self.line_h(T_META) + 16;
         let per = self.eps_per_screen();
         let cw = (w - 2 * PAD - (EPS_COLS - 1) * 20) / EPS_COLS;
@@ -597,6 +637,7 @@ impl App {
             Some(View::List(_)) => "list",
             Some(View::Cats { .. }) => "cats",
             Some(View::Comic(_)) => "comic",
+            Some(View::Settings) => "settings",
             Some(View::Message(_)) => "message",
         }
     }
@@ -823,6 +864,16 @@ impl App {
                 Ok(Flow::Redraw(false))
             }
             Act::Read(order) => self.read(order),
+            Act::Settings => {
+                self.stack.push(View::Settings);
+                Ok(Flow::Redraw(true))
+            }
+            Act::Toggle(i) => {
+                self.settings.cycle(i)?;
+                self.settings.apply(&mut self.o);
+                println!("setting {}={}", ITEMS[i].key, self.settings.value(ITEMS[i].key));
+                Ok(Flow::Redraw(false))
+            }
         }
     }
 
@@ -1006,7 +1057,7 @@ pub fn run(dir: &Path, args: &[String]) -> Result<(), String> {
 /// `kpw6 pica shot VIEW OUT.png [--no-covers]`.
 pub fn shot(dir: &Path, args: &[String]) -> Result<(), String> {
     let (Some(view), Some(out)) = (args.first(), args.get(1)) else {
-        return Err("用法：kpw6 pica shot home|fav|rank|cats|cat:名称|recent|comic:ID|msg 输出.png [--no-covers] [--next N]".into());
+        return Err("用法：kpw6 pica shot home|fav|rank|cats|cat:名称|recent|comic:ID|settings|msg 输出.png [--no-covers] [--next N]".into());
     };
     let mut app = App::new(dir, None, None, crate::parse(&[])?)?;
     app.no_covers = args.iter().any(|a| a == "--no-covers");
@@ -1019,6 +1070,7 @@ pub fn shot(dir: &Path, args: &[String]) -> Result<(), String> {
         "rank" => Some(Act::Rank("H24")),
         "cats" => Some(Act::Cats),
         "recent" => Some(Act::Recent),
+        "settings" => Some(Act::Settings),
         "msg" => {
             app.stack.push(View::Message(LOGIN_HINT.into()));
             None
@@ -1149,6 +1201,20 @@ mod tests {
         a.render();
         check_hits(&a);
         assert!(a.hits.iter().any(|(_, x)| *x == Act::Continue));
+        // Home leads to settings; a tap there changes the choice, the reader options and the
+        // home screen's hint.
+        assert!(a.hits.iter().any(|(_, x)| *x == Act::Settings));
+        a.act(Act::Settings).unwrap();
+        a.render();
+        check_hits(&a);
+        assert_eq!(a.hits.iter().filter(|(_, x)| matches!(x, Act::Toggle(_))).count(), ITEMS.len());
+        let dir_i = ITEMS.iter().position(|it| it.key == "direction").unwrap();
+        assert!(!a.o.ltr);
+        a.act(Act::Toggle(dir_i)).unwrap();
+        assert!(a.o.ltr && a.settings.read_hint().contains("点右侧下一页"));
+        a.act(Act::Back).unwrap();
+        a.act(Act::Toggle(dir_i)).unwrap();
+        assert!(!a.o.ltr);
         // Without a token, network screens explain how to log in instead.
         let e = a.act(Act::Fav).err().unwrap();
         assert!(e.contains("pica login"), "{e}");
