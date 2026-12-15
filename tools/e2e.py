@@ -285,6 +285,14 @@ def main():
                 app.tap_act("ToggleFav")
                 _, pos = app.wait(rf"^favourite c0\S+ {want}$", after=at)
                 app.wait(r"^screen comic$", after=pos)
+            # 喜欢, the same way.
+            for want in ("true", "false"):
+                at = app.mark()
+                app.tap_act("ToggleLike")
+                _, pos = app.wait(rf"^like c0\S+ {want}$", after=at)
+                app.wait(r"^screen comic$", after=pos)
+                if want == "true":
+                    app.shot("liked")
             # The author's comics and a tag's, each then back.
             app.tap_act("Author", "list")
             app.shot("author")

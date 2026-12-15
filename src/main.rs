@@ -1177,10 +1177,29 @@ fn flip_loop(d: &mut Display, t: &mut TouchDevice, o: &Opts, bm: &Bookmark, ctx:
     Ok(Outcome::Idle)
 }
 
+/// What to say first about a failed download when the Kindle's Wi-Fi is not up (`wlan`: the
+/// contents of /sys/class/net/wlan0/operstate, None when there is no such interface).
+pub(crate) fn wifi_hint(e: &str, wlan: Option<&str>) -> Option<&'static str> {
+    let network = e.contains("网络错误") || e.contains("图片下载失败");
+    match wlan.map(str::trim) {
+        Some(s) if network && s != "up" => Some("Wi-Fi 没有连上：在 Kindle 的设置里打开 Wi-Fi（飞行模式要关）；已下载的漫画不用网络也能读。"),
+        _ => None,
+    }
+}
+
+/// `e`, after what the Kindle's Wi-Fi has to do with it (if anything).
+pub(crate) fn explain(e: String) -> String {
+    match wifi_hint(&e, std::fs::read_to_string("/sys/class/net/wlan0/operstate").ok().as_deref()) {
+        Some(h) => format!("{h}\n\n{e}"),
+        None => e,
+    }
+}
+
 /// Page file `file` (0-based) could not be shown: say so on the screen (or at least in the log).
 fn show_failed(d: &mut Display, fonts: &mut Option<ui::Fonts>, file: usize, e: &str) -> Result<(), String> {
     elog!("file {}: {e}", file + 1);
     println!("page {} failed", file + 1);
+    let e = &explain(e.to_string());
     if fonts.is_none() {
         *fonts = ui::Fonts::load().map_err(|e| elog!("menu: {e}")).ok();
     }
@@ -1279,6 +1298,19 @@ mod tests {
     /// Mean of a gray image.
     fn mean(g: &Gray) -> f64 {
         g.px.iter().map(|&v| v as f64).sum::<f64>() / g.px.len() as f64
+    }
+
+    #[test]
+    fn wifi_is_named_when_it_is_down() {
+        let net = "网络错误（重试 3 次）：picaapi.picacomic.com: io: failed to lookup address";
+        let img = "图片下载失败：s3.picacomic.com: timeout";
+        for wlan in ["down\n", "dormant", "lowerlayerdown"] {
+            assert!(wifi_hint(net, Some(wlan)).is_some() && wifi_hint(img, Some(wlan)).is_some(), "{wlan}");
+        }
+        // Up (the server's fault, then), not a network error, or not a Kindle.
+        assert_eq!(wifi_hint(net, Some("up\n")), None);
+        assert_eq!(wifi_hint("服务器错误 400/1004：invalid", Some("down")), None);
+        assert_eq!(wifi_hint(net, None), None);
     }
 
     #[test]

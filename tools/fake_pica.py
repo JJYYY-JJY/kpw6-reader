@@ -35,6 +35,7 @@ SECRET = '~d}$Q7$eIni=V)9\\RK/P.RM4;9[7|@/CA}b~OW!3?EV`:<>M7pddUBL5n|0/*Cn'
 IMAGES = ["page_tall.jpg", "page_big.jpg", "spread.jpg", "page_tall.webp", "dark.jpg", "page_tall_lossless.webp"]
 TAGS = ["标签甲", "標籤乙", "Tag C", "很长很长很长的标签名字", "丁", "戊己庚"]
 FAVS = set()
+LIKED = set()
 CATEGORIES = ["全彩", "長篇", "短篇", "純愛", "生肉", "同人", "百合花園", "單行本", "WEBTOON", "東方", "Cosplay", "歐美"]
 
 
@@ -174,6 +175,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self.ok({"action": "un_favourite"})
             FAVS.add(i)
             return self.ok({"action": "favourite"})
+        if p.path.startswith("comics/") and p.path.endswith("/like"):
+            i = p.path.split("/")[1]
+            if i in LIKED:
+                LIKED.discard(i)
+                return self.ok({"action": "unlike"})
+            LIKED.add(i)
+            return self.ok({"action": "like"})
         self.send(404, b'{"code":404,"message":"not found"}')
 
     def do_GET(self):
@@ -244,7 +252,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(400, b'{"code":400,"error":"1014","message":"comic not found"}')
             c = comic(n, self.base)
             if len(parts) == 2:
-                return self.ok({"comic": dict(c, isFavourite=c["_id"] in FAVS)})
+                return self.ok({"comic": dict(c, isFavourite=c["_id"] in FAVS, isLiked=c["_id"] in LIKED)})
             if parts[2:] == ["comments"]:
                 # Newest first, 20 a page (page as a string, as the real server sends it); the
                 # pinned one comes separately (and in the list too).

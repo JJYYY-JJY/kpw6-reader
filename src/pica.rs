@@ -529,6 +529,17 @@ impl Client {
     }
 
     /// Add the comic to the favourites or take it out; returns whether it is in them now.
+    /// Like or unlike (it flips); whether it is liked now.
+    pub fn like(&self, id: &str) -> Result<bool> {
+        check_id(id)?;
+        let d = self.call("POST", &format!("comics/{id}/like"), Some(&json!({})))?;
+        match d.get("action").and_then(Value::as_str) {
+            Some("like") => Ok(true),
+            Some("unlike") => Ok(false),
+            a => Err(other(format!("喜欢的回复看不懂：{a:?}"))),
+        }
+    }
+
     pub fn favourite(&self, id: &str) -> Result<bool> {
         check_id(id)?;
         let d = self.call("POST", &format!("comics/{id}/favourite"), Some(&json!({})))?;

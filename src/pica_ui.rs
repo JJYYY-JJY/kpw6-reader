@@ -76,6 +76,8 @@ enum Act {
     LoginField(bool),
     /// Today's 打卡.
     Punch,
+    /// 喜欢 the comic on screen (or not any more).
+    ToggleLike,
     /// 随机本子.
     Random,
     /// 屏蔽分类: choose; hide or show one.
@@ -164,8 +166,9 @@ struct ComicView {
     eps: Vec<Ep>,
     screen: usize,
     offline: bool,
-    /// In the favourites (None: unknown).
+    /// In the favourites, liked (None: unknown).
     fav: Option<bool>,
+    liked: Option<bool>,
     /// Chapters fully in the cache.
     done: HashSet<u64>,
     /// How many comments it has (as the details say).
@@ -1393,6 +1396,9 @@ impl App {
             meta.push(format!("{} 页", c.pages));
         }
         meta.push(if c.finished { "完结".into() } else { "连载中".into() });
+        if c.likes > 0 {
+            meta.push(format!("♥ {}", c.likes));
+        }
         y += self.para(tx, y, T_META, GRAY, &meta.join(" · "), tw, 1) + 16;
         // Categories, then tags, as chips that open their listings (as many as fit).
         let chips: Vec<(String, Option<Act>)> = c
@@ -1417,14 +1423,13 @@ impl App {
                 None => ("没有章节".to_string(), 0),
             },
         };
-        let (fw, dw) = (200, 280);
-        let rw = w - 2 * PAD - fw - dw - 40;
+        let (fw, dw) = (180, 280);
+        let rw = w - 2 * PAD - 2 * fw - dw - 60;
         self.button(Rect::new(PAD, y, rw, 130), &label, T_BTN, (order > 0).then_some(Act::Read(order)), order > 0);
-        let fav = match v.fav {
-            Some(true) => "已收藏",
-            _ => "收藏",
-        };
+        let fav = if v.fav == Some(true) { "已收藏" } else { "收藏" };
         self.button(Rect::new(PAD + rw + 20, y, fw, 130), fav, T_BTN, (!v.offline).then_some(Act::ToggleFav), false);
+        let like = if v.liked == Some(true) { "已喜欢" } else { "喜欢" };
+        self.button(Rect::new(PAD + rw + fw + 40, y, fw, 130), like, T_BTN, (!v.offline).then_some(Act::ToggleLike), false);
         let dr = Rect::new(w - PAD - dw, y, dw, 130);
         self.dl_rect = Some(dr);
         let all = !v.eps.is_empty() && v.eps.iter().all(|e| v.done.contains(&e.order));
@@ -1958,7 +1963,8 @@ impl App {
         let fav = if offline { None } else { comic.fav };
         let done = pica_cli::complete_eps(&self.dir, id);
         let comments = ["totalComments", "commentsCount"].iter().find_map(|k| raw.get(*k).and_then(|n| n.as_u64())).unwrap_or(0);
-        let mut v = ComicView { comic, desc, eps, screen: 0, offline, fav, done, comments };
+        let liked = if offline { None } else { raw.get("isLiked").and_then(|l| l.as_bool()) };
+        let mut v = ComicView { comic, desc, eps, screen: 0, offline, fav, liked, done, comments };
         self.focus_last(&mut v);
         self.stack.push(View::Comic(v));
         Ok(())
@@ -2089,6 +2095,19 @@ impl App {
                 let items = std::iter::once(pica::Comment { top: false, ..parent }).chain(c.items).collect();
                 self.stack.push(View::Comments(CommentsView { id, replies: true, items, page: 1, pages: c.pages, total: c.total, starts: vec![0], screen: 0, end: 0 }));
                 Ok(Flow::Redraw(true))
+            }
+            Act::ToggleLike => {
+                let id = self.top_comic()?.id.clone();
+                let now = self.api()?.like(&id).map_err(err)?;
+                if let Some(View::Comic(v)) = self.stack.last_mut() {
+                    // The count as the server will have it.
+                    if v.liked != Some(now) {
+                        v.comic.likes = if now { v.comic.likes + 1 } else { v.comic.likes.saturating_sub(1) };
+                    }
+                    v.liked = Some(now);
+                }
+                println!("like {id} {now}");
+                Ok(Flow::Redraw(false))
             }
             Act::ToggleFav => {
                 let id = self.top_comic()?.id.clone();
@@ -2663,7 +2682,7 @@ impl App {
                 }
                 let flow = self.act(a).unwrap_or_else(|e| {
                     elog!("error: {e}");
-                    self.stack.push(View::Message(e));
+                    self.stack.push(View::Message(crate::explain(e)));
                     Flow::Redraw(true)
                 });
                 match flow {
@@ -3034,16 +3053,18 @@ mod tests {
         assert!(a.blocked.is_empty());
         let eps: Vec<Ep> = (1..=30).map(|o| Ep { order: o, title: format!("第{o}話") }).collect();
         let done: HashSet<u64> = [1, 3].into_iter().collect();
-        a.stack.push(View::Comic(ComicView { comic: comic(7), desc: "简介 ".repeat(80), eps: eps.clone(), screen: 0, offline: true, fav: Some(true), done: done.clone(), comments: 12 }));
+        a.stack.push(View::Comic(ComicView { comic: comic(7), desc: "简介 ".repeat(80), eps: eps.clone(), screen: 0, offline: true, fav: Some(true), liked: None, done: done.clone(), comments: 12 }));
         a.render();
         check_hits(&a);
         assert!(a.hits.iter().any(|(_, x)| *x == Act::Read(1)));
         assert!(!a.hits.iter().any(|(_, x)| *x == Act::Comments), "offline: no comments");
+        assert!(!a.hits.iter().any(|(_, x)| matches!(x, Act::ToggleLike | Act::ToggleFav)), "offline: no 喜欢, 收藏");
         // Online: a 评论 chip, which needs a login here.
-        a.stack.push(View::Comic(ComicView { comic: comic(7), desc: String::new(), eps: eps.clone(), screen: 0, offline: false, fav: Some(true), done, comments: 12 }));
+        a.stack.push(View::Comic(ComicView { comic: comic(7), desc: String::new(), eps: eps.clone(), screen: 0, offline: false, fav: Some(true), liked: Some(false), done, comments: 12 }));
         a.render();
         check_hits(&a);
         assert!(a.hits.iter().any(|(_, x)| *x == Act::Comments));
+        assert!(a.hits.iter().any(|(_, x)| *x == Act::ToggleLike) && a.hits.iter().any(|(_, x)| *x == Act::ToggleFav));
         assert!(a.act(Act::Comments).err().unwrap().contains("pica login"));
         // A long press on chapters: they wait behind the download running (another comic's), this
         // comic's together and once each; one already in the cache is not asked for again.
