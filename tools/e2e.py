@@ -448,11 +448,16 @@ def main():
                 at = app.mark()
                 app.tap(150, 900)
                 app.wait(r"^page \d+(\.\d)?/6 ", after=at)
+            # Volume 2's first page is made ahead while volume 1 is read.
+            app.wait(r"^warm 第 2 卷\.cbz:\S+ \(\d+ ms\)$", after=pos)
             app.open_menu()
             at = app.mark()
             app.tap_menu("Chapter(true)")
             _, pos = app.wait(r"^reading local 第 2 卷 \(4 files\)$", after=at)
-            app.wait(r"^page 1/4 ", after=pos)
+            text, end = app.wait(r"^page 1/4 ", after=pos)
+            line = text[text.rfind("\n", 0, end) + 1 : text.find("\n", end)]
+            if "[warm]" not in line:
+                raise Fail(f"volume 2 page 1 was not made ahead: {line}")
             app.open_menu()
             at = app.mark()
             app.tap_menu("Quit")

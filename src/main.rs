@@ -550,7 +550,7 @@ pub(crate) fn warm_reset() -> u64 {
 /// Make `page` ahead (at low priority: it must not slow the page being read) for the next reader
 /// in generation `gen`. Long strips are left (their screens take too much memory to hold).
 pub(crate) fn warm(page: &book::Page, w: usize, h: usize, o: &Opts, gen: u64) {
-    let book::Page::Remote(r) = page else { return };
+    let key = page.key();
     // SAFETY: plain syscall; who = 0 is the calling thread on Linux, and nice 10 only lowers it.
     unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 10) };
     let t = Instant::now();
@@ -558,12 +558,12 @@ pub(crate) fn warm(page: &book::Page, w: usize, h: usize, o: &Opts, gen: u64) {
         Ok(g) if g.len() <= 4 => {
             let mut slot = WARM.lock().unwrap_or_else(|e| e.into_inner());
             if WARM_GEN.load(Ordering::Acquire) == gen {
-                println!("warm {} ({:.0} ms)", r.name, t.elapsed().as_secs_f64() * 1e3);
-                *slot = Some((r.name.clone(), g));
+                println!("warm {} ({:.0} ms)", page.name(), t.elapsed().as_secs_f64() * 1e3);
+                *slot = Some((key, g));
             }
         }
         Ok(_) => {}
-        Err(e) => eprintln!("warm {}: {e}", r.name),
+        Err(e) => eprintln!("warm {}: {e}", page.name()),
     }
 }
 
@@ -645,7 +645,14 @@ struct Reader<'a> {
 
 impl<'a> Reader<'a> {
     fn new(o: &'a Opts, w: usize, h: usize) -> Self {
-        let warm = WARM.lock().unwrap_or_else(|e| e.into_inner()).take();
+        // A page made ahead for this book (not one for the book after it, made meanwhile).
+        let warm = {
+            let mut slot = WARM.lock().unwrap_or_else(|e| e.into_inner());
+            match slot.as_ref() {
+                Some((key, _)) if o.pages.iter().any(|p| p.key() == *key) => slot.take(),
+                _ => None,
+            }
+        };
         Reader { o, w, h, wfm: wfm_by_name(&o.wfm).unwrap(), cache: HashMap::new(), jobs: Vec::new(), warm, since_flash: u32::MAX, prev_dark: 0, heading: true }
     }
 
@@ -718,8 +725,8 @@ impl<'a> Reader<'a> {
             self.cache.insert(i, g);
             return Ok("prefetch");
         }
-        if let Some((name, g)) = self.warm.take() {
-            if matches!(&self.o.pages[i], book::Page::Remote(r) if r.name == name) {
+        if let Some((key, g)) = self.warm.take() {
+            if self.o.pages[i].key() == key {
                 self.cache.insert(i, g);
                 return Ok("warm");
             }

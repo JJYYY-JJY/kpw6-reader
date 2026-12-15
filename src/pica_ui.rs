@@ -1290,12 +1290,26 @@ impl App {
 
     fn local_loop(&mut self, d: &mut Display, t: &mut TouchDevice, books: &[shelf::Item], mut i: usize) -> Result<Flow, String> {
         let mut from_start = false;
+        let gen = crate::warm_reset();
         loop {
             let b = &books[i];
             let mut o = self.o.clone();
             o.files = vec![b.arg()];
             o.pages = book::open(&o.files)?;
             o.from_start = from_start;
+            // The next book's first page made ahead, so reading on into it needs no decoding;
+            // after this book's first pages are up, not competing with them.
+            if let Some(next) = books.get(i + 1) {
+                let (arg, dw, dh, oc) = (next.arg(), d.w(), d.h(), o.clone());
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_secs(2));
+                    if let Ok(pages) = book::open(&[arg]) {
+                        if let Some(first) = pages.first() {
+                            crate::warm(first, dw, dh, &oc, gen);
+                        }
+                    }
+                });
+            }
             let bm = crate::Bookmark::new(&o, Some(self.state.as_str()));
             println!("reading local {} ({} files)", b.name, o.pages.len());
             let names: Vec<String> = books.iter().map(|b| b.name.clone()).collect();

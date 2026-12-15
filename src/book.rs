@@ -126,6 +126,15 @@ fn read_file(p: &Path) -> Result<Vec<u8>, String> {
 }
 
 impl Page {
+    /// What tells this page from every other: its file, archive and entry, or remote name.
+    pub fn key(&self) -> String {
+        match self {
+            Page::File(p) => p.to_string_lossy().into_owned(),
+            Page::Zip(z, e) => format!("{}:{}", z.to_string_lossy(), e.name),
+            Page::Remote(r) => r.name.clone(),
+        }
+    }
+
     /// Short name for logs.
     pub fn name(&self) -> String {
         match self {
