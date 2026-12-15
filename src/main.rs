@@ -643,8 +643,10 @@ impl<'a> Reader<'a> {
     }
 
     /// Background work while idle: keep the window around `cur` decoded, nearest page in the
-    /// direction of travel first, then the one after it, then the neighbour behind.
-    fn tick(&mut self, cur: usize, fwd: bool) {
+    /// direction of travel first, then the one after it, then the neighbour behind. True while
+    /// some of it is still running or waiting to start (the caller checks back soon); false once
+    /// the window is all in, when there is nothing to wake up for until the next tap.
+    fn tick(&mut self, cur: usize, fwd: bool) -> bool {
         self.heading = fwd;
         self.reap(cur);
         let n = self.o.pages.len();
@@ -656,15 +658,16 @@ impl<'a> Reader<'a> {
             want[2] = None;
         }
         for p in want.into_iter().flatten() {
-            if self.jobs.len() >= MAX_JOBS {
-                break;
-            }
             if self.cache.contains_key(&p) || self.jobs.iter().any(|j| j.0 == p) {
                 continue;
+            }
+            if self.jobs.len() >= MAX_JOBS {
+                return true;
             }
             let (f, o, w, h) = (self.o.pages[p].clone(), self.o.clone(), self.w, self.h);
             self.jobs.push((p, std::thread::spawn(move || prepare(&f, w, h, &o, &mut Timings::default()))));
         }
+        !self.jobs.is_empty()
     }
 
     fn get(&mut self, i: usize) -> Result<&'static str, String> {
@@ -825,9 +828,13 @@ fn flip_loop(d: &mut Display, t: &mut TouchDevice, o: &Opts, bm: &Bookmark, ctx:
     let mut last_input = Instant::now();
     let mut down_at: Option<(usize, usize)> = None;
     let mut fonts: Option<ui::Fonts> = None;
+    let mut working = r.tick(cur.0, heading);
     while last_input.elapsed() < idle {
-        let evs = t.poll(Duration::from_millis(250)).map_err(|e| e.to_string())?;
-        r.tick(cur.0, heading);
+        // Short waits only while pages are being decoded ahead; then sleep until a tap (or a
+        // signal, which interrupts the wait) or the idle timeout.
+        let wait = if working { Duration::from_millis(100) } else { idle.saturating_sub(last_input.elapsed()) };
+        let evs = t.poll(wait).map_err(|e| e.to_string())?;
+        working = r.tick(cur.0, heading);
         if REDRAW.swap(false, Ordering::Relaxed) {
             println!("redraw (SIGUSR1)");
             r.show(d, cur, heading, true)?;

@@ -84,9 +84,14 @@ def upload(path):
 
 
 def idle_use(secs):
-    """CPU ticks (1/100 s) and context switches of the running app over `secs`."""
+    """CPU ticks (1/100 s) and context switches of the running app over `secs`, after 3 s for
+    work already started (pages decoded ahead, covers) to finish."""
+    time.sleep(3)
     def sample():
-        cmd = ("p=$(pgrep -f 'kpw6.e2e pica ui' | head -1); cut -d' ' -f14,15 /proc/$p/stat; "
+        # The app itself (its command name), not the kpw6-run.sh shell that started it.
+        # (busybox pgrep -x looks at the full path the shell started it by).
+        cmd = ("for d in /proc/[0-9]*; do [ \"$(cat $d/comm 2>/dev/null)\" = kpw6.e2e ] && p=${d#/proc/} && break; done; "
+               "[ -n \"$p\" ] || { echo no app; exit 1; }; cut -d' ' -f14,15 /proc/$p/stat; "
                "cat /proc/$p/task/*/status | awk '/ctxt_switches/ {s += $2} END {print s}'; ls /proc/$p/task | wc -l")
         a, b, n = out(cmd).split("\n")[:3]
         return sum(map(int, a.split())), int(b), int(n)
@@ -305,7 +310,7 @@ def main():
             # Left alone on a page, the app sleeps: CPU time and wakeups over 20 s.
             idle = idle_use(20)
             print(f"      idle on a page: {idle}", flush=True)
-            if idle["cpu_ticks"] > 10 or idle["wakeups_per_s"] > 5:
+            if idle["cpu_ticks"] > 10 or idle["wakeups_per_s"] > 1:
                 raise Fail(f"busy while idle: {idle}")
             at = app.mark()
             app.tap(W // 2, 40)  # top middle = back
@@ -392,6 +397,11 @@ def main():
 
         def categories():
             app.tap_act("Back", "home")
+            # The menus sleep too while nothing loads.
+            idle = idle_use(15)
+            print(f"      idle on the home screen: {idle}", flush=True)
+            if idle["cpu_ticks"] > 10 or idle["wakeups_per_s"] > 1:
+                raise Fail(f"busy while idle: {idle}")
             # Every comic, newest first (the fake server lists 12 down to 1), then most liked.
             app.tap_act("All", "list")
             if sum(k.startswith("Open(") for k in app.hits()) < 5:

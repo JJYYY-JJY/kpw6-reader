@@ -291,6 +291,7 @@ impl Covers {
         }
     }
 
+    /// Covers still loading or waiting to (the screen draws them as they come).
     fn busy(&self) -> bool {
         self.running > 0 || !self.queue.is_empty()
     }
@@ -1768,13 +1769,32 @@ impl App {
                 println!("idle timeout ({}s)", idle.as_secs());
                 return Ok(());
             }
-            let evs = self.t.as_mut().ok_or("no touch")?.poll(Duration::from_millis(100)).map_err(|e| e.to_string())?;
+            // Short waits only while covers or the profile are on their way; a download is
+            // looked at every second; otherwise sleep until a tap, a signal or the idle timeout.
+            let wait = if self.profile_rx.is_some() || self.covers.busy() {
+                Duration::from_millis(100)
+            } else if self.dl.is_some() {
+                Duration::from_secs(1)
+            } else {
+                idle.saturating_sub(last_input.elapsed())
+            };
+            let evs = self.t.as_mut().ok_or("no touch")?.poll(wait).map_err(|e| e.to_string())?;
             if crate::REDRAW.swap(false, Ordering::Relaxed) {
                 println!("redraw (SIGUSR1)");
                 self.render();
                 self.present(true)?;
             }
-            if let Some(u) = self.profile_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            let profile = match self.profile_rx.as_ref().map(|rx| rx.try_recv()) {
+                Some(Ok(u)) => Some(u),
+                // Failed (the sender is gone): stop waiting for it.
+                Some(Err(mpsc::TryRecvError::Disconnected)) => {
+                    self.profile_rx = None;
+                    None
+                }
+                _ => None,
+            };
+            if let Some(u) = profile {
+                self.profile_rx = None;
                 self.user = Some(u);
                 if matches!(self.stack.last(), Some(View::Home)) {
                     self.render();
