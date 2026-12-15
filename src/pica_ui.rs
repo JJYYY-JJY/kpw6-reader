@@ -50,6 +50,8 @@ enum Act {
     Cats,
     Cat(String),
     Recent,
+    /// Every comic, newest first.
+    All,
     Continue,
     Open(usize),
     Prev,
@@ -104,6 +106,8 @@ enum Source {
     Cached,
     /// A keyword search.
     Search(String),
+    /// Every comic (newest first, or another order).
+    All,
 }
 
 struct ListView {
@@ -599,8 +603,9 @@ impl App {
             self.button(Rect::new(PAD + i * (third + 30), y, third, 150), label, T_BTN, Some(Act::Rank(tt)), false);
         }
         y += 150 + 40;
-        self.button(Rect::new(PAD, y, half, 150), "分类", T_BTN, Some(Act::Cats), false);
-        self.button(Rect::new(PAD + half + 30, y, half, 150), "最近阅读", T_BTN, Some(Act::Recent), false);
+        for (i, (label, act)) in [("最新", Act::All), ("分类", Act::Cats), ("最近阅读", Act::Recent)].into_iter().enumerate() {
+            self.button(Rect::new(PAD + i * (third + 30), y, third, 150), label, T_BTN, Some(act), false);
+        }
         y += 150 + 40;
         for (i, (label, act)) in [("本地漫画", Act::Shelf), ("已下载", Act::Cached), ("设置", Act::Settings)].into_iter().enumerate() {
             self.button(Rect::new(PAD + i * (third + 30), y, third, 150), label, T_BTN, Some(act), false);
@@ -1175,7 +1180,7 @@ impl App {
     fn sorts(src: &Source) -> &'static [(&'static str, &'static str)] {
         match src {
             Source::Fav => &pica::SORTS[..2],
-            Source::Cat(_) | Source::By(..) | Source::Search(_) => pica::SORTS,
+            Source::Cat(_) | Source::By(..) | Source::Search(_) | Source::All => pica::SORTS,
             _ => &[],
         }
     }
@@ -1188,6 +1193,7 @@ impl App {
             Source::By(kind, v) => self.api()?.comics_by(kind, v, page, sort).map_err(err),
             Source::Shelf(_) | Source::Cached => Err("本地书架和已下载不分页".into()),
             Source::Search(kw) => self.api()?.search(kw, page, sort).map_err(err),
+            Source::All => self.api()?.comics_by("", "", page, sort).map_err(err),
             Source::Recent => {
                 let comics = self.recent();
                 let total = comics.len() as u64;
@@ -1382,6 +1388,7 @@ impl App {
             Act::Rank(tt) => self.open_list(rank_title(tt), Source::Rank(tt)),
             Act::Cat(name) => self.open_list(&format!("分类 · {name}"), Source::Cat(name)),
             Act::Recent => self.open_list("最近阅读", Source::Recent),
+            Act::All => self.open_list("全部漫画", Source::All),
             Act::Cats => {
                 self.busy("正在加载分类…");
                 let names = self.categories()?;
@@ -1863,7 +1870,7 @@ pub fn run(dir: &Path, args: &[String]) -> Result<(), String> {
 /// `kpw6 pica shot VIEW OUT.png [--no-covers]`.
 pub fn shot(dir: &Path, args: &[String]) -> Result<(), String> {
     let (Some(view), Some(out)) = (args.first(), args.get(1)) else {
-        return Err("用法：kpw6 pica shot home|fav|rank|cats|cat:名称|recent|comic:ID|shelf[:子文件夹]|cached|search|settings|calib|msg 输出.png [--no-covers] [--next N]".into());
+        return Err("用法：kpw6 pica shot home|fav|rank|cats|cat:名称|recent|all|comic:ID|shelf[:子文件夹]|cached|search|settings|calib|msg 输出.png [--no-covers] [--next N]".into());
     };
     let mut app = App::new(dir, None, None, crate::parse(&[])?)?;
     app.no_covers = args.iter().any(|a| a == "--no-covers");
@@ -1876,6 +1883,7 @@ pub fn shot(dir: &Path, args: &[String]) -> Result<(), String> {
         "rank" => Some(Act::Rank("H24")),
         "cats" => Some(Act::Cats),
         "recent" => Some(Act::Recent),
+        "all" => Some(Act::All),
         "settings" => Some(Act::Settings),
         "cached" => Some(Act::Cached),
         "search" => Some(Act::Search),

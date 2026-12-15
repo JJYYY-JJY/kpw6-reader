@@ -464,12 +464,15 @@ impl Client {
         categories_from(&self.call("GET", "categories", None)?)
     }
 
-    /// Comics filtered by `kind`: c (category), t (tag) or a (author), in `sort` order (SORTS).
+    /// Comics filtered by `kind`: c (category), t (tag) or a (author), in `sort` order (SORTS);
+    /// all comics when `kind` is empty.
     pub fn comics_by(&self, kind: &str, value: &str, page: u64, sort: &str) -> Result<Listing> {
-        if !["c", "t", "a"].contains(&kind) {
-            return Err(other(format!("不认识的筛选 {kind}")));
-        }
-        listing_from(&self.call("GET", &format!("comics?page={page}&{kind}={}&s={}", url_encode(value), check_sort(sort)?), None)?)
+        let filter = match kind {
+            "" => String::new(),
+            "c" | "t" | "a" => format!("&{kind}={}", url_encode(value)),
+            _ => return Err(other(format!("不认识的筛选 {kind}"))),
+        };
+        listing_from(&self.call("GET", &format!("comics?page={page}{filter}&s={}", check_sort(sort)?), None)?)
     }
 
     /// Add the comic to the favourites or take it out; returns whether it is in them now.

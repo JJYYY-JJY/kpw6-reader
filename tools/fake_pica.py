@@ -167,6 +167,9 @@ class Handler(BaseHTTPRequestHandler):
         if p.path == "comics/leaderboard":
             off = {"H24": 0, "D7": 3, "D30": 6}.get(q.get("tt", ["H24"])[0], 0)
             return self.ok({"comics": [comic((i + off) % 12 + 1, self.base) for i in range(9)]})
+        if p.path == "comics" and not ("c" in q or "t" in q or "a" in q):
+            docs = [comic(i, self.base) for i in range(12, 0, -1)]
+            return self.ok({"comics": paged(sort_docs(docs, q.get("s", ["dd"])[0]), page, 20)})
         if p.path == "comics" and ("c" in q or "t" in q or "a" in q):
             key, field = next((k, f) for k, f in (("c", "categories"), ("t", "tags"), ("a", "author")) if k in q)
             v = q[key][0]

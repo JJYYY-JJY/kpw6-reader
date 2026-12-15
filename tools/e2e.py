@@ -392,6 +392,14 @@ def main():
 
         def categories():
             app.tap_act("Back", "home")
+            # Every comic, newest first (the fake server lists 12 down to 1), then most liked.
+            app.tap_act("All", "list")
+            if sum(k.startswith("Open(") for k in app.hits()) < 5:
+                raise Fail(f"all comics: {sorted(app.hits())}")
+            at = app.mark()
+            app.tap_act("Sort", "list")
+            app.wait(r"^sort da$", after=at)
+            app.tap_act("Back", "home")
             app.tap_act("Cats", "cats")
             app.shot("cats")
             app.tap_act('Cat("全彩")', "list")
