@@ -783,6 +783,20 @@ def main():
             app.tap_act("Back", "home")
 
         def quit_():
+            # 最近阅读's 清空: two taps; the list and where each comic was left are gone.
+            app.tap_act("Recent", "list")
+            if sum(k.startswith("Open(") for k in app.hits()) < 2:
+                raise Fail(f"最近阅读: {sorted(app.hits())}")
+            at = app.mark()
+            app.tap_act("ClearRecent", "list")
+            app.wait(r"^clear recent armed$", after=at)
+            app.shot("recent-clear-armed")
+            app.tap_act("ClearRecent", "list")
+            app.wait(r"^recent cleared$", after=at)
+            left = out(f"ls {DEV_DIR}").split()
+            if "recent.tsv" in left or "last-ep.txt" in left or any(k.startswith("Open(") for k in app.hits()):
+                raise Fail(f"after 清空: {left}, {sorted(app.hits())}")
+            app.tap_act("Back", "home")
             app.tap_act("Quit")
             end = time.time() + 20
             while time.time() < end:

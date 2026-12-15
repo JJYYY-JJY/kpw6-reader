@@ -68,6 +68,8 @@ enum Act {
     ToggleFav,
     /// Download every chapter of the comic on top (or stop that download).
     Download,
+    /// Forget 最近阅读 (two taps).
+    ClearRecent,
     /// Download only this chapter of the comic on top (a long press on it).
     DownloadEp(u64),
     /// The author's comics.
@@ -353,8 +355,9 @@ struct App {
     /// Whole-comic downloads asked for while another ran: started in turn (id, chapters).
     dl_queue: VecDeque<(String, Vec<u64>)>,
     dl_seen: Option<DlStatus>,
-    /// 退出 tapped once while downloading: the next tap quits (and stops the download).
-    quit_armed: bool,
+    /// An action tapped once that does something hard to undo on the second tap (退出 while
+    /// downloading, 清空 最近阅读); any other tap in between takes it back.
+    armed: Option<Act>,
     dl_at: Instant,
     /// Where the comic screen's download button is (updated in place as the download goes).
     dl_rect: Option<Rect>,
@@ -419,7 +422,7 @@ impl App {
             dl: None,
             dl_queue: VecDeque::new(),
             dl_seen: None,
-            quit_armed: false,
+            armed: None,
             dl_at: Instant::now(),
             dl_rect: None,
         })
@@ -674,7 +677,7 @@ impl App {
         // Bottom: how to read, and the way out.
         let fy = h - FOOT;
         ui::fill(&mut self.canvas, Rect::new(0, fy, w, 3), BLACK);
-        let armed = self.quit_armed;
+        let armed = self.armed == Some(Act::Quit);
         self.button(Rect::new(PAD, fy + 25, 300, FOOT - 50), if armed { "再点退出" } else { "退出" }, T_BTN, Some(Act::Quit), armed);
         let hint_w = w - PAD * 2 - 340;
         let waiting = if armed { self.dl_queue.len() + self.dl.is_some() as usize } else { 0 };
@@ -981,12 +984,21 @@ impl App {
             Some(s) => format!("{} ⇅", s.1),
             None => l.right.clone(),
         };
+        // 最近阅读: 清空 on the right (再点清空 after the first tap).
+        let clear = matches!(l.src, Source::Recent) && !l.items.is_empty();
+        let right = if !clear {
+            right
+        } else if self.armed == Some(Act::ClearRecent) {
+            "再点一次清空".to_string()
+        } else {
+            "清空".to_string()
+        };
         self.header(&l.title, Some("返回"), &right);
-        if order.is_some() {
+        if order.is_some() || clear {
             let rw = self.fonts.width(T_META, &right).min(w / 3);
             let r = Rect::new(w - PAD - rw - 20, 28, rw + 40, HEAD - 56);
             ui::frame(&mut self.canvas, r, 2, GRAY);
-            self.hits.push((Rect::new(r.x, 0, w - r.x, HEAD - 4), Act::Sort));
+            self.hits.push((Rect::new(r.x, 0, w - r.x, HEAD - 4), if clear { Act::ClearRecent } else { Act::Sort }));
         }
         let n = self.rows_per_screen();
         let screens = l.total.max(l.items.len()).div_ceil(n);
@@ -1675,13 +1687,33 @@ impl App {
     // ------------------------------------------------------------------ actions
 
     fn act(&mut self, a: Act) -> Result<Flow, String> {
-        let armed = std::mem::take(&mut self.quit_armed);
+        let armed = self.armed.take() == Some(a.clone());
         match a {
             // While downloading, the first tap says it would stop the download.
             Act::Quit if !armed && (self.dl.is_some() || !self.dl_queue.is_empty()) => {
-                self.quit_armed = true;
+                self.armed = Some(Act::Quit);
                 println!("quit armed: downloading");
                 Ok(Flow::Redraw(false))
+            }
+            // 最近阅读 and where each comic was left (the lists' 读到第 N 话) forgotten, on the
+            // second tap; downloads stay.
+            Act::ClearRecent if !armed => {
+                self.armed = Some(Act::ClearRecent);
+                println!("clear recent armed");
+                Ok(Flow::Redraw(false))
+            }
+            Act::ClearRecent => {
+                for f in [self.recent_path(), self.dir.join("last-ep.txt")] {
+                    match std::fs::remove_file(&f) {
+                        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("{}: {e}", f.display())),
+                        _ => {}
+                    }
+                }
+                if let Some(View::List(l)) = self.stack.last_mut() {
+                    (l.items, l.total, l.screen) = (Vec::new(), 0, 0);
+                }
+                println!("recent cleared");
+                Ok(Flow::Redraw(true))
             }
             Act::Quit => Ok(Flow::Exit),
             Act::Back => {
@@ -2636,6 +2668,23 @@ mod tests {
         std::fs::write(edir.join("pages.tsv"), (1..=10).fold("title\t第二话\n".to_string(), |t, k| t + &format!("{k:04}.jpg\thttp://x/{k}\n"))).unwrap();
         assert_eq!(a.continue_label(&id, 2), "继续阅读 · 第 2 话 · 5/10 页");
         std::fs::remove_dir_all(a.dir.join("cache").join(&id)).unwrap();
+        // 最近阅读's 清空: the first tap asks; the second forgets the list and where each comic
+        // was left, and the home screen's card goes with them.
+        pica_cli::last_ep_store(&a.dir, &id).save(3, 0, "").unwrap();
+        a.act(Act::Recent).unwrap();
+        a.render();
+        check_hits(&a);
+        assert!(a.hits.iter().any(|(_, x)| *x == Act::ClearRecent));
+        a.act(Act::ClearRecent).unwrap();
+        assert_eq!((a.recent().len(), a.armed.clone()), (2, Some(Act::ClearRecent)), "the first tap only asks");
+        a.act(Act::ClearRecent).unwrap();
+        assert!(a.recent().is_empty() && pica_cli::last_eps(&a.dir).is_empty());
+        a.render();
+        check_hits(&a);
+        assert!(!a.hits.iter().any(|(_, x)| *x == Act::ClearRecent));
+        a.act(Act::Back).unwrap();
+        a.render();
+        assert!(!a.hits.iter().any(|(_, x)| *x == Act::Continue));
         // Home leads to settings; a tap there changes the choice, the reader options and the
         // home screen's hint.
         assert!(a.hits.iter().any(|(_, x)| *x == Act::Settings));
@@ -2711,11 +2760,11 @@ mod tests {
         // Waiting to download its other chapter: marked, and taken out of the queue when deleted.
         a.dl_queue.push_back(("abc123".into(), vec![2]));
         // 退出 while downloading: the first tap says so; another tap in between takes it back.
-        assert!(matches!(a.act(Act::Quit), Ok(Flow::Redraw(false))) && a.quit_armed);
+        assert!(matches!(a.act(Act::Quit), Ok(Flow::Redraw(false))) && a.armed == Some(Act::Quit));
         a.render();
         check_hits(&a);
         a.act(Act::Settings).unwrap();
-        assert!(!a.quit_armed);
+        assert!(a.armed.is_none());
         a.act(Act::Back).unwrap();
         a.act(Act::Quit).unwrap();
         assert!(matches!(a.act(Act::Quit), Ok(Flow::Exit)));
