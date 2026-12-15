@@ -43,6 +43,7 @@ mod menu;
 mod pica;
 mod pica_cli;
 mod pica_ui;
+mod pinyin;
 mod progress;
 mod settings;
 mod shelf;

@@ -495,11 +495,27 @@ def main():
             app.tap_act("Back", "home")
 
         def search():
-            # Type "test" on the search keyboard, search, come back; then a hot word.
+            # Pinyin: man + 漫 (3rd), hua + 画 (4th) -> "漫画"; then letters: "test".
             app.tap_act("Search", "search")
+            for c in "man":
+                app.tap_act(f"Key('{c}')", "search")
+            app.shot("search-pinyin")
+            app.tap_act("Pick(2)", "search")
+            for c in "hua":
+                app.tap_act(f"Key('{c}')", "search")
+            app.tap_act("Pick(3)", "search")
+            app.wait(r'^search text "漫画" py ""$')
+            at = app.mark()
+            app.tap_act("DoSearch", "list")
+            app.wait(r"^search 漫画$", after=at)
+            if sum(k.startswith("Open(") for k in app.hits()) < 5:
+                raise Fail(f"search results: {sorted(app.hits())}")
+            app.tap_act("Back", "search")
+            app.tap_act("ClearText", "search")
+            app.tap_act("ToggleCn", "search")
             for c in "test":
                 app.tap_act(f"Key('{c}')", "search")
-            app.wait(r'^search text "test"$')
+            app.wait(r'^search text "test" py ""$')
             app.shot("search-typed")
             app.tap_act("DoSearch", "list")
             app.wait(r"^search test$")
@@ -508,8 +524,9 @@ def main():
                 raise Fail(f"search results: {sorted(h)}")
             app.shot("search-results")
             app.tap_act("Back", "search")
-            if 'SearchWord("test")' not in app.hits():
-                raise Fail("the search is not in 最近搜过")
+            h = app.hits()
+            if 'SearchWord("test")' not in h or 'SearchWord("漫画")' not in h:
+                raise Fail("the searches are not in 最近搜过")
             app.tap_act('SearchWord("测试漫画")', "list")
             app.tap_act("Open(0)", "comic")
             app.tap_act("Back", "list")
