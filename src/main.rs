@@ -16,6 +16,7 @@
 //!   kpw6 render FILE... --out DIR      the page pipeline to PNGs (any machine; compare options)
 //!   kpw6 jpeginfo FILE...              how each JPEG is encoded (headers only)
 //!   kpw6 selftest                      check NEON kernels against scalar oracles (no drawing)
+//!   kpw6 pinyin PY...                  the search keyboard's candidates for pinyin, with timings
 //!   kpw6 sim FILE... [--script S]      the flip reader without screen or touch: S is a page-turn
 //!                                      script (f = forward, b = back, r = redraw; default: to the
 //!                                      end and back), --pause-ms between turns, --refresh-ms per page
@@ -303,6 +304,17 @@ fn main() {
         if let Err(e) = args.get(2).ok_or("usage: kpw6 fbshot OUT.png".to_string()).and_then(|o| cmd_fbshot(o)) {
             eprintln!("error: {e}");
             std::process::exit(1);
+        }
+        return;
+    }
+    if cmd == "pinyin" {
+        // The search keyboard's candidates for each pinyin given, and how long finding them took.
+        for py in &args[2..] {
+            let t = std::time::Instant::now();
+            let c = pinyin::candidates(py);
+            let took = t.elapsed();
+            let shown: Vec<String> = c.iter().take(12).map(|(s, n)| format!("{s}/{n}")).collect();
+            println!("{py}: {} candidates in {:.2} ms: {}", c.len(), took.as_secs_f64() * 1e3, shown.join(" "));
         }
         return;
     }

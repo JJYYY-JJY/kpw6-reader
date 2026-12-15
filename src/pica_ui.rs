@@ -654,8 +654,32 @@ impl App {
         Rect::new(PAD, ir.y + ir.h + 16, self.w() - 2 * PAD, 100)
     }
 
-    /// Candidates shown at once (the row's cells; ‹ and › take the ends).
-    const CAND_PER: usize = 10;
+    /// The candidate row's arrows (‹ and › take the ends) and text size.
+    const CAND_ARROW: usize = 90;
+    const T_CAND: f32 = T_BTN + 4.0;
+
+    /// A candidate's cell: its text with room around it, at least a key wide.
+    fn cand_width(&self, text: &str) -> usize {
+        (self.fonts.width(Self::T_CAND, text) + 56).max(104)
+    }
+
+    /// The candidates of each screenful of the row, as many as fit between the arrows.
+    fn cand_pages(&self, cands: &[(String, usize)]) -> Vec<std::ops::Range<usize>> {
+        let room = self.cand_rect().w - 2 * Self::CAND_ARROW;
+        let (mut pages, mut start, mut used) = (Vec::new(), 0, 0);
+        for (k, c) in cands.iter().enumerate() {
+            let cw = self.cand_width(&c.0).min(room);
+            if used + cw > room {
+                pages.push(start..k);
+                (start, used) = (k, 0);
+            }
+            used += cw;
+        }
+        if start < cands.len() {
+            pages.push(start..cands.len());
+        }
+        pages
+    }
 
     /// Keys: rows of (label, act, width in key units), bottom row first drawn last.
     fn keyboard() -> Vec<Vec<(String, Act, usize)>> {
@@ -704,24 +728,26 @@ impl App {
         // Pinyin candidates: tap one to put it in.
         let cr = self.cand_rect();
         if v.cn {
-            let (_, cands) = pinyin::candidates(&v.py);
+            let cands = pinyin::candidates(&v.py);
+            let pages = self.cand_pages(&cands);
             if cands.is_empty() {
-                let hint = if v.py.is_empty() { "拼音候选字会在这里出现；“拼音”键切换到英文" } else { "没有这个拼音" };
+                let hint = if v.py.is_empty() { "拼音候选会在这里出现；“拼音”键切换到英文" } else { "没有这个拼音" };
                 self.text(cr.x + 8, cr.y + (cr.h - self.line_h(T_META)) / 2, T_META, LIGHT, hint, cr.w - 16);
             } else {
-                let per = Self::CAND_PER;
-                let page = v.cand_page.min((cands.len() - 1) / per);
-                let arrow = 90;
-                let cell = (cr.w - 2 * arrow) / per;
+                let page = v.cand_page.min(pages.len() - 1);
+                let arrow = Self::CAND_ARROW;
                 if page > 0 {
                     self.button(Rect::new(cr.x, cr.y, arrow - 10, cr.h), "‹", T_BTN, Some(Act::CandPage(false)), false);
                 }
-                for (k, ch) in cands.iter().enumerate().skip(page * per).take(per) {
-                    let r = Rect::new(cr.x + arrow + (k - page * per) * cell, cr.y, cell, cr.h);
-                    self.centered(r, T_BTN + 4.0, BLACK, &ch.to_string());
+                let mut x = cr.x + arrow;
+                for k in pages[page].clone() {
+                    let cw = self.cand_width(&cands[k].0).min(cr.w - 2 * arrow);
+                    let r = Rect::new(x, cr.y, cw, cr.h);
+                    self.centered(r, Self::T_CAND, BLACK, &cands[k].0);
                     self.hits.push((r, Act::Pick(k)));
+                    x += cw;
                 }
-                if (page + 1) * per < cands.len() {
+                if page + 1 < pages.len() {
                     self.button(Rect::new(cr.x + cr.w - arrow + 10, cr.y, arrow - 10, cr.h), "›", T_BTN, Some(Act::CandPage(true)), false);
                 }
             }
@@ -1457,28 +1483,38 @@ impl App {
                 Ok(Flow::Redraw(true))
             }
             Act::Key(_) | Act::Backspace | Act::ClearText | Act::Pick(_) | Act::CandPage(_) | Act::ToggleCn => {
+                // The candidates' screenfuls, for space (the first on screen) and ›.
+                let pages = match self.stack.last() {
+                    Some(View::Search(v)) if v.cn && !v.py.is_empty() => self.cand_pages(&pinyin::candidates(&v.py)),
+                    _ => Vec::new(),
+                };
                 let Some(View::Search(v)) = self.stack.last_mut() else { return Err("没有打开搜索".into()) };
                 let empty = |v: &SearchView| v.text.trim().is_empty() && v.py.is_empty();
                 let (was_empty, was_cn) = (empty(v), v.cn);
                 let pick = |v: &mut SearchView, i: usize| {
-                    let (n, cands) = pinyin::candidates(&v.py);
-                    if let Some(&ch) = cands.get(i) {
-                        v.text.push(ch);
+                    if let Some((s, n)) = pinyin::candidates(&v.py).into_iter().nth(i) {
+                        v.text.push_str(&s);
                         v.py.drain(..n);
                         v.cand_page = 0;
                     }
                 };
+                let first_on_screen = pages.get(v.cand_page.min(pages.len().saturating_sub(1))).map_or(0, |r| r.start);
                 match a {
-                    // Pinyin: letters build it, space or a digit picks a candidate on screen.
+                    // Pinyin: letters build it; another key first puts in the first candidate on
+                    // screen (space only that).
                     Act::Key(c) if v.cn && c.is_ascii_lowercase() && v.py.len() < 30 => {
                         v.py.push(c);
                         v.cand_page = 0;
                     }
-                    Act::Key(' ') if v.cn && !v.py.is_empty() => pick(v, v.cand_page * Self::CAND_PER),
-                    Act::Key(c @ '1'..='9') if v.cn && !v.py.is_empty() => pick(v, v.cand_page * Self::CAND_PER + (c as usize - '1' as usize)),
+                    Act::Key(c) if v.cn && !v.py.is_empty() => {
+                        pick(v, first_on_screen);
+                        if c != ' ' && v.py.is_empty() && v.text.chars().count() < 40 {
+                            v.text.push(c);
+                        }
+                    }
                     Act::Key(c) if v.text.chars().count() < 40 && !(c == ' ' && (v.text.is_empty() || v.text.ends_with(' '))) => v.text.push(c),
                     Act::Pick(i) => pick(v, i),
-                    Act::CandPage(fwd) => v.cand_page = if fwd { v.cand_page + 1 } else { v.cand_page.saturating_sub(1) },
+                    Act::CandPage(fwd) => v.cand_page = if fwd { (v.cand_page + 1).min(pages.len().saturating_sub(1)) } else { v.cand_page.saturating_sub(1) },
                     Act::Backspace if !v.py.is_empty() => {
                         v.py.pop();
                         v.cand_page = 0;
@@ -2065,7 +2101,7 @@ mod tests {
         a.render();
         check_hits(&a);
         assert!(a.hits.iter().any(|(_, x)| *x == Act::Key('q')) && a.hits.iter().any(|(_, x)| *x == Act::DoSearch));
-        // Pinyin first: "man" + the 3rd candidate (漫), "hua" + digit 4 (画).
+        // Pinyin first: "man" + the 3rd candidate (漫), "hua" + the 4th (画), "zh" + next screen.
         for c in "man".chars() {
             a.act(Act::Key(c)).unwrap();
         }
@@ -2076,7 +2112,7 @@ mod tests {
         for c in "hua".chars() {
             a.act(Act::Key(c)).unwrap();
         }
-        a.act(Act::Key('4')).unwrap();
+        a.act(Act::Pick(3)).unwrap();
         a.act(Act::Key('z')).unwrap();
         a.act(Act::Key('h')).unwrap();
         a.act(Act::CandPage(true)).unwrap();
@@ -2088,6 +2124,19 @@ mod tests {
         a.act(Act::Backspace).unwrap();
         a.act(Act::Backspace).unwrap();
         a.act(Act::Backspace).unwrap();
+        assert!(matches!(a.stack.last(), Some(View::Search(v)) if v.text.is_empty() && v.py.is_empty()));
+        // Words: space puts in the first; a digit after pinyin puts in the first, then itself.
+        for c in "zhongguo".chars() {
+            a.act(Act::Key(c)).unwrap();
+        }
+        a.render();
+        check_hits(&a);
+        a.act(Act::Key(' ')).unwrap();
+        for c in "ren2".chars() {
+            a.act(Act::Key(c)).unwrap();
+        }
+        assert!(matches!(a.stack.last(), Some(View::Search(v)) if v.text == "中国人2" && v.py.is_empty()), "{:?}", a.stack.last().map(|_| ()));
+        a.act(Act::ClearText).unwrap();
         // Letters: "拼音" off, then the 搜索 key turns dark with the first one.
         assert!(matches!(a.act(Act::ToggleCn).unwrap(), Flow::Redraw(false)));
         assert!(matches!(a.act(Act::Key('a')).unwrap(), Flow::Redraw(false)), "搜索 turns dark");

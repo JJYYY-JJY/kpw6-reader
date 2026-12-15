@@ -502,15 +502,12 @@ def main():
             app.tap_act("Back", "home")
 
         def search():
-            # Pinyin: man + 漫 (3rd), hua + 画 (4th) -> "漫画"; then letters: "test".
+            # Pinyin: "manhua" + its first candidate (the word 漫画); then letters: "test".
             app.tap_act("Search", "search")
-            for c in "man":
+            for c in "manhua":
                 app.tap_act(f"Key('{c}')", "search")
             app.shot("search-pinyin")
-            app.tap_act("Pick(2)", "search")
-            for c in "hua":
-                app.tap_act(f"Key('{c}')", "search")
-            app.tap_act("Pick(3)", "search")
+            app.tap_act("Pick(0)", "search")
             app.wait(r'^search text "漫画" py ""$')
             at = app.mark()
             app.tap_act("DoSearch", "list")

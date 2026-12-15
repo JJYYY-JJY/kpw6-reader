@@ -23,7 +23,8 @@ Kindle Paperwhite 6（Bellatrix4 / MTK HWTCON）上的独立漫画阅读引擎�
    - 主页：继续阅读、我的收藏、排行榜（24 小时 / 7 天 / 30 天）、分类、最近阅读、退出；
    - 列表带封面，点一本看详情和章节；上一页/下一页，或左右滑动；
    - 阅读时点左侧下一页、右侧上一页、顶部中间返回；读完一话自动接下一话；
-   - 搜索：屏幕键盘默认打拼音（候选字简体在前，空格选第一个、数字键选第几个，‹ › 翻候选），
+   - 搜索：屏幕键盘默认打拼音，可以整词打（manhua → 漫画，约 2.9 万个常用词；单字简体在前；
+     空格选第一个，‹ › 翻候选），
      “拼音”键切换到字母；也可以点“最近搜过”和“热门”里的词；结果列表和别的列表一样翻页；
    - 分类、标签、作者、搜索的列表右上角可以换排序：最新 → 最旧 → 最多爱心 → 最多观看；收藏是最新/最旧；
    - 详情页：收藏/取消收藏；“下载全部”在后台把所有话下到 Kindle（再点一下停止），下完的话右上角有个小黑块，
@@ -86,6 +87,8 @@ Kindle Paperwhite 6（Bellatrix4 / MTK HWTCON）上的独立漫画阅读引擎�
   This software is based in part on the work of the Independent JPEG Group.
 - assets/pinyin.txt（搜索的拼音表）：由 tools/gen_pinyin.py 从 m17n 数据库的 zh-py.mim 生成，
   LGPL-2.1-or-later（AIST）；其中的字表来自 Unicode Unihan 数据库（kMandarin、kHanyuPinlu），按 Unicode 许可。
+- assets/pinyin_words.txt（拼音词组）：由 tools/gen_pinyin_words.py 从 libime（fcitx）的 sc.dict 和
+  zh_CN.lm.predict 生成，LGPL-2.1-or-later。
 
 ## 安全规则
 
