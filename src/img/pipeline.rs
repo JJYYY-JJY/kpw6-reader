@@ -568,49 +568,59 @@ pub fn quantize16(img: &mut Gray, dither: Dither) {
 }
 
 /// Floyd–Steinberg to the 16 levels, left to right on even rows and right to left on odd ones.
-/// Errors are kept in 1/16 units in two row buffers; a pixel plus its incoming error is clamped
-/// to 0..255 first, so errors stay bounded (|e| ≤ 8.5 levels·17) and exact levels stay exact.
+/// Errors are kept in 1/16 units; a pixel plus its incoming error is clamped to 0..255 first, so
+/// errors stay bounded (|e| ≤ 8) and exact levels stay exact. Bit-identical to the plain version
+/// in `reference`, but the error to the right and the three below travel in registers, so each
+/// pixel reads one value from the row above and writes one for the row below.
 fn quantize_fs(img: &mut Gray) {
-    // Nearest level for every clamped value (no division in the loop).
-    const NEAREST: [u8; 256] = {
-        let mut t = [0u8; 256];
-        let mut v = 0;
-        while v < 256 {
-            t[v] = ((v * 15 + 127) / 255 * 17) as u8;
-            v += 1;
+    // Incoming error is at most (9 + 7)·8 / 16 = 8 levels' worth either way, so p + error lies
+    // in −8 ..= 263. For each (offset by 8) one word: the level (bits 0-7), the error left over
+    // (bits 8-15, signed) and 7·error + 8 (bits 16-31): the share for the pixel to the right with
+    // the rounding constant of the >> 4 folded in. One load, then a shift, on the serial path.
+    // 512 entries so that `& 511` is the bounds check.
+    const LUT: [i32; 512] = {
+        let mut t = [0i32; 512];
+        let mut i = 0;
+        while i < 272 {
+            let v = if i < 8 { 0 } else if i > 263 { 255 } else { i as i32 - 8 };
+            let q = (v * 15 + 127) / 255 * 17;
+            let e = v - q;
+            t[i] = ((7 * e + 8) << 16) | ((e & 0xff) << 8) | q;
+            i += 1;
         }
         t
     };
     let w = img.w;
+    // Index x + 1 is pixel x; 0 and w + 1 catch the errors that fall off the edges.
     let (mut cur, mut next) = (vec![0i32; w + 2], vec![0i32; w + 2]);
-    // Buffers are offset by one: index x + 1 is pixel x.
     #[inline(always)]
-    fn step(p: &mut u8, err: i32) -> i32 {
-        let v = (*p as i32 + ((err + 8) >> 4)).clamp(0, 255);
-        let q = NEAREST[v as usize];
-        *p = q;
-        v - q as i32
+    fn step(p: &mut u8, err: i32) -> (i32, i32) {
+        let t = LUT[((*p as i32 + 8 + (err >> 4)) & 511) as usize];
+        *p = t as u8;
+        ((t << 16) >> 24, t >> 16)
     }
     for (y, row) in img.px.chunks_exact_mut(w).enumerate() {
+        // carry: 7/16 of the last error (+ 8) for the next pixel; a, b: what the next two cells
+        // below have so far.
+        let (mut carry, mut a, mut b) = (8i32, 0i32, 0i32);
         if y % 2 == 0 {
-            for x in 0..w {
-                let e = step(&mut row[x], cur[x + 1]);
-                cur[x + 2] += 7 * e;
-                next[x] += 3 * e;
-                next[x + 1] += 5 * e;
-                next[x + 2] += e;
+            for ((p, &c), n) in row.iter_mut().zip(&cur[1..=w]).zip(&mut next[..w]) {
+                let e;
+                (e, carry) = step(p, c + carry);
+                *n = a + 3 * e;
+                (a, b) = (b + 5 * e, e);
             }
+            (next[w], next[w + 1]) = (a, b);
         } else {
-            for x in (0..w).rev() {
-                let e = step(&mut row[x], cur[x + 1]);
-                cur[x] += 7 * e;
-                next[x + 2] += 3 * e;
-                next[x + 1] += 5 * e;
-                next[x] += e;
+            for ((p, &c), n) in row.iter_mut().zip(&cur[1..=w]).zip(&mut next[2..]).rev() {
+                let e;
+                (e, carry) = step(p, c + carry);
+                *n = a + 3 * e;
+                (a, b) = (b + 5 * e, e);
             }
+            (next[1], next[0]) = (a, b);
         }
         std::mem::swap(&mut cur, &mut next);
-        next.fill(0);
     }
 }
 
@@ -802,7 +812,7 @@ mod reference {
     /// pushed up a step. Output value = level·17.
     pub fn quantize16(img: &mut Gray, dither: Dither) {
         if dither == Dither::Fs {
-            return super::quantize_fs(img);
+            return quantize_fs(img);
         }
         let w = img.w;
         for (y, row) in img.px.chunks_exact_mut(w).enumerate() {
@@ -818,6 +828,53 @@ mod reference {
                     row.iter_mut().enumerate().for_each(|(x, v)| *v = q(*v, m[x & 63]));
                 }
             }
+        }
+    }
+
+    /// Floyd–Steinberg to the 16 levels, left to right on even rows and right to left on odd ones.
+    /// Errors are kept in 1/16 units in two row buffers; a pixel plus its incoming error is clamped
+    /// to 0..255 first, so errors stay bounded (|e| ≤ 8.5 levels·17) and exact levels stay exact.
+    pub fn quantize_fs(img: &mut Gray) {
+        // Nearest level for every clamped value (no division in the loop).
+        const NEAREST: [u8; 256] = {
+            let mut t = [0u8; 256];
+            let mut v = 0;
+            while v < 256 {
+                t[v] = ((v * 15 + 127) / 255 * 17) as u8;
+                v += 1;
+            }
+            t
+        };
+        let w = img.w;
+        let (mut cur, mut next) = (vec![0i32; w + 2], vec![0i32; w + 2]);
+        // Buffers are offset by one: index x + 1 is pixel x.
+        #[inline(always)]
+        fn step(p: &mut u8, err: i32) -> i32 {
+            let v = (*p as i32 + ((err + 8) >> 4)).clamp(0, 255);
+            let q = NEAREST[v as usize];
+            *p = q;
+            v - q as i32
+        }
+        for (y, row) in img.px.chunks_exact_mut(w).enumerate() {
+            if y % 2 == 0 {
+                for x in 0..w {
+                    let e = step(&mut row[x], cur[x + 1]);
+                    cur[x + 2] += 7 * e;
+                    next[x] += 3 * e;
+                    next[x + 1] += 5 * e;
+                    next[x + 2] += e;
+                }
+            } else {
+                for x in (0..w).rev() {
+                    let e = step(&mut row[x], cur[x + 1]);
+                    cur[x] += 7 * e;
+                    next[x + 2] += 3 * e;
+                    next[x + 1] += 5 * e;
+                    next[x] += e;
+                }
+            }
+            std::mem::swap(&mut cur, &mut next);
+            next.fill(0);
         }
     }
 
@@ -899,7 +956,7 @@ mod tests {
         for (w, h) in [(1272, 130), (65, 70), (1, 3), (100, 1)] {
             let g = test_image(w, h, 3);
             let ramp = Gray { w: 256, h: 70, px: (0..256 * 70).map(|i| (i % 256) as u8).collect() };
-            for d in [Dither::None, Dither::Bayer, Dither::BlueNoise] {
+            for d in [Dither::None, Dither::Bayer, Dither::BlueNoise, Dither::Fs] {
                 for src in [&g, &ramp] {
                     let (mut a, mut b) = (src.clone(), src.clone());
                     quantize16(&mut a, d);

@@ -60,7 +60,7 @@ Kindle Paperwhite 6（Bellatrix4 / MTK HWTCON）上的独立漫画阅读引擎�
 - **锐化**（`--sharpen 0` 关，默认 0.5）：缩小会让线条和文字变软，3×3 反锐化掩模补回来。
 - **抖动**（`--dither fs|bn|bayer|none`，默认 fs）：面板只有 16 级灰，中间的灰用黑白点混出来。
   默认误差扩散（Floyd–Steinberg，蛇形扫描），人眼稍微模糊后的误差比蓝噪声低 2.5–3 倍，
-  PW6 上每页多 30 ms 左右；蓝噪声、网格可在设置里换回。
+  PW6 上每页多 20 ms 左右；蓝噪声、网格可在设置里换回。
 - `kpw6 render 文件... --out 目录` 在任何机器上把处理结果存成 PNG，用来比较参数；
   `kpw6 jpeginfo` 看 JPEG 的编码方式。
 
