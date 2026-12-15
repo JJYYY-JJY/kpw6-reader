@@ -108,9 +108,49 @@ pub fn jpeg_info(data: &[u8]) -> Result<String, String> {
     }
     let (_, h) = turbo::Decoder::new(data, JPEG_MAX_MEMORY)?;
     Ok(format!(
-        "{}x{} comps={} cs={} prec={} prog={} arith={} lossless={} chroma_syms dc={} ac={}",
-        h.width, h.height, h.components, h.color_space, h.precision, h.progressive, h.arith, h.lossless, h.chroma_dc_syms, h.chroma_ac_syms
+        "{}x{} comps={} cs={} prec={} prog={} arith={} lossless={} chroma_syms dc={} ac={} q={}",
+        h.width,
+        h.height,
+        h.components,
+        h.color_space,
+        h.precision,
+        h.progressive,
+        h.arith,
+        h.lossless,
+        h.chroma_dc_syms,
+        h.chroma_ac_syms,
+        jpeg_quality(data).map_or("?".into(), |q| q.to_string())
     ))
+}
+
+/// The IJG quality (1..100) the first quantisation table matches best: its sum against the
+/// standard luminance table's, scaled the way libjpeg scales it. None without a DQT.
+pub fn jpeg_quality(data: &[u8]) -> Option<u32> {
+    const STD: [u32; 64] = [
+        16, 11, 10, 16, 24, 40, 51, 61, 12, 12, 14, 19, 26, 58, 60, 55, 14, 13, 16, 24, 40, 57, 69, 56, 14, 17, 22, 29, 51, 87, 80, 62, 18, 22,
+        37, 56, 68, 109, 103, 77, 24, 35, 55, 64, 81, 104, 113, 92, 49, 64, 78, 87, 103, 121, 120, 101, 72, 92, 95, 98, 112, 100, 103, 99,
+    ];
+    let mut i = 2;
+    while i + 4 <= data.len() && data[i] == 0xFF {
+        let (m, len) = (data[i + 1], u16::from_be_bytes([data[i + 2], data[i + 3]]) as usize);
+        if m == 0xDA || len < 2 {
+            return None;
+        }
+        let seg = data.get(i + 4..i + 2 + len)?;
+        if m == 0xDB && !seg.is_empty() {
+            let wide = seg[0] >> 4 != 0;
+            let vals: Vec<u32> = if wide {
+                seg.get(1..129)?.chunks(2).map(|c| u16::from_be_bytes([c[0], c[1]]) as u32).collect()
+            } else {
+                seg.get(1..65)?.iter().map(|&v| v as u32).collect()
+            };
+            let scale = vals.iter().sum::<u32>() as f64 * 100.0 / STD.iter().sum::<u32>() as f64;
+            let q = if scale <= 100.0 { (200.0 - scale) / 2.0 } else { 5000.0 / scale };
+            return Some(q.round().clamp(1.0, 100.0) as u32);
+        }
+        i += 2 + len;
+    }
+    None
 }
 
 /// Pages from this size up are decoded on both cores (see csrc/jpeg_gray.c).
