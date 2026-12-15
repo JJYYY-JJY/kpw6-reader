@@ -264,6 +264,7 @@ def main():
             h = app.hits()
             first = next(k for k in h if k.startswith("Read("))
             at = app.mark()
+            start = at
             app.tap_act(first)
             app.wait(r"^page 1/12 ", after=at)
             app.shot("page1")
@@ -280,6 +281,8 @@ def main():
             at = app.mark()
             app.tap(round(40 + (1 - 9 / 11) * (W - 80 - 1)), by + bh // 2)
             app.wait(r"^page 10/12 ", after=at)
+            # With this chapter in, the next one is fetched ahead: its list and first 3 pages.
+            app.wait(r"^prefetched \S+ chapter 2 \(3 pages\)$", after=start, timeout=60)
             # A tap between the bars just closes it.
             app.open_menu()
             at = app.mark()

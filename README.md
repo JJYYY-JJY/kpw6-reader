@@ -33,6 +33,7 @@ Kindle Paperwhite 6（Bellatrix4 / MTK HWTCON）上的独立漫画阅读引擎�
      剩余空间不到 300 MB 时“下载全部”会自己停下；命令行 `kpw6 pica cache [rm 漫画id]` 也能看、能删；
    - 15 分钟不操作自动退出，回到 Kindle 主页。
 - 边读边下：页面存到 `/mnt/us/kpw6/pica/cache/漫画id/话/`，下载过的章节和漫画详情可以离线看。
+  这一话的页面下完后，接着取下一话的页面列表和前 3 页，读完一话翻过去不用等网络。
 - 命令行（SSH）也能用：`pica search 关键词`、`fav`、`rank 24h|7d|30d`、`cats`、`cat 分类`、`info 1`、
   `get 漫画 [话|A-B|all]`（先下载），以及
   `sh /mnt/us/kpw6/kpw6-run.sh /mnt/us/kpw6/kpw6 pica read 1 3`。

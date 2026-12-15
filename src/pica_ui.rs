@@ -1375,7 +1375,14 @@ impl App {
             o.pages = pica_cli::remote_pages(&self.dir, id, order, &list, self.fetch.clone());
             o.from_start = from_start;
             let bm = crate::Bookmark::new(&o, Some(self.state.as_str()));
-            let stop = pica_cli::background(&o.pages, bm.position(&o).map_or(0, |p| p.0), 2);
+            // Once this chapter is in, the next one's list and first pages.
+            let next = orders.iter().filter(|&&n| n > order).min().copied();
+            let (dir, idc, fetch) = (self.dir.clone(), id.clone(), self.fetch.clone());
+            let stop = pica_cli::background_then(&o.pages, bm.position(&o).map_or(0, |p| p.0), 2, move |stop| {
+                if let Some(n) = next {
+                    pica_cli::prefetch_chapter(&dir, &idc, n, 3, fetch, stop);
+                }
+            });
             pica_cli::last_ep_store(&self.dir, id).save(order as usize, 0, &title)?;
             self.add_recent(comic, orders.len());
             println!("reading {id} chapter {order} ({} pages)", o.pages.len());

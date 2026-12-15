@@ -426,23 +426,63 @@ pub(crate) fn remote_pages(dir: &Path, id: &str, order: u64, list: &[(String, St
 /// around, so the reader finds them cached. Detached: the process exiting ends them, and so
 /// does setting the returned flag (after the page each thread is on).
 pub(crate) fn background(pages: &[Page], from: usize, threads: usize) -> Arc<AtomicBool> {
+    background_then(pages, from, threads, |_| {})
+}
+
+/// `background`, and when every page has been tried (and nothing stopped it), `then` on the
+/// last thread to finish, with the stop flag.
+pub(crate) fn background_then(pages: &[Page], from: usize, threads: usize, then: impl FnOnce(&AtomicBool) + Send + 'static) -> Arc<AtomicBool> {
     let stop = Arc::new(AtomicBool::new(false));
     let remotes: Arc<Vec<Arc<Remote>>> = Arc::new(pages.iter().filter_map(|p| if let Page::Remote(r) = p { Some(r.clone()) } else { None }).collect());
     let next = Arc::new(AtomicUsize::new(0));
+    let threads = threads.max(1);
+    let left = Arc::new(AtomicUsize::new(threads));
+    let then = Arc::new(Mutex::new(Some(then)));
     for _ in 0..threads {
-        let (remotes, next, stop) = (remotes.clone(), next.clone(), stop.clone());
-        let _ = std::thread::Builder::new().name("pica-dl".into()).spawn(move || loop {
-            let k = next.fetch_add(1, Ordering::Relaxed);
-            if k >= remotes.len() || stop.load(Ordering::Relaxed) {
-                return;
+        let (remotes, next, stop, left, then) = (remotes.clone(), next.clone(), stop.clone(), left.clone(), then.clone());
+        let _ = std::thread::Builder::new().name("pica-dl".into()).spawn(move || {
+            loop {
+                let k = next.fetch_add(1, Ordering::Relaxed);
+                if k >= remotes.len() || stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let r = &remotes[(from + k) % remotes.len()];
+                if let Err(e) = r.ensure_cached() {
+                    eprintln!("pica: {e}");
+                }
             }
-            let r = &remotes[(from + k) % remotes.len()];
-            if let Err(e) = r.ensure_cached() {
-                eprintln!("pica: {e}");
+            if left.fetch_sub(1, Ordering::AcqRel) == 1 && !stop.load(Ordering::Relaxed) {
+                if let Some(f) = then.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    f(&stop);
+                }
             }
         });
     }
     stop
+}
+
+/// Get chapter `order` of comic `id` ready ahead of time: its page list and first `n` pages, so
+/// turning to it from the end of the one before needs no waiting. Stops between pages when
+/// `stop` is set.
+pub(crate) fn prefetch_chapter(dir: &Path, id: &str, order: u64, n: usize, fetch: Arc<dyn Fetch>, stop: &AtomicBool) {
+    let c = client(dir, true).ok();
+    let list = match chapter(c.as_ref(), dir, id, order) {
+        Ok((_, list)) => list,
+        Err(e) => return eprintln!("prefetch {id} chapter {order}: {e}"),
+    };
+    let mut got = 0;
+    for p in remote_pages(dir, id, order, &list, fetch).iter().take(n) {
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        if let Page::Remote(r) = p {
+            match r.ensure_cached() {
+                Ok(_) => got += 1,
+                Err(e) => eprintln!("prefetch: {e}"),
+            }
+        }
+    }
+    println!("prefetched {id} chapter {order} ({got} pages)");
 }
 
 /// Chapters of comic `id` whose pages are all in the cache (they read offline).
@@ -943,6 +983,19 @@ mod tests {
         hits.sort();
         assert_eq!(hits, ["c2p0.jpg", "c2p1.jpg", "c2p2.jpg"], "every page downloaded exactly once");
         assert!(dir.join("cache").join(id).join("2").join("0003.jpg").is_file());
+
+        // Once a chapter is in, `then` runs (once); the next chapter's first pages come ahead,
+        // and nothing comes when stopped.
+        let (tx, rx) = std::sync::mpsc::channel();
+        background_then(&pages, 0, 2, move |_| tx.send(()).unwrap());
+        rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        assert!(rx.recv_timeout(std::time::Duration::from_millis(300)).is_err(), "then runs once");
+        chapter(Some(&c), &dir, id, 1).unwrap();
+        let fetch: Arc<dyn Fetch> = Arc::new(Images(Client::new(net_for(&f), None).unwrap()));
+        prefetch_chapter(&dir, id, 1, 2, fetch.clone(), &AtomicBool::new(true));
+        prefetch_chapter(&dir, id, 1, 2, fetch, &AtomicBool::new(false));
+        let c1: Vec<String> = f.image_hits.lock().unwrap().iter().filter(|h| h.starts_with("c1")).cloned().collect();
+        assert_eq!(c1, ["c1p0.jpg", "c1p1.jpg"]);
 
         // A missing image is an error, not a panic, and leaves no cache file behind.
         let bad = remote_pages(&dir, id, 9, &[("0001.jpg".into(), format!("{}static/missing.jpg", f.api))], Arc::new(Images(Client::new(net_for(&f), None).unwrap())));
