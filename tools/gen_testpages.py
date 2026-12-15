@@ -168,7 +168,11 @@ def main():
     spread.convert("RGB").save(OUT / "spread.jpg", quality=85, subsampling=2)
     page(1800, 2560, "dark page", dark=True).convert("RGB").save(OUT / "dark.jpg", quality=85, subsampling=2)
     scan_like(page(1200, 1704, "scan 1200x1704")).convert("RGB").save(OUT / "scan.jpg", quality=80, subsampling=2)
-    color_page(1200, 1704).save(OUT / "color.jpg", quality=85, subsampling=2)
+    colour = color_page(1200, 1704)
+    colour.save(OUT / "color.jpg", quality=85, subsampling=2)
+    colour.save(OUT / "color.webp", quality=85)
+    colour.save(OUT / "color_lossless.webp", lossless=True)
+    colour.save(OUT / "color.png")
     # A webtoon-style strip: five panels with white gutters between them.
     strip = Image.new("L", (800, 5 * 1300 + 4 * 80), 255)
     for k in range(5):

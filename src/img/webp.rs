@@ -189,35 +189,46 @@ unsafe fn decode_into(data: &[u8], info: &Info, colorspace: WEBP_CSP_MODE, buf: 
     }
 }
 
-/// Lossy still image → its Y plane (limited range, tightly packed, w*h). No RGB conversion.
-pub fn decode_luma(data: &[u8], info: &Info) -> Result<Vec<u8>, String> {
+/// Lossy still image → its Y plane, and with `want_uv` its U and V planes too (limited range,
+/// tightly packed, ceil(w/2) x ceil(h/2) each). No RGB conversion.
+pub fn decode_yuv(data: &[u8], info: &Info, want_uv: bool) -> Result<(Vec<u8>, Option<(Vec<u8>, Vec<u8>)>), String> {
     let n = info.w.checked_mul(info.h).ok_or("libwebp: image too large")?;
     let mut y = spare(n)?;
-    // libwebp always emits U and V; nobody reads them, so both go to one scratch plane that
-    // stays uninitialized as far as Rust is concerned (the MODE_YUV writer only ever stores into
-    // the output planes, row by row from one thread).
+    // libwebp always emits U and V. Unwanted, both go to one scratch plane that stays
+    // uninitialized as far as Rust is concerned (the MODE_YUV writer only ever stores into the
+    // output planes, row by row from one thread).
     let (uv_w, uv_h) = (info.w.div_ceil(2), info.h.div_ceil(2));
-    let mut uv = spare(uv_w * uv_h)?;
+    let mut u = spare(uv_w * uv_h)?;
+    let mut v = if want_uv { spare(uv_w * uv_h)? } else { Vec::new() };
+    let v_ptr = if want_uv { v.as_mut_ptr() } else { u.as_mut_ptr() };
     let yuva = ffi::WebPYUVABuffer {
         y: y.as_mut_ptr(),
-        u: uv.as_mut_ptr(),
-        v: uv.as_mut_ptr(),
+        u: u.as_mut_ptr(),
+        v: v_ptr,
         a: ptr::null_mut(),
         y_stride: int(info.w)?,
         u_stride: int(uv_w)?,
         v_stride: int(uv_w)?,
         a_stride: 0,
         y_size: n,
-        u_size: uv.capacity(),
-        v_size: uv.capacity(),
+        u_size: u.capacity(),
+        v_size: if want_uv { v.capacity() } else { u.capacity() },
         a_size: 0,
     };
-    // SAFETY: y and uv own at least the stated sizes and are not touched until decode_into
-    // returns; writing U and V through the same pointer is harmless.
+    // SAFETY: y, u and v (or u twice) own at least the stated sizes and are not touched until
+    // decode_into returns; writing U and V through the same pointer is harmless.
     unsafe { decode_into(data, info, WEBP_CSP_MODE::MODE_YUV, ffi::WebPDecBuffer__bindgen_ty_1 { YUVA: yuva })? };
-    // SAFETY: decode_into confirmed all h rows of w bytes written at stride w, i.e. y[..n].
+    // SAFETY: decode_into confirmed all h rows of w bytes written at stride w, i.e. y[..n], and
+    // with them all ceil(h/2) rows of the U and V planes at stride uv_w.
     unsafe { y.set_len(n) };
-    Ok(y)
+    if !want_uv {
+        return Ok((y, None));
+    }
+    unsafe {
+        u.set_len(uv_w * uv_h);
+        v.set_len(uv_w * uv_h);
+    }
+    Ok((y, Some((u, v))))
 }
 
 /// Any still image → tightly packed RGB (alpha = false) or non-premultiplied RGBA.

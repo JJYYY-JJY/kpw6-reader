@@ -78,21 +78,24 @@ pub fn decode_page(data: &[u8], webp: WebpDecoder, color: bool) -> Result<(Gray,
     if data.starts_with(&[0xFF, 0xD8]) {
         return decode_jpeg_page(data, |_, _| 8, JPEG_MAX_MEMORY, if alone { SPLIT_MIN_PIXELS } else { usize::MAX }, color);
     }
-    decode_other(data, webp).map(|g| (g, vec![]))
+    decode_other(data, webp, color)
 }
 
-fn decode_other(data: &[u8], webp: WebpDecoder) -> Result<Gray, String> {
+/// WebP and PNG; with `color` also their chroma when they have any (libwebp and PNG routes;
+/// image-webp's fallback stays plain luma).
+fn decode_other(data: &[u8], webp: WebpDecoder, color: bool) -> Result<(Gray, Vec<u8>), String> {
     if data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP" {
         if webp == WebpDecoder::ImageWebp {
-            return decode_webp_image_webp(data);
+            return decode_webp_image_webp(data).map(|g| (g, vec![]));
         }
-        match decode_webp_libwebp(data)? {
-            Fast::Done(g) => Ok(g),
-            Fast::Skip => decode_webp_image_webp(data),
-            Fast::Failed(e) => decode_webp_image_webp(data).map_err(|e2| format!("{e}; image-webp: {e2}")),
+        let mut chroma = Vec::new();
+        match decode_webp_libwebp(data, color.then_some(&mut chroma))? {
+            Fast::Done(g) => Ok((g, chroma)),
+            Fast::Skip => decode_webp_image_webp(data).map(|g| (g, vec![])),
+            Fast::Failed(e) => decode_webp_image_webp(data).map(|g| (g, vec![])).map_err(|e2| format!("{e}; image-webp: {e2}")),
         }
     } else if data.starts_with(b"\x89PNG\r\n\x1a\n") {
-        decode_png(data)
+        decode_png(data, color)
     } else {
         Err("unsupported image format (expected JPEG, WebP or PNG)".into())
     }
@@ -303,20 +306,30 @@ enum Fast {
 /// Still WebP through libwebp. The routes mirror the image-webp ones exactly (plain lossy → Y
 /// plane, everything else → RGB(A) → luma), so the gray output is identical. Err only for
 /// images over the pixel cap, which is checked before anything is allocated.
-fn decode_webp_libwebp(data: &[u8]) -> Result<Fast, String> {
+/// `chroma`: also fill this with the image's chroma (see `decode_page`).
+fn decode_webp_libwebp(data: &[u8], chroma: Option<&mut Vec<u8>>) -> Result<Fast, String> {
     let Some(info) = webp::probe(data) else { return Ok(Fast::Skip) };
     if info.format == webp::Format::Other {
         return Ok(Fast::Skip);
     }
     check_size("webp", info.w as u64, info.h as u64)?;
     let px = if info.format == webp::Format::Lossy && find_plain_vp8_chunk(data).is_some() {
-        webp::decode_luma(data, &info).map(|mut y| {
+        webp::decode_yuv(data, &info, chroma.is_some()).map(|(mut y, uv)| {
             y_plane_to_gray(&mut y);
+            if let (Some(c), Some((u, v))) = (chroma, uv) {
+                *c = uv_to_chroma(&u, &v);
+            }
             y
         })
     } else {
         let alpha = vp8x_alpha_flag(data).unwrap_or(info.has_alpha);
-        webp::decode_rgb(data, &info, alpha).map(|rgb| rgb_to_gray(&rgb, if alpha { 4 } else { 3 }))
+        let bpp = if alpha { 4 } else { 3 };
+        webp::decode_rgb(data, &info, alpha).map(|rgb| {
+            if let Some(c) = chroma {
+                *c = rgb_chroma(&rgb, info.w * bpp, info.w, info.h, bpp);
+            }
+            rgb_to_gray(&rgb, bpp)
+        })
     };
     Ok(match px {
         Ok(px) => Fast::Done(Gray { w: info.w, h: info.h, px }),
@@ -337,6 +350,65 @@ fn vp8x_alpha_flag(d: &[u8]) -> Option<bool> {
     (d.len() >= 21 && &d[12..16] == b"VP8X").then(|| d[20] & 0x10 != 0)
 }
 
+/// VP8's U and V planes (limited range, already at half size) as `decode_page`'s chroma: Cb,Cr
+/// pairs, stretched to full range like a JPEG's.
+fn uv_to_chroma(u: &[u8], v: &[u8]) -> Vec<u8> {
+    let full = |c: u8| (128 + ((c as i32 - 128) * 255 + 112) / 224).clamp(0, 255) as u8;
+    u.iter().zip(v).flat_map(|(&u, &v)| [full(u), full(v)]).collect()
+}
+
+/// Whether RGB(A) rows hold colour worth keeping: on a sample grid, at least 0.5% of pixels
+/// whose channels differ by more than 12 (less cannot reach img::color's "coloured" chroma of
+/// 20). Black-and-white pages saved as RGB then cost nothing extra, like a JPEG with gray tables.
+fn has_colour(px: &[u8], stride: usize, w: usize, h: usize, bpp: usize) -> bool {
+    let st = ((w * h) as f64 / 16000.0).sqrt().max(1.0) as usize;
+    let (mut n, mut coloured) = (0usize, 0usize);
+    for y in (0..h).step_by(st) {
+        let row = &px[y * stride..];
+        for x in (0..w).step_by(st) {
+            let p = &row[x * bpp..x * bpp + 3];
+            let (lo, hi) = (p[0].min(p[1]).min(p[2]), p[0].max(p[1]).max(p[2]));
+            coloured += (hi - lo > 12 && (bpp == 3 || row[x * bpp + 3] > 32)) as usize;
+            n += 1;
+        }
+    }
+    coloured * 200 >= n.max(1)
+}
+
+/// BT.601 full-range chroma of 8-bit RGB(A) rows (`stride` bytes apart; alpha composited over
+/// white), averaged over each 2x2 block: Cb,Cr pairs at half size as `decode_page` returns them.
+/// Empty when the image has (nearly) no colour.
+fn rgb_chroma(px: &[u8], stride: usize, w: usize, h: usize, bpp: usize) -> Vec<u8> {
+    if !has_colour(px, stride, w, h, bpp) {
+        return Vec::new();
+    }
+    let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+    let mut out = vec![0u8; cw * ch * 2];
+    for (cy, o) in out.chunks_exact_mut(cw * 2).enumerate() {
+        let r0 = &px[2 * cy * stride..];
+        let r1 = if 2 * cy + 1 < h { &px[(2 * cy + 1) * stride..] } else { r0 };
+        for (cx, o) in o.chunks_exact_mut(2).enumerate() {
+            let x0 = 2 * cx * bpp;
+            let x1 = if 2 * cx + 1 < w { x0 + bpp } else { x0 };
+            let (mut r, mut g, mut b) = (0i32, 0i32, 0i32);
+            for p in [&r0[x0..x0 + bpp], &r0[x1..x1 + bpp], &r1[x0..x0 + bpp], &r1[x1..x1 + bpp]] {
+                let (pr, pg, pb) = (p[0] as i32, p[1] as i32, p[2] as i32);
+                if bpp == 4 && p[3] < 255 {
+                    let a = p[3] as i32;
+                    let c = |v: i32| (v * a + 255 * (255 - a) + 127) / 255;
+                    (r, g, b) = (r + c(pr), g + c(pg), b + c(pb));
+                } else {
+                    (r, g, b) = (r + pr, g + pg, b + pb);
+                }
+            }
+            // Sums of four: the >> 10 is the 2x2 average and the 1/256 of the coefficients.
+            o[0] = (128 + ((-43 * r - 85 * g + 128 * b) >> 10)).clamp(0, 255) as u8;
+            o[1] = (128 + ((128 * r - 107 * g - 21 * b) >> 10)).clamp(0, 255) as u8;
+        }
+    }
+    out
+}
+
 /// BT.601 luma of RGB, or of RGBA composited over white paper.
 fn rgb_to_gray(px: &[u8], bpp: usize) -> Vec<u8> {
     px.chunks_exact(bpp)
@@ -354,7 +426,7 @@ fn rgb_to_gray(px: &[u8], bpp: usize) -> Vec<u8> {
 
 /// PNG (some PicACG pages are PNG): any bit depth or colour type, expanded to 8-bit, then to
 /// gray like WebP (BT.601 luma, alpha composited over white). Only the first frame of an APNG.
-fn decode_png(data: &[u8]) -> Result<Gray, String> {
+fn decode_png(data: &[u8], color: bool) -> Result<(Gray, Vec<u8>), String> {
     let limits = png::Limits { bytes: (MAX_PIXELS as usize) * 4 + (16 << 20) };
     let mut dec = png::Decoder::new_with_limits(Cursor::new(data), limits);
     dec.set_transformations(png::Transformations::normalize_to_color8());
@@ -376,6 +448,7 @@ fn decode_png(data: &[u8]) -> Result<Gray, String> {
     if fi.bit_depth != png::BitDepth::Eight || fi.line_size < w * bpp || buf.len() < fi.line_size * h {
         return Err("png: unexpected output layout".into());
     }
+    let chroma = if color && bpp >= 3 { rgb_chroma(&buf, fi.line_size, w, h, bpp) } else { Vec::new() };
     let mut px = Vec::with_capacity(w * h);
     for row in buf.chunks_exact(fi.line_size).take(h) {
         let row = &row[..w * bpp];
@@ -385,7 +458,7 @@ fn decode_png(data: &[u8]) -> Result<Gray, String> {
             _ => px.extend(rgb_to_gray(row, bpp)),
         }
     }
-    Ok(Gray { w, h, px })
+    Ok((Gray { w, h, px }, chroma))
 }
 
 fn decode_webp_generic(data: &[u8]) -> Result<Gray, String> {
@@ -568,6 +641,49 @@ mod tests {
         assert!(one.px == two.px);
         let luma = decode_jpeg_with(&data, |_, _| 8, JPEG_MAX_MEMORY, usize::MAX, false).unwrap();
         assert!(one.px != luma.px, "colour page should get colour-aware gray");
+    }
+
+    fn png_bytes(w: usize, h: usize, ct: png::ColorType, px: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut e = png::Encoder::new(&mut out, w as u32, h as u32);
+        e.set_color(ct);
+        e.set_depth(png::BitDepth::Eight);
+        e.write_header().unwrap().write_image_data(px).unwrap();
+        out
+    }
+
+    #[test]
+    fn png_and_webp_pages_get_colour_aware_gray() {
+        // Isoluminant red/green squares: plain luma flattens them, the colour route keeps them
+        // apart; with alpha too; a gray PNG has no chroma at all.
+        let (w, h) = (200, 120);
+        let rgb: Vec<u8> = (0..w * h).flat_map(|i| if (i % w / 25 + i / w / 25) % 2 == 0 { [230, 40, 40] } else { [0, 150, 60] }).collect();
+        let rgba: Vec<u8> = rgb.chunks(3).flat_map(|p| [p[0], p[1], p[2], 255]).collect();
+        for (ct, px) in [(png::ColorType::Rgb, &rgb), (png::ColorType::Rgba, &rgba)] {
+            let data = png_bytes(w, h, ct, px);
+            let luma = decode_gray_with(&data, WebpDecoder::Libwebp, false).unwrap();
+            let col = decode_gray_with(&data, WebpDecoder::Libwebp, true).unwrap();
+            assert!((luma.px[0] as i32 - luma.px[30] as i32).abs() <= 3);
+            assert!((col.px[0] as i32 - col.px[30] as i32).abs() >= 40, "{ct:?}: {} {}", col.px[0], col.px[30]);
+        }
+        let gray: Vec<u8> = (0..w * h).map(|i| (i % 251) as u8).collect();
+        let (_, chroma) = decode_page(&png_bytes(w, h, png::ColorType::Grayscale, &gray), WebpDecoder::Libwebp, true).unwrap();
+        assert!(chroma.is_empty());
+        // The generated colour page as JPEG, lossy WebP (U/V planes) and lossless WebP (RGB)
+        // comes out nearly the same, and unlike its plain luma.
+        let gen = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/generated/");
+        let Ok(jpg) = std::fs::read(format!("{gen}color.jpg")) else { return };
+        let reference = decode_gray_with(&jpg, WebpDecoder::Libwebp, true).unwrap();
+        for name in ["color.webp", "color_lossless.webp", "color.png"] {
+            let Ok(data) = std::fs::read(format!("{gen}{name}")) else { continue };
+            let (_, chroma) = decode_page(&data, WebpDecoder::Libwebp, true).unwrap();
+            assert_eq!(chroma.len(), reference.w.div_ceil(2) * reference.h.div_ceil(2) * 2, "{name}");
+            let col = decode_gray_with(&data, WebpDecoder::Libwebp, true).unwrap();
+            let luma = decode_gray_with(&data, WebpDecoder::Libwebp, false).unwrap();
+            let mad = |a: &Gray, b: &Gray| a.px.iter().zip(&b.px).map(|(&x, &y)| (x as i64 - y as i64).abs()).sum::<i64>() as f64 / a.px.len() as f64;
+            assert!(mad(&col, &reference) < 6.0, "{name}: {}", mad(&col, &reference));
+            assert!(mad(&col, &luma) > 2.0, "{name}: {}", mad(&col, &luma));
+        }
     }
 
     /// Whether the fixture has real colour (the fixtures are photos of colour scenes).
@@ -853,7 +969,7 @@ mod webp_tests {
     /// gray image of the image-webp reference route.
     fn assert_same(data: &[u8], what: &str) {
         let reference = decode_gray_with(data, WebpDecoder::ImageWebp, false).unwrap_or_else(|e| panic!("{what}: image-webp: {e}"));
-        let fast = match decode_webp_libwebp(data) {
+        let fast = match decode_webp_libwebp(data, None) {
             Ok(Fast::Done(g)) => g,
             Ok(Fast::Skip) => panic!("{what}: libwebp skipped the file"),
             Ok(Fast::Failed(e)) | Err(e) => panic!("{what}: libwebp: {e}"),
@@ -931,7 +1047,7 @@ mod webp_tests {
             // Make the RIFF size match what is left, so only the VP8 data is short.
             let riff = (d.len() - 8) as u32;
             d[4..8].copy_from_slice(&riff.to_le_bytes());
-            assert!(matches!(decode_webp_libwebp(&d), Ok(Fast::Failed(_) | Fast::Skip)), "cut at {cut}");
+            assert!(matches!(decode_webp_libwebp(&d, None), Ok(Fast::Failed(_) | Fast::Skip)), "cut at {cut}");
             let got = decode_gray_with(&d, WebpDecoder::Libwebp, false).map(|g| g.px);
             let want = decode_gray_with(&d, WebpDecoder::ImageWebp, false).map(|g| g.px);
             assert_eq!(got.is_ok(), want.is_ok(), "cut at {cut}");

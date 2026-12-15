@@ -197,3 +197,15 @@ JPEG 140–305 ms，有损 WebP 约 650 ms。
 - 改了 C 文件头代码后，损坏文件测试抓到一个越界读：SOS 里的表号是 4 位，libjpeg 到开始扫描时才检查，提前读表要自己检查范围。
   变异测试（含新加的彩色路径）全部通过。
 
+### WebP / PNG 彩色转灰（PW6，best of 5，1272×1696 输出）
+
+| 页面 | 只用亮度（`--luma`） | 彩色转灰（默认） |
+|---|---|---|
+| page_tall.webp（有损，黑白） | 258 ms | 265 ms |
+| page_tall_lossless.webp（无损，黑白） | 148 ms | 147 ms |
+| color.webp（有损） | 72 ms | 95 ms |
+| color_lossless.webp | 78 ms | 114 ms |
+| color.png | 74 ms | 112 ms |
+
+有损 WebP 直接拿 libwebp 的 U/V 平面（本来就会解出来）；无损 WebP 和 PNG 从 RGB 算 2×2 平均的
+Cb/Cr，先在约 16000 个点上抽样，几乎没有颜色的页面（黑白页存成 RGB）直接跳过。
