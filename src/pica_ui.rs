@@ -941,8 +941,13 @@ impl App {
             if !c.author.is_empty() {
                 meta.push(c.author.clone());
             }
-            if c.eps > 0 {
-                meta.push(format!("{} 话", c.eps));
+            // 最近阅读: the chapter it was left at, of how many.
+            let at = matches!(l.src, Source::Recent).then(|| pica_cli::last_ep(&self.dir, &c.id)).flatten();
+            match at {
+                Some(o) if c.eps > 0 => meta.push(format!("读到第 {o}/{} 话", c.eps)),
+                Some(o) => meta.push(format!("读到第 {o} 话")),
+                None if c.eps > 0 => meta.push(format!("{} 话", c.eps)),
+                None => {}
             }
             if c.pages > 0 {
                 meta.push(format!("{} 页", c.pages));
@@ -2211,6 +2216,16 @@ mod tests {
         a.render();
         check_hits(&a);
         assert!(a.hits.iter().any(|(_, x)| *x == Act::Continue));
+        // Where it was left: the chapter, then the page of the chapter's saved list.
+        let id = comic(1).id;
+        assert_eq!(a.continue_label(&id, 2), "继续阅读 · 第 2 话");
+        crate::progress::Progress::new(Path::new(&a.state), &[format!("pica:{id}:2")]).save(4, 0, "0005.jpg").unwrap();
+        assert_eq!(a.continue_label(&id, 2), "继续阅读 · 第 2 话 · 第 5 页");
+        let edir = a.dir.join("cache").join(&id).join("2");
+        std::fs::create_dir_all(&edir).unwrap();
+        std::fs::write(edir.join("pages.tsv"), (1..=10).fold("title\t第二话\n".to_string(), |t, k| t + &format!("{k:04}.jpg\thttp://x/{k}\n"))).unwrap();
+        assert_eq!(a.continue_label(&id, 2), "继续阅读 · 第 2 话 · 5/10 页");
+        std::fs::remove_dir_all(a.dir.join("cache").join(&id)).unwrap();
         // Home leads to settings; a tap there changes the choice, the reader options and the
         // home screen's hint.
         assert!(a.hits.iter().any(|(_, x)| *x == Act::Settings));

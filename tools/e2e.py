@@ -415,6 +415,12 @@ def main():
             text, end = app.wait(rf"^home 继续阅读 · 第 {last_chapter[0]} 话 · (\d+)/(\d+) 页$", after=at)
             card = re.search(r"(\d+)/(\d+) 页$", text[text.rfind("\n", 0, end) + 1 : end]).groups()
             app.shot("home-continue")
+            # 最近阅读: the comic just read, first.
+            app.tap_act("Recent", "list")
+            if "Open(0)" not in app.hits():
+                raise Fail(f"最近阅读 is empty: {sorted(app.hits())}")
+            app.shot("recent")
+            app.tap_act("Back", "home")
             at = app.mark()
             app.tap_act("Continue")
             app.wait(rf"^reading c0\S+ chapter {last_chapter[0]} ", after=at)
