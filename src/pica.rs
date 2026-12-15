@@ -139,6 +139,10 @@ pub struct Comic {
     pub finished: bool,
     pub likes: u64,
     pub categories: Vec<String>,
+    /// Tags (only in a comic's details).
+    pub tags: Vec<String>,
+    /// In the user's favourites (only in a comic's details).
+    pub fav: Option<bool>,
     /// Cover image URL ("" when the listing has none).
     pub thumb: String,
 }
@@ -174,6 +178,13 @@ fn n(v: &Value, k: &str) -> u64 {
     v.get(k).and_then(|x| x.as_u64().or_else(|| x.as_str().and_then(|s| s.parse().ok()))).unwrap_or(0)
 }
 
+fn strings(v: &Value, k: &str) -> Vec<String> {
+    let mut out: Vec<String> = v.get(k).and_then(Value::as_array).map(|a| a.iter().filter_map(|c| c.as_str()).map(|c| c.trim().to_string()).filter(|c| !c.is_empty()).collect()).unwrap_or_default();
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|c| seen.insert(c.clone()));
+    out
+}
+
 pub fn comic_from(v: &Value) -> Comic {
     Comic {
         id: s(v, "_id"),
@@ -183,11 +194,9 @@ pub fn comic_from(v: &Value) -> Comic {
         pages: n(v, "pagesCount"),
         finished: v.get("finished").and_then(Value::as_bool).unwrap_or(false),
         likes: n(v, "likesCount").max(n(v, "totalLikes")),
-        categories: v
-            .get("categories")
-            .and_then(Value::as_array)
-            .map(|a| a.iter().filter_map(|c| c.as_str().map(String::from)).collect())
-            .unwrap_or_default(),
+        categories: strings(v, "categories"),
+        tags: strings(v, "tags"),
+        fav: v.get("isFavourite").and_then(Value::as_bool),
         thumb: v.get("thumb").map(|t| (s(t, "fileServer"), s(t, "path"))).filter(|(f, p)| !f.is_empty() && !p.is_empty()).map(|(f, p)| image_url(&f, &p)).unwrap_or_default(),
     }
 }
@@ -442,7 +451,26 @@ impl Client {
 
     /// Comics of one category, newest first.
     pub fn category(&self, name: &str, page: u64) -> Result<Listing> {
-        listing_from(&self.call("GET", &format!("comics?page={page}&c={}&s=dd", url_encode(name)), None)?)
+        self.comics_by("c", name, page)
+    }
+
+    /// Comics filtered by `kind`: c (category), t (tag) or a (author); newest first.
+    pub fn comics_by(&self, kind: &str, value: &str, page: u64) -> Result<Listing> {
+        if !["c", "t", "a"].contains(&kind) {
+            return Err(other(format!("不认识的筛选 {kind}")));
+        }
+        listing_from(&self.call("GET", &format!("comics?page={page}&{kind}={}&s=dd", url_encode(value)), None)?)
+    }
+
+    /// Add the comic to the favourites or take it out; returns whether it is in them now.
+    pub fn favourite(&self, id: &str) -> Result<bool> {
+        check_id(id)?;
+        let d = self.call("POST", &format!("comics/{id}/favourite"), Some(&json!({})))?;
+        match d.get("action").and_then(Value::as_str) {
+            Some("favourite") => Ok(true),
+            Some("un_favourite") => Ok(false),
+            a => Err(other(format!("收藏的回复看不懂：{a:?}"))),
+        }
     }
 
     /// `tt`: H24, D7 or D30.

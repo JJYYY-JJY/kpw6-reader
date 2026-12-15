@@ -13,8 +13,9 @@
 use std::io::{BufRead, IsTerminal, Write};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::book::{Fetch, Page, Remote};
 use crate::pica::{self, Client, Comic, Error, Listing, Net};
@@ -33,6 +34,8 @@ kpw6 pica fav [--page N]          我的收藏
 kpw6 pica rank [24h|7d|30d]       排行榜
 kpw6 pica cats                    分类列表
 kpw6 pica cat 分类名 [--page N]   某个分类的漫画
+kpw6 pica tag 标签 [--page N]     某个标签的漫画
+kpw6 pica author 作者 [--page N]  某个作者的漫画
 kpw6 pica info 漫画               详情和章节列表
 kpw6 pica read 漫画 [话] [阅读器选项]   在线阅读（默认上次读到的那话，没有就第 1 话）；
                                   要接管屏幕：sh /mnt/us/kpw6/kpw6-run.sh /mnt/us/kpw6/kpw6 pica read ...
@@ -90,10 +93,18 @@ pub fn main(args: &[String]) -> Result<(), String> {
             }
             Ok(())
         }
-        "cat" => {
+        "cat" | "tag" | "author" => {
             let (page, words) = page_opt(rest)?;
-            let name = words.first().ok_or("用法：kpw6 pica cat 分类名 [--page N]")?;
-            show_listing(&dir, &client(&dir, true)?.category(name, page)?)
+            let name = words.join(" ");
+            if name.is_empty() {
+                return Err(format!("用法：kpw6 pica {cmd} 名字 [--page N]"));
+            }
+            let kind = match cmd {
+                "cat" => "c",
+                "tag" => "t",
+                _ => "a",
+            };
+            show_listing(&dir, &client(&dir, true)?.comics_by(kind, &name, page)?)
         }
         // Debugging: the raw JSON of a GET endpoint.
         "api" => {
@@ -430,6 +441,99 @@ pub(crate) fn background(pages: &[Page], from: usize, threads: usize) -> Arc<Ato
         });
     }
     stop
+}
+
+/// Chapters of comic `id` whose pages are all in the cache (they read offline).
+pub(crate) fn complete_eps(dir: &Path, id: &str) -> HashSet<u64> {
+    let cdir = dir.join("cache").join(id);
+    let Ok(rd) = std::fs::read_dir(&cdir) else { return HashSet::new() };
+    rd.flatten()
+        .filter_map(|e| e.file_name().to_str().and_then(|n| n.parse::<u64>().ok()))
+        .filter(|order| {
+            let edir = cdir.join(order.to_string());
+            let Ok(text) = std::fs::read_to_string(edir.join("pages.tsv")) else { return false };
+            let files: Vec<&str> = text.lines().skip(1).filter_map(|l| l.split('\t').next()).collect();
+            !files.is_empty() && files.iter().all(|f| edir.join(f).is_file())
+        })
+        .collect()
+}
+
+/// How a whole-comic download is going.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DlStatus {
+    pub eps_total: usize,
+    /// Chapters finished (all pages there) and chapters that failed.
+    pub eps_done: usize,
+    pub eps_failed: usize,
+    pub pages: usize,
+    pub finished: bool,
+}
+
+/// Download chapters `orders` of comic `id` in the background, 2 pages at a time, one chapter
+/// after another, so they read offline. Setting `stop` ends it after the pages in flight.
+pub(crate) struct Download {
+    pub id: String,
+    pub status: Arc<Mutex<DlStatus>>,
+    pub stop: Arc<AtomicBool>,
+}
+
+impl Download {
+    pub fn start(dir: &Path, id: &str, orders: Vec<u64>) -> Result<Download, String> {
+        let c = client(dir, true)?;
+        let fetch: Arc<dyn Fetch> = Arc::new(Images(client(dir, true)?));
+        let status = Arc::new(Mutex::new(DlStatus { eps_total: orders.len(), ..Default::default() }));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (st, sp, dir, idc) = (status.clone(), stop.clone(), dir.to_path_buf(), id.to_string());
+        std::thread::Builder::new()
+            .name("pica-get".into())
+            .spawn(move || {
+                let bump = |f: &dyn Fn(&mut DlStatus)| f(&mut st.lock().unwrap_or_else(|e| e.into_inner()));
+                for order in orders {
+                    if sp.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let list = match chapter(Some(&c), &dir, &idc, order) {
+                        Ok((_, list)) => list,
+                        Err(e) => {
+                            eprintln!("download {idc} chapter {order}: {e}");
+                            bump(&|s| s.eps_failed += 1);
+                            continue;
+                        }
+                    };
+                    let pages = remote_pages(&dir, &idc, order, &list, fetch.clone());
+                    let (next, errs) = (AtomicUsize::new(0), AtomicUsize::new(0));
+                    std::thread::scope(|s| {
+                        for _ in 0..2 {
+                            s.spawn(|| loop {
+                                if sp.load(Ordering::Relaxed) {
+                                    return;
+                                }
+                                let Some(Page::Remote(r)) = pages.get(next.fetch_add(1, Ordering::Relaxed)) else { return };
+                                match r.ensure_cached() {
+                                    Ok(_) => bump(&|s| s.pages += 1),
+                                    Err(e) => {
+                                        eprintln!("download: {e}");
+                                        errs.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                }
+                            });
+                        }
+                    });
+                    if sp.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let failed = errs.into_inner() > 0;
+                    bump(&|s| if failed { s.eps_failed += 1 } else { s.eps_done += 1 });
+                }
+                bump(&|s| s.finished = true);
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(Download { id: id.to_string(), status, stop })
+    }
+
+    pub fn status(&self) -> DlStatus {
+        self.status.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
 }
 
 fn parse_ep(arg: &str) -> Option<u64> {

@@ -24,6 +24,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 API_KEY = "C69BAF41DA5ABD1FFEDC6D2FEA56B"
 SECRET = '~d}$Q7$eIni=V)9\\RK/P.RM4;9[7|@/CA}b~OW!3?EV`:<>M7pddUBL5n|0/*Cn'
 IMAGES = ["page_tall.jpg", "page_big.jpg", "spread.jpg", "page_tall.webp", "dark.jpg", "page_tall_lossless.webp"]
+TAGS = ["标签甲", "標籤乙", "Tag C", "很长很长很长的标签名字", "丁", "戊己庚"]
+FAVS = set()
 CATEGORIES = ["全彩", "長篇", "短篇", "純愛", "生肉", "同人", "百合花園", "單行本", "WEBTOON", "東方", "Cosplay", "歐美"]
 
 
@@ -43,6 +45,7 @@ def comic(n, base):
         "epsCount": eps,
         "finished": n % 2 == 0,
         "categories": [CATEGORIES[n % len(CATEGORIES)], "長篇"],
+        "tags": TAGS[n % 3 :],
         "thumb": {"fileServer": base, "path": f"tobeimg/sig/rs:fill:300:400:0/g:sm/{b64}.jpg", "originalName": "cover.jpg"},
         "likesCount": 100 * n,
         "totalLikes": 100 * n,
@@ -113,6 +116,11 @@ class Handler(BaseHTTPRequestHandler):
             docs = [comic(i, self.base) for i in range(1, 13) if kw in comic(i, self.base)["title"] or kw in comic(i, self.base)["author"]]
             return self.ok({"comics": paged(docs, page, 20)})
         if p.path.startswith("comics/") and p.path.endswith("/favourite"):
+            i = p.path.split("/")[1]
+            if i in FAVS:
+                FAVS.discard(i)
+                return self.ok({"action": "un_favourite"})
+            FAVS.add(i)
             return self.ok({"action": "favourite"})
         self.send(404, b'{"code":404,"message":"not found"}')
 
@@ -146,8 +154,10 @@ class Handler(BaseHTTPRequestHandler):
         if p.path == "comics/leaderboard":
             off = {"H24": 0, "D7": 3, "D30": 6}.get(q.get("tt", ["H24"])[0], 0)
             return self.ok({"comics": [comic((i + off) % 12 + 1, self.base) for i in range(9)]})
-        if p.path == "comics" and "c" in q:
-            docs = [comic(i, self.base) for i in range(1, 13) if q["c"][0] in comic(i, self.base)["categories"]]
+        if p.path == "comics" and ("c" in q or "t" in q or "a" in q):
+            key, field = next((k, f) for k, f in (("c", "categories"), ("t", "tags"), ("a", "author")) if k in q)
+            v = q[key][0]
+            docs = [comic(i, self.base) for i in range(1, 13) if (v == comic(i, self.base)[field] if field == "author" else v in comic(i, self.base)[field])]
             return self.ok({"comics": paged(docs, page, 20)})
         if len(parts) >= 2 and parts[0] == "comics" and parts[1].startswith("c0"):
             n = int(parts[1], 16) & 0xFFFF
@@ -155,7 +165,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(400, b'{"code":400,"error":"1014","message":"comic not found"}')
             c = comic(n, self.base)
             if len(parts) == 2:
-                return self.ok({"comic": c})
+                return self.ok({"comic": dict(c, isFavourite=c["_id"] in FAVS)})
             if parts[2:] == ["eps"]:
                 total = c["epsCount"]
                 # Newest first, as the real server lists them.

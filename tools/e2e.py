@@ -187,6 +187,35 @@ def main():
             time.sleep(1)
             app.shot("comic")
 
+        def comic_extras():
+            # Favourite on, then off again (the fake server keeps the state).
+            for want in ("true", "false"):
+                at = app.mark()
+                app.tap_act("ToggleFav")
+                _, pos = app.wait(rf"^favourite c0\S+ {want}$", after=at)
+                app.wait(r"^screen comic$", after=pos)
+            # The author's comics and a tag's, each then back.
+            app.tap_act("Author", "list")
+            app.shot("author")
+            app.tap_act("Back", "comic")
+            tag = next((k for k in app.hits() if k.startswith("Tag(")), None)
+            if not tag:
+                raise Fail(f"no tag chips; have {sorted(app.hits())}")
+            app.tap_act(tag, "list")
+            app.tap_act("Back", "comic")
+            # Download every chapter (2 of 12 pages); the button goes and the chapters get marks.
+            at = app.mark()
+            app.tap_act("Download")
+            _, pos = app.wait(r"^download c0\S+ 2/2 chapters, 0 failed, 24 pages, done$", after=at, timeout=180)
+            app.wait(r"^screen comic$", after=pos)
+            time.sleep(0.5)
+            app.shot("comic-downloaded")
+            if "Download" in app.hits():
+                raise Fail("download button still there after every chapter is in")
+            n = out(f"ls {DEV_DIR}/cache/c00000000000000000000007/1 {DEV_DIR}/cache/c00000000000000000000007/2 | grep -c '^0'").strip()
+            if n != "24":
+                raise Fail(f"{n} pages in the cache, want 24")
+
         def read():
             h = app.hits()
             first = next(k for k in h if k.startswith("Read("))
@@ -326,7 +355,7 @@ def main():
                 time.sleep(0.5)
             raise Fail("kpw6-run.sh did not finish after Quit")
 
-        for name, fn in [("start", start), ("ranking + swipe", ranking), ("comic", comic_page), ("read + back", read),
+        for name, fn in [("start", start), ("ranking + swipe", ranking), ("comic", comic_page), ("fav, author, tag, download", comic_extras), ("read + back", read),
                          ("next chapter", next_chapter), ("continue", resume), ("categories", categories), ("settings", settings),
                          ("quit", quit_)]:
             step(name, fn)
@@ -346,7 +375,7 @@ def main():
         print(f"{'PASS' if ok else 'FAIL'}  {name:18} {info}")
     peak = max([int(m) for m in re.findall(r"rss=(\d+)KB", open(os.path.join(a.out, "ui.log")).read())] or [0])
     print(f"peak RSS while reading: {peak} KB; screenshots and ui.log in {a.out}")
-    sys.exit(0 if results and all(ok for _, ok, _ in results) and len(results) == 9 else 1)
+    sys.exit(0 if results and all(ok for _, ok, _ in results) and len(results) == 10 else 1)
 
 
 if __name__ == "__main__":

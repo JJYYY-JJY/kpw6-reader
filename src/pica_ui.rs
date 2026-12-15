@@ -18,7 +18,7 @@ use crate::hal::input::{Phase, TouchDevice};
 use crate::img::decode::{decode_gray_with, WebpDecoder};
 use crate::img::pipeline::{self, Filter, Gray};
 use crate::pica::{self, Client, Comic, Ep, Listing};
-use crate::pica_cli::{self, Images};
+use crate::pica_cli::{self, DlStatus, Download, Images};
 use crate::settings::{Settings, ITEMS};
 use crate::ui::{self, Fonts, Rect, BLACK, GRAY, LIGHT, WHITE};
 use crate::{Opts, Outcome};
@@ -55,6 +55,13 @@ enum Act {
     Settings,
     /// Next choice of settings item i.
     Toggle(usize),
+    /// Add the comic on top to the favourites, or take it out.
+    ToggleFav,
+    /// Download every chapter of the comic on top (or stop that download).
+    Download,
+    /// The author's comics.
+    Author,
+    Tag(String),
 }
 
 #[derive(Clone, Debug)]
@@ -63,6 +70,8 @@ enum Source {
     Rank(&'static str),
     Cat(String),
     Recent,
+    /// A server filter: "a" (author) or "t" (tag), and its value.
+    By(&'static str, String),
 }
 
 struct ListView {
@@ -81,6 +90,10 @@ struct ComicView {
     eps: Vec<Ep>,
     screen: usize,
     offline: bool,
+    /// In the favourites (None: unknown).
+    fav: Option<bool>,
+    /// Chapters fully in the cache.
+    done: HashSet<u64>,
 }
 
 enum View {
@@ -236,6 +249,12 @@ struct App {
     t: Option<TouchDevice>,
     since_flash: u32,
     settings: Settings,
+    /// The whole-comic download running in the background, if any.
+    dl: Option<Download>,
+    dl_seen: Option<DlStatus>,
+    dl_at: Instant,
+    /// Where the comic screen's download button is (updated in place as the download goes).
+    dl_rect: Option<Rect>,
 }
 
 impl App {
@@ -286,6 +305,10 @@ impl App {
             t,
             since_flash: 0,
             settings,
+            dl: None,
+            dl_seen: None,
+            dl_at: Instant::now(),
+            dl_rect: None,
         })
     }
 
@@ -360,6 +383,31 @@ impl App {
         }
         if let Some(a) = act {
             self.hits.push((r, a));
+        }
+    }
+
+    /// Small framed labels laid out in rows from (x0, y0) within `max_w`, down to `max_y`; the
+    /// ones that do not fit are left out.
+    fn chips(&mut self, x0: usize, y0: usize, max_w: usize, max_y: usize, items: &[(String, Option<Act>)]) {
+        let (size, ch, gap) = (T_META - 4.0, 70, 14);
+        let (mut x, mut y) = (x0, y0);
+        for (label, act) in items {
+            let label = self.fonts.fit(size, label, max_w.saturating_sub(32));
+            let cw = self.fonts.width(size, &label) + 32;
+            if x > x0 && x + cw > x0 + max_w {
+                x = x0;
+                y += ch + gap;
+            }
+            if y + ch > max_y {
+                break;
+            }
+            let r = Rect::new(x, y, cw, ch);
+            ui::frame(&mut self.canvas, r, 2, if act.is_some() { GRAY } else { LIGHT });
+            self.centered(r, size, if act.is_some() { BLACK } else { GRAY }, &label);
+            if let Some(a) = act {
+                self.hits.push((r, a.clone()));
+            }
+            x += cw + gap;
         }
     }
 
@@ -588,19 +636,32 @@ impl App {
         let tx = cr.x + cr.w + 36;
         let tw = w - tx - PAD;
         let mut y = cr.y;
-        y += self.para(tx, y, T_TITLE + 2.0, BLACK, &c.title, tw, 4) + 16;
+        y += self.para(tx, y, T_TITLE + 2.0, BLACK, &c.title, tw, 3) + 16;
         if !c.author.is_empty() {
-            y += self.para(tx, y, T_META, GRAY, &c.author, tw, 2) + 10;
+            // Tap the author for their other comics (underlined: it is a link).
+            let lh = self.line_h(T_META);
+            let lw = self.text(tx, y, T_META, BLACK, &format!("作者：{}", c.author), tw);
+            ui::fill(&mut self.canvas, Rect::new(tx, y + lh - 2, lw, 2), GRAY);
+            if !v.offline {
+                self.hits.push((Rect::new(tx, y.saturating_sub(12), lw.max(160), lh + 24), Act::Author));
+            }
+            y += lh + 14;
         }
         let mut meta = vec![format!("{} 话", v.eps.len().max(c.eps as usize))];
         if c.pages > 0 {
             meta.push(format!("{} 页", c.pages));
         }
         meta.push(if c.finished { "完结".into() } else { "连载中".into() });
-        y += self.para(tx, y, T_META, GRAY, &meta.join(" · "), tw, 1) + 10;
-        if !c.categories.is_empty() {
-            self.para(tx, y, T_META - 2.0, GRAY, &c.categories.join("  "), tw, (cr.y + cr.h).saturating_sub(y) / self.line_h(T_META - 2.0));
-        }
+        y += self.para(tx, y, T_META, GRAY, &meta.join(" · "), tw, 1) + 16;
+        // Categories, then tags, as chips that open their listings (as many as fit).
+        let chips: Vec<(String, Option<Act>)> = c
+            .categories
+            .iter()
+            .map(|n| (n.clone(), Act::Cat(n.clone())))
+            .chain(c.tags.iter().filter(|t| !c.categories.contains(t)).map(|t| (format!("#{t}"), Act::Tag(t.clone()))))
+            .map(|(l, a)| (l, (!v.offline).then_some(a)))
+            .collect();
+        self.chips(tx, y, tw, cr.y + cr.h + 10, &chips);
         let mut y = cr.y + cr.h + 30;
         let desc_h = 3 * self.line_h(T_META);
         if !v.desc.is_empty() {
@@ -615,16 +676,39 @@ impl App {
                 None => ("没有章节".to_string(), 0),
             },
         };
-        self.button(Rect::new(PAD, y, w - 2 * PAD, 130), &label, T_BTN, (order > 0).then_some(Act::Read(order)), order > 0);
+        let (fw, dw) = (200, 280);
+        let rw = w - 2 * PAD - fw - dw - 40;
+        self.button(Rect::new(PAD, y, rw, 130), &label, T_BTN, (order > 0).then_some(Act::Read(order)), order > 0);
+        let fav = match v.fav {
+            Some(true) => "已收藏",
+            _ => "收藏",
+        };
+        self.button(Rect::new(PAD + rw + 20, y, fw, 130), fav, T_BTN, (!v.offline).then_some(Act::ToggleFav), false);
+        let dr = Rect::new(w - PAD - dw, y, dw, 130);
+        self.dl_rect = Some(dr);
+        let all = !v.eps.is_empty() && v.eps.iter().all(|e| v.done.contains(&e.order));
+        let (dl_label, dl_act) = match self.dl.as_ref().filter(|d| d.id == c.id).map(|d| d.status()) {
+            Some(st) => (format!("下载中 {}/{}", st.eps_done + st.eps_failed, st.eps_total), Some(Act::Download)),
+            None if all => ("已下载".to_string(), None),
+            None => ("下载全部".to_string(), (!v.offline).then_some(Act::Download)),
+        };
+        self.button(dr, &dl_label, if dl_label.chars().count() > 4 { T_META } else { T_BTN }, dl_act, false);
         y += 130 + 30;
         let hint = self.settings.read_hint();
-        self.text(PAD, y, T_META, GRAY, &format!("章节（共 {} 话）    {hint}", v.eps.len()), w - 2 * PAD);
+        let got = v.eps.iter().filter(|e| v.done.contains(&e.order)).count();
+        let got = if got > 0 { format!("，已下载 {got} 话") } else { String::new() };
+        self.text(PAD, y, T_META, GRAY, &format!("章节（共 {} 话{got}）    {hint}", v.eps.len()), w - 2 * PAD);
         y += self.line_h(T_META) + 16;
         let per = self.eps_per_screen();
         let cw = (w - 2 * PAD - (EPS_COLS - 1) * 20) / EPS_COLS;
         for (k, e) in v.eps.iter().skip(v.screen * per).take(per).enumerate() {
             let r = Rect::new(PAD + (k % EPS_COLS) * (cw + 20), y + (k / EPS_COLS) * EPS_ROW, cw, EPS_ROW - 20);
-            self.button(r, &ep_label(e), T_META, Some(Act::Read(e.order)), Some(e.order) == last);
+            let dark = Some(e.order) == last;
+            self.button(r, &ep_label(e), T_META, Some(Act::Read(e.order)), dark);
+            // Downloaded (reads offline): a small square in the corner.
+            if v.done.contains(&e.order) {
+                ui::fill(&mut self.canvas, Rect::new(r.x + r.w - 26, r.y + 10, 16, 16), if dark { WHITE } else { BLACK });
+            }
         }
         self.footer(v.screen, v.eps.len().div_ceil(per));
     }
@@ -724,6 +808,8 @@ impl App {
                     finished: false,
                     likes: 0,
                     categories: vec![],
+                    tags: vec![],
+                    fav: None,
                 })
             })
             .collect()
@@ -745,6 +831,7 @@ impl App {
             Source::Fav => self.api()?.favourites(page).map_err(err),
             Source::Rank(tt) => self.api()?.ranking(tt).map_err(err),
             Source::Cat(name) => self.api()?.category(name, page).map_err(err),
+            Source::By(kind, v) => self.api()?.comics_by(kind, v, page).map_err(err),
             Source::Recent => {
                 let comics = self.recent();
                 let total = comics.len() as u64;
@@ -808,7 +895,9 @@ impl App {
             }
         };
         let desc = raw.get("description").and_then(|d| d.as_str()).unwrap_or_default().trim().to_string();
-        let mut v = ComicView { comic, desc, eps, screen: 0, offline };
+        let fav = if offline { None } else { comic.fav };
+        let done = pica_cli::complete_eps(&self.dir, id);
+        let mut v = ComicView { comic, desc, eps, screen: 0, offline, fav, done };
         self.focus_last(&mut v);
         self.stack.push(View::Comic(v));
         Ok(())
@@ -868,12 +957,84 @@ impl App {
                 self.stack.push(View::Settings);
                 Ok(Flow::Redraw(true))
             }
+            Act::ToggleFav => {
+                let id = self.top_comic()?.id.clone();
+                let now = self.api()?.favourite(&id).map_err(err)?;
+                if let Some(View::Comic(v)) = self.stack.last_mut() {
+                    v.fav = Some(now);
+                }
+                println!("favourite {id} {now}");
+                Ok(Flow::Redraw(false))
+            }
+            Act::Download => {
+                let (id, todo) = match self.stack.last() {
+                    Some(View::Comic(v)) => (v.comic.id.clone(), v.eps.iter().map(|e| e.order).filter(|o| !v.done.contains(o)).collect::<Vec<_>>()),
+                    _ => return Err("没有打开漫画".into()),
+                };
+                if let Some(dl) = self.dl.take() {
+                    dl.stop.store(true, Ordering::Relaxed);
+                    if dl.id == id {
+                        println!("download {id} stopped");
+                        return Ok(Flow::Redraw(false));
+                    }
+                }
+                println!("download {id} started ({} chapters)", todo.len());
+                self.dl = Some(Download::start(&self.dir, &id, todo)?);
+                (self.dl_seen, self.dl_at) = (None, Instant::now());
+                Ok(Flow::Redraw(false))
+            }
+            Act::Author => {
+                let a = self.top_comic()?.author.clone();
+                self.open_list(&format!("作者 · {a}"), Source::By("a", a))
+            }
+            Act::Tag(t) => self.open_list(&format!("标签 · {t}"), Source::By("t", t)),
             Act::Toggle(i) => {
                 self.settings.cycle(i)?;
                 self.settings.apply(&mut self.o);
                 println!("setting {}={}", ITEMS[i].key, self.settings.value(ITEMS[i].key));
                 Ok(Flow::Redraw(false))
             }
+        }
+    }
+
+    fn top_comic(&self) -> Result<&Comic, String> {
+        match self.stack.last() {
+            Some(View::Comic(v)) => Ok(&v.comic),
+            _ => Err("没有打开漫画".into()),
+        }
+    }
+
+    /// Show how the background download is going: the comic screen's button in place every few
+    /// seconds, the whole screen (chapter marks) when it ends.
+    fn update_download(&mut self) -> Result<(), String> {
+        let Some(dl) = &self.dl else { return Ok(()) };
+        let st = dl.status();
+        if self.dl_seen.as_ref() == Some(&st) || (!st.finished && self.dl_at.elapsed() < Duration::from_secs(3)) {
+            return Ok(());
+        }
+        let id = dl.id.clone();
+        self.dl_at = Instant::now();
+        self.dl_seen = Some(st.clone());
+        println!("download {id} {}/{} chapters, {} failed, {} pages{}", st.eps_done, st.eps_total, st.eps_failed, st.pages, if st.finished { ", done" } else { "" });
+        if st.finished {
+            self.dl = None;
+        }
+        let on_top = matches!(self.stack.last(), Some(View::Comic(v)) if v.comic.id == id);
+        if !on_top {
+            return Ok(());
+        }
+        if st.finished {
+            let done = pica_cli::complete_eps(&self.dir, &id);
+            if let Some(View::Comic(v)) = self.stack.last_mut() {
+                v.done = done;
+            }
+            self.render();
+            return self.present(false);
+        }
+        self.render();
+        match (self.d.as_mut(), self.dl_rect) {
+            (Some(d), Some(r)) => push_rect(d, &self.canvas, r, "GC16", false),
+            _ => Ok(()),
         }
     }
 
@@ -994,6 +1155,7 @@ impl App {
                 }
             }
             self.update_covers()?;
+            self.update_download()?;
             for ev in evs {
                 let (mx, my) = match (self.t.as_ref(), self.d.as_ref()) {
                     (Some(t), Some(d)) => crate::map_touch(t, d, &ev),
@@ -1137,6 +1299,8 @@ mod tests {
             finished: i % 2 == 0,
             likes: 10 * i as u64,
             categories: vec!["長篇".into(), "全彩".into()],
+            tags: vec!["标签一".into(), "標籤二".into()],
+            fav: Some(i % 2 == 1),
             thumb: String::new(),
         }
     }
@@ -1191,7 +1355,8 @@ mod tests {
         assert_eq!(a.hits.iter().filter(|(_, x)| matches!(x, Act::Cat(_))).count(), a.cats_per_screen());
         a.stack.pop();
         let eps: Vec<Ep> = (1..=30).map(|o| Ep { order: o, title: format!("第{o}話") }).collect();
-        a.stack.push(View::Comic(ComicView { comic: comic(7), desc: "简介 ".repeat(80), eps, screen: 0, offline: true }));
+        let done = [1, 3].into_iter().collect();
+        a.stack.push(View::Comic(ComicView { comic: comic(7), desc: "简介 ".repeat(80), eps, screen: 0, offline: true, fav: Some(true), done }));
         a.render();
         check_hits(&a);
         assert!(a.hits.iter().any(|(_, x)| *x == Act::Read(1)));
