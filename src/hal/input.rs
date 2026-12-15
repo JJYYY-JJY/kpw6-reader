@@ -8,7 +8,8 @@
 //! MT_POSITION_X/Y, MT_TOOL_TYPE, MT_TRACKING_ID. So contact state comes from TRACKING_ID only.
 //!
 //! Synthetic taps for unattended tests: with `$KPW6_TAP_FIFO` naming a FIFO, lines written to it
-//! (`tap X Y`, `swipe X0 Y0 X1 Y1`, view coordinates) arrive as touches of this process only;
+//! (`tap X Y`, `swipe X0 Y0 X1 Y1`, `hold X Y MS`: a press MS long; view coordinates) arrive as
+//! touches of this process only;
 //! nothing is injected into the kernel, so nothing can reach the Kindle's own UI.
 
 use std::fs::{File, OpenOptions};
@@ -118,6 +119,11 @@ fn parse_tap(line: &str, ts: Duration) -> Option<Vec<Touch>> {
     match (w.first().copied()?, n.as_slice()) {
         ("tap", &[x, y]) => Some(vec![t(Phase::Down, x, y), t(Phase::Up, x, y)]),
         ("swipe", &[x0, y0, x1, y1]) => Some(vec![t(Phase::Down, x0, y0), t(Phase::Move, (x0 + x1) / 2, (y0 + y1) / 2), t(Phase::Up, x1, y1)]),
+        // Pressed `ms` ago (the press's time says how long it was held).
+        ("hold", &[x, y, ms]) if (0..=10_000).contains(&ms) => {
+            let down = Touch { ts: ts.saturating_sub(Duration::from_millis(ms as u64)), ..t(Phase::Down, x, y) };
+            Some(vec![down, t(Phase::Up, x, y)])
+        }
         _ => None,
     }
 }
@@ -389,7 +395,9 @@ mod tests {
         let s = parse_tap("swipe 900 500 100 520", ts).unwrap();
         assert_eq!(s.iter().map(|e| e.phase).collect::<Vec<_>>(), [Phase::Down, Phase::Move, Phase::Up]);
         assert_eq!((s[2].x, s[2].y), (100, 520));
-        for bad in ["", "tap 1", "tap a b", "poke 1 2", "swipe 1 2 3"] {
+        let h = parse_tap("hold 300 400 800", Duration::from_secs(5)).unwrap();
+        assert_eq!(h.iter().map(|e| (e.phase, e.x, e.ts.as_millis())).collect::<Vec<_>>(), [(Phase::Down, 300, 4200), (Phase::Up, 300, 5000)]);
+        for bad in ["", "tap 1", "tap a b", "poke 1 2", "swipe 1 2 3", "hold 1 2", "hold 1 2 -5"] {
             assert!(parse_tap(bad, ts).is_none(), "{bad}");
         }
     }

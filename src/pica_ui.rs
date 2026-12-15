@@ -1059,10 +1059,10 @@ impl App {
         };
         self.button(dr, &dl_label, if dl_label.chars().count() > 4 { T_META } else { T_BTN }, dl_act, false);
         y += 130 + 30;
-        let hint = self.settings.read_hint();
+        let hint = self.settings.read_hint_short();
         let got = v.eps.iter().filter(|e| v.done.contains(&e.order)).count();
         let got = if got > 0 { format!("，已下载 {got} 话") } else { String::new() };
-        self.text(PAD, y, T_META, GRAY, &format!("章节（共 {} 话{got}）    {hint}", v.eps.len()), w - 2 * PAD);
+        self.text(PAD, y, T_META, GRAY, &format!("章节（共 {} 话{got}）  {hint}", v.eps.len()), w - 2 * PAD);
         y += self.line_h(T_META) + 16;
         let per = self.eps_per_screen();
         let cw = (w - 2 * PAD - (EPS_COLS - 1) * 20) / EPS_COLS;
@@ -2237,6 +2237,9 @@ mod tests {
         assert!(!a.o.ltr);
         a.act(Act::Toggle(dir_i)).unwrap();
         assert!(a.o.ltr && a.settings.read_hint().contains("点右侧下一页"));
+        // The chapter line has room for the short hint, even with long counts.
+        let longest = format!("章节（共 999 话，已下载 999 话）  {}", a.settings.read_hint_short());
+        assert!(a.fonts.width(T_META, &longest) <= a.w() - 2 * PAD, "{longest}");
         // The gray-scale test page: all 16 levels in its patch rows, one target that goes back.
         a.act(Act::Calib).unwrap();
         a.render();

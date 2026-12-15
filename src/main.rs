@@ -215,13 +215,13 @@ fn parse(args: &[String]) -> Result<Opts, String> {
 
 /// Read + decode, then crop + resample + tone + quantize each page for a (w, h) target.
 /// A landscape image (a two-page spread) becomes two pages in reading order unless --no-split.
-fn prepare(page: &book::Page, w: usize, h: usize, o: &Opts, t: &mut Timings) -> Result<Vec<Gray>, String> {
-    let mut lap = Instant::now();
+/// A page file read, decoded and made gray; and whether it was in colour.
+fn decode_source(page: &book::Page, o: &Opts, t: &mut Timings, lap: &mut Instant) -> Result<(Gray, bool), String> {
     let data = page.read()?;
-    t.lap("read", &mut lap);
+    t.lap("read", lap);
     let (mut g, chroma) = img::decode::decode_page(&data, o.webp, o.color).map_err(|e| format!("{}: {e}", page.name()))?;
     drop(data);
-    t.lap("decode", &mut lap);
+    t.lap("decode", lap);
     let colour = !chroma.is_empty() && {
         let c = img::color::decolor(&mut g, &chroma);
         if std::env::var_os("KPW6_DEBUG_COLOR").is_some() {
@@ -231,15 +231,32 @@ fn prepare(page: &book::Page, w: usize, h: usize, o: &Opts, t: &mut Timings) -> 
     };
     if !chroma.is_empty() {
         drop(chroma);
-        t.lap("color", &mut lap);
+        t.lap("color", lap);
     }
+    Ok((g, colour))
+}
+
+/// The halves of a spread in reading order, or the whole page.
+fn page_parts(g: &Gray, o: &Opts) -> Vec<pipeline::Rect> {
     let full = pipeline::Rect { x: 0, y: 0, w: g.w, h: g.h };
-    let parts = if o.split && pipeline::is_spread(g.w, g.h) {
+    if o.split && pipeline::is_spread(g.w, g.h) {
         let (l, r) = pipeline::split_spread(full);
         if o.ltr { vec![l, r] } else { vec![r, l] }
     } else {
         vec![full]
-    };
+    }
+}
+
+/// Whether content box `r` is a long strip, shown one screen at a time at the screen's width.
+fn is_strip(r: pipeline::Rect, w: usize, h: usize, o: &Opts) -> bool {
+    let scale = w as f64 / r.w.max(1) as f64;
+    o.strip && r.w >= 200 && r.h as f64 * scale > 2.0 * h as f64
+}
+
+fn prepare(page: &book::Page, w: usize, h: usize, o: &Opts, t: &mut Timings) -> Result<Vec<Gray>, String> {
+    let mut lap = Instant::now();
+    let (g, colour) = decode_source(page, o, t, &mut lap)?;
+    let parts = page_parts(&g, o);
     let mut pages = Vec::with_capacity(parts.len());
     let finish = |mut s: Gray, levels: (u8, u8), t: &mut Timings, lap: &mut Instant| {
         pipeline::apply_tone(&mut s, levels.0, levels.1, o.gamma);
@@ -263,7 +280,7 @@ fn prepare(page: &book::Page, w: usize, h: usize, o: &Opts, t: &mut Timings) -> 
         // A long strip at the screen's width would be more than ~2 screens tall: one screen at a
         // time, all with the same levels (taken from the whole strip).
         let scale = w as f64 / r.w.max(1) as f64;
-        if o.strip && r.w >= 200 && r.h as f64 * scale > 2.0 * h as f64 {
+        if is_strip(r, w, h, o) {
             let levels = if o.levels { pipeline::auto_levels(&pipeline::histogram(&g), colour) } else { (0, 255) };
             let slice = (h as f64 / scale).floor() as usize;
             let cuts = pipeline::strip_cuts(&g, r, slice);
@@ -285,6 +302,78 @@ fn prepare(page: &book::Page, w: usize, h: usize, o: &Opts, t: &mut Timings) -> 
         pages.push(finish(s, levels, t, &mut lap));
     }
     Ok(pages)
+}
+
+/// A part of a page shown at twice the size it has on screen (long press on it).
+struct Zoom {
+    file: usize,
+    part: usize,
+    /// The page, decoded; the part's content box in it; the tone the part has on screen.
+    src: Gray,
+    rect: pipeline::Rect,
+    levels: (u8, u8),
+    /// Centre of the view, in page pixels.
+    cx: f64,
+    cy: f64,
+}
+
+impl Zoom {
+    const FACTOR: f64 = 2.0;
+
+    /// Part `part` of page file `file`, centred where (fx, fy) (0..1 across the part as shown)
+    /// was pressed. Not for long strips (they are shown at the screen's width already).
+    fn new(o: &Opts, file: usize, part: usize, fx: f64, fy: f64, w: usize, h: usize) -> Result<Zoom, String> {
+        let mut t = Timings::default();
+        let mut lap = Instant::now();
+        let (src, colour) = decode_source(&o.pages[file], o, &mut t, &mut lap)?;
+        let rects: Vec<pipeline::Rect> = page_parts(&src, o).into_iter().map(|p| if o.crop { pipeline::autocrop_in(&src, p, 235, 5, 12) } else { p }).collect();
+        if rects.iter().any(|&r| is_strip(r, w, h, o)) {
+            return Err("长条漫不放大".into());
+        }
+        let rect = *rects.get(part).filter(|r| r.w >= 2 && r.h >= 2).ok_or("no such part")?;
+        // The tone of the page as shown (the levels come from the screen-sized image).
+        let levels = if o.levels {
+            let (dw, dh) = pipeline::fit(rect.w, rect.h, w, h);
+            pipeline::auto_levels(&pipeline::histogram(&pipeline::resample_rect(&src, rect, dw, dh, o.filter)), colour)
+        } else {
+            (0, 255)
+        };
+        let (cx, cy) = (rect.x as f64 + fx.clamp(0.0, 1.0) * rect.w as f64, rect.y as f64 + fy.clamp(0.0, 1.0) * rect.h as f64);
+        Ok(Zoom { file, part, src, rect, levels, cx, cy })
+    }
+
+    /// Scale from page pixels to the screen, and the view's size in page pixels.
+    fn view(&self, w: usize, h: usize) -> (f64, f64, f64) {
+        let r = self.rect;
+        let s = (w as f64 / r.w.max(1) as f64).min(h as f64 / r.h.max(1) as f64) * Self::FACTOR;
+        (s, (w as f64 / s).min(r.w as f64), (h as f64 / s).min(r.h as f64))
+    }
+
+    /// Move the view by (dx, dy) of its own size (kept inside the part).
+    fn pan(&mut self, dx: f64, dy: f64, w: usize, h: usize) {
+        let (_, vw, vh) = self.view(w, h);
+        self.cx += dx * vw;
+        self.cy += dy * vh;
+    }
+
+    /// The view as it goes on screen. Keeps the centre inside the part.
+    fn render(&mut self, w: usize, h: usize, o: &Opts) -> Gray {
+        let r = self.rect;
+        let (s, vw, vh) = self.view(w, h);
+        self.cx = self.cx.clamp(r.x as f64 + vw / 2.0, (r.x + r.w) as f64 - vw / 2.0);
+        self.cy = self.cy.clamp(r.y as f64 + vh / 2.0, (r.y + r.h) as f64 - vh / 2.0);
+        let x0 = ((self.cx - vw / 2.0).round() as usize).clamp(r.x, r.x + r.w - 1);
+        let y0 = ((self.cy - vh / 2.0).round() as usize).clamp(r.y, r.y + r.h - 1);
+        let sub = pipeline::Rect { x: x0, y: y0, w: (vw.round() as usize).clamp(1, r.x + r.w - x0), h: (vh.round() as usize).clamp(1, r.y + r.h - y0) };
+        let (dw, dh) = (((sub.w as f64 * s).round() as usize).clamp(1, w), ((sub.h as f64 * s).round() as usize).clamp(1, h));
+        let mut g = pipeline::resample_rect(&self.src, sub, dw, dh, o.filter);
+        pipeline::apply_tone(&mut g, self.levels.0, self.levels.1, o.gamma);
+        if o.sharpen > 0.0 {
+            pipeline::sharpen(&mut g, o.sharpen);
+        }
+        pipeline::quantize16(&mut g, o.dither);
+        g
+    }
 }
 
 fn rss_kb() -> u64 {
@@ -783,6 +872,16 @@ impl<'a> Reader<'a> {
         Ok(p)
     }
 
+    /// The size of the page shown at `p` (it is centred on the screen).
+    fn shown_size(&self, p: Pos) -> Option<(usize, usize)> {
+        self.cache.get(&p.0)?.get(p.1).map(|g| (g.w, g.h))
+    }
+
+    /// Show a zoomed view (a flash going in; leaving, the page is shown with a flash again).
+    fn present_zoom(&self, d: &mut dyn Screen, g: &Gray, flash: bool) -> Result<f64, String> {
+        d.present(g, if flash { wfm_by_name("GC16").unwrap() } else { self.wfm }, flash, self.o.hw_dither)
+    }
+
     /// Keep the cache under CACHE_BYTES (long strips make many pages per file): drop the files
     /// farthest from `cur` first, never `cur` itself.
     fn trim(&mut self, cur: usize) {
@@ -880,8 +979,9 @@ fn flip_loop(d: &mut Display, t: &mut TouchDevice, o: &Opts, bm: &Bookmark, ctx:
     bm.save(o, cur);
     let idle = Duration::from_secs(o.secs.max(30));
     let mut last_input = Instant::now();
-    let mut down_at: Option<(usize, usize)> = None;
+    let mut down_at: Option<(usize, usize, Duration)> = None;
     let mut fonts: Option<ui::Fonts> = None;
+    let mut zoom: Option<Zoom> = None;
     let mut working = r.tick(cur.0, heading);
     while last_input.elapsed() < idle {
         // Short waits only while pages are being decoded ahead; then sleep until a tap (or a
@@ -897,18 +997,54 @@ fn flip_loop(d: &mut Display, t: &mut TouchDevice, o: &Opts, bm: &Bookmark, ctx:
             let (mx, my) = map_touch(t, d, &ev);
             match ev.phase {
                 Phase::Down => {
-                    down_at = Some((mx, my));
+                    down_at = Some((mx, my, ev.ts));
                     continue;
                 }
                 Phase::Move => continue,
                 Phase::Up => {}
             }
-            let Some((dx0, dy0)) = down_at.take() else { continue };
+            let Some((dx0, dy0, t0)) = down_at.take() else { continue };
             if !accept_tap(&mut last_input) {
                 continue;
             }
             let dx = mx as i64 - dx0 as i64;
             let dy = my as i64 - dy0 as i64;
+            // Zoomed in: a swipe moves the view (the page follows the finger), a tap leaves.
+            if let Some(z) = zoom.as_mut() {
+                let (ax, ay) = (dx.abs() > (w / 8) as i64, dy.abs() > (h / 8) as i64);
+                if ax || ay {
+                    let along = |d: i64, big: bool| if big { -(d.signum() as f64) / 2.0 } else { 0.0 };
+                    z.pan(along(dx, ax && dx.abs() >= dy.abs() / 2), along(dy, ay && dy.abs() >= dx.abs() / 2), w, h);
+                    let t1 = Instant::now();
+                    let g = z.render(w, h, o);
+                    let ms = r.present_zoom(d, &g, false)?;
+                    println!("zoom pan to {:.0},{:.0} ({:.0} ms + refresh {ms:.0} ms)", z.cx, z.cy, t1.elapsed().as_secs_f64() * 1000.0 - ms);
+                } else {
+                    zoom = None;
+                    println!("zoom off");
+                    r.show(d, cur, heading, true)?;
+                }
+                continue;
+            }
+            let held = ev.ts.saturating_sub(t0);
+            let still = dx.abs() < (w / 20) as i64 && dy.abs() < (h / 20) as i64;
+            // A long press on the page: that part of it, twice as large.
+            if still && held >= Duration::from_millis(500) {
+                let Some((gw, gh)) = r.shown_size(cur) else { continue };
+                let fx = (mx as f64 - w.saturating_sub(gw) as f64 / 2.0) / gw.max(1) as f64;
+                let fy = (my as f64 - h.saturating_sub(gh) as f64 / 2.0) / gh.max(1) as f64;
+                let t1 = Instant::now();
+                match Zoom::new(o, cur.0, cur.1, fx, fy, w, h) {
+                    Ok(mut z) => {
+                        let g = z.render(w, h, o);
+                        let ms = r.present_zoom(d, &g, true)?;
+                        println!("zoom {}.{} at {:.0},{:.0} ({:.0} ms + refresh {ms:.0} ms)", z.file + 1, z.part + 1, z.cx, z.cy, t1.elapsed().as_secs_f64() * 1000.0 - ms);
+                        zoom = Some(z);
+                    }
+                    Err(e) => println!("zoom: {e}"),
+                }
+                continue;
+            }
             let swipe = dx.abs() > (w / 8) as i64 && dx.abs() > 2 * dy.abs();
             if !swipe && my < h / 10 && mx > w * 3 / 10 && mx < w * 7 / 10 {
                 println!("quit");
@@ -1063,4 +1199,53 @@ fn cmd_sim(o: &Opts) -> Result<(), String> {
     println!("sim: {turns} turns, {misses} not already cached, waited {waited:.0}ms (worst {worst:.0}ms), {:.1}s, peakRSS={}KB",
         t0.elapsed().as_secs_f64(), rss_kb());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Mean of a gray image.
+    fn mean(g: &Gray) -> f64 {
+        g.px.iter().map(|&v| v as f64).sum::<f64>() / g.px.len() as f64
+    }
+
+    #[test]
+    fn zoom_shows_where_pressed_and_stays_inside_the_page() {
+        // A page: black on the left, white on the right, a mid-gray band along the bottom.
+        let dir = std::env::temp_dir().join(format!("kpw6-zoom-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("p.png");
+        let (pw, ph) = (600, 800);
+        let px = (0..pw * ph).map(|i| if i / pw >= 700 { 128 } else if i % pw < 300 { 0 } else { 255 }).collect();
+        ui::write_png(&Gray { w: pw, h: ph, px }, path.to_str().unwrap()).unwrap();
+        let mut o = parse(&[path.to_str().unwrap().to_string(), "--no-crop".into()]).unwrap();
+        o.levels = false;
+        let (w, h) = (1272, 1696);
+        // Pressed in the black half, near the top: a black view, as big as the screen allows.
+        let mut z = Zoom::new(&o, 0, 0, 0.1, 0.1, w, h).unwrap();
+        let g = z.render(w, h, &o);
+        assert!(g.w <= w && g.h <= h && g.w * g.h > w * h / 2, "{}x{}", g.w, g.h);
+        assert!(mean(&g) < 10.0, "{}", mean(&g));
+        // The view is a quarter of the page, kept inside it: its centre is a quarter in.
+        assert_eq!((z.cx.round(), z.cy.round()), ((pw / 4) as f64, (ph / 4) as f64));
+        // Panned right, as far as it goes: white; then down to the band.
+        for _ in 0..5 {
+            z.pan(0.5, 0.0, w, h);
+        }
+        assert!(mean(&z.render(w, h, &o)) > 245.0);
+        assert_eq!(z.cx.round(), (pw * 3 / 4) as f64);
+        for _ in 0..5 {
+            z.pan(0.0, 0.5, w, h);
+        }
+        let g = z.render(w, h, &o);
+        let band = &g.px[(g.h - 10) * g.w..];
+        assert!(band.iter().all(|&v| (100..160).contains(&v)), "the band at the bottom of the view");
+        // Pressed outside the page (beside it on screen): the nearest edge.
+        let mut z = Zoom::new(&o, 0, 0, -3.0, 9.0, w, h).unwrap();
+        z.render(w, h, &o);
+        assert_eq!((z.cx.round(), z.cy.round()), ((pw / 4) as f64, (ph * 3 / 4) as f64));
+        assert!(Zoom::new(&o, 0, 1, 0.5, 0.5, w, h).is_err(), "no second part");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
