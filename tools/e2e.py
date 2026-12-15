@@ -269,8 +269,19 @@ def main():
             # Download every chapter (2 of 12 pages); the button goes and the chapters get marks.
             at = app.mark()
             app.tap_act("Download")
-            _, pos = app.wait(r"^download c0\S+ 2/2 chapters, 0 failed, 24 pages, done$", after=at, timeout=180)
-            app.wait(r"^screen comic$", after=pos)
+            app.wait(r"^download c00000000000000000000007 started \(2 chapters\)$", after=at)
+            # Another comic meanwhile waits its turn, then downloads by itself.
+            app.tap_act("Back", "list")
+            app.tap_act("Open(8)", "comic")
+            at2 = app.mark()
+            app.tap_act("Download", "comic")
+            app.wait(r"^download c00000000000000000000009 queued \(1 ahead\)$", after=at2)
+            app.shot("comic-queued")
+            _, pos = app.wait(r"^download c00000000000000000000007 2/2 chapters, 0 failed, 24 pages, done$", after=at, timeout=180)
+            _, pos = app.wait(r"^download c00000000000000000000009 started \(1 chapters\)$", after=pos, timeout=30)
+            app.wait(r"^download c00000000000000000000009 1/1 chapters, 0 failed, 12 pages, done$", after=pos, timeout=180)
+            app.tap_act("Back", "list")
+            app.tap_act("Open(6)", "comic")
             time.sleep(0.5)
             app.shot("comic-downloaded")
             if "Download" in app.hits():

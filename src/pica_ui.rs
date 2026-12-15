@@ -318,6 +318,8 @@ struct App {
     settings: Settings,
     /// The whole-comic download running in the background, if any.
     dl: Option<Download>,
+    /// Whole-comic downloads asked for while another ran: started in turn (id, chapters).
+    dl_queue: VecDeque<(String, Vec<u64>)>,
     dl_seen: Option<DlStatus>,
     dl_at: Instant,
     /// Where the comic screen's download button is (updated in place as the download goes).
@@ -373,6 +375,7 @@ impl App {
             since_flash: 0,
             settings,
             dl: None,
+            dl_queue: VecDeque::new(),
             dl_seen: None,
             dl_at: Instant::now(),
             dl_rect: None,
@@ -1031,8 +1034,11 @@ impl App {
         let dr = Rect::new(w - PAD - dw, y, dw, 130);
         self.dl_rect = Some(dr);
         let all = !v.eps.is_empty() && v.eps.iter().all(|e| v.done.contains(&e.order));
+        let queued = self.dl_queue.iter().any(|q| q.0 == c.id);
         let (dl_label, dl_act) = match self.dl.as_ref().filter(|d| d.id == c.id).map(|d| d.status()) {
             Some(st) => (format!("下载中 {}/{}", st.eps_done + st.eps_failed, st.eps_total), Some(Act::Download)),
+            // Waiting for the download before it; a tap takes it out of the queue.
+            None if queued => ("排队中".to_string(), Some(Act::Download)),
             None if all => ("已下载".to_string(), None),
             None => ("下载全部".to_string(), (!v.offline).then_some(Act::Download)),
         };
@@ -1462,16 +1468,22 @@ impl App {
                     Some(View::Comic(v)) => (v.comic.id.clone(), v.eps.iter().map(|e| e.order).filter(|o| !v.done.contains(o)).collect::<Vec<_>>()),
                     _ => return Err("没有打开漫画".into()),
                 };
-                if let Some(dl) = self.dl.take() {
+                // Running: stop it (the next in the queue starts). Queued: take it out. Another
+                // running: wait in the queue behind it.
+                if let Some(dl) = self.dl.take_if(|d| d.id == id) {
                     dl.stop.store(true, Ordering::Relaxed);
-                    if dl.id == id {
-                        println!("download {id} stopped");
-                        return Ok(Flow::Redraw(false));
-                    }
+                    println!("download {id} stopped");
+                    self.start_queued();
+                } else if let Some(k) = self.dl_queue.iter().position(|q| q.0 == id) {
+                    self.dl_queue.remove(k);
+                    println!("download {id} unqueued");
+                } else if self.dl.is_some() {
+                    self.dl_queue.push_back((id.clone(), todo));
+                    println!("download {id} queued ({} ahead)", self.dl_queue.len());
+                } else {
+                    self.dl_queue.push_back((id, todo));
+                    self.start_queued();
                 }
-                println!("download {id} started ({} chapters)", todo.len());
-                self.dl = Some(Download::start(&self.dir, &id, todo)?);
-                (self.dl_seen, self.dl_at) = (None, Instant::now());
                 Ok(Flow::Redraw(false))
             }
             Act::Author => {
@@ -1585,6 +1597,7 @@ impl App {
                     return Ok(Flow::Redraw(false));
                 }
                 let id = l.items.get(i).map(|c| c.id.clone()).ok_or("列表已经变了")?;
+                self.dl_queue.retain(|q| q.0 != id);
                 if let Some(dl) = self.dl.take_if(|d| d.id == id) {
                     dl.stop.store(true, Ordering::Relaxed);
                     // Let the pages in flight land first, so nothing is written after the delete.
@@ -1624,6 +1637,21 @@ impl App {
 
     /// Show how the background download is going: the comic screen's button in place every few
     /// seconds, the whole screen (chapter marks) when it ends.
+    /// Start the first queued download that starts (none while one runs).
+    fn start_queued(&mut self) {
+        while self.dl.is_none() {
+            let Some((id, todo)) = self.dl_queue.pop_front() else { return };
+            match Download::start(&self.dir, &id, todo.clone()) {
+                Ok(dl) => {
+                    println!("download {id} started ({} chapters)", todo.len());
+                    self.dl = Some(dl);
+                    (self.dl_seen, self.dl_at) = (None, Instant::now());
+                }
+                Err(e) => eprintln!("download {id}: {e}"),
+            }
+        }
+    }
+
     fn update_download(&mut self) -> Result<(), String> {
         let Some(dl) = &self.dl else { return Ok(()) };
         let st = dl.status();
@@ -1636,6 +1664,15 @@ impl App {
         println!("download {id} {}/{} chapters, {} failed, {} pages{}", st.eps_done, st.eps_total, st.eps_failed, st.pages, if st.finished { ", done" } else { "" });
         if st.finished {
             self.dl = None;
+            if st.low_space {
+                // The ones waiting would stop at once too.
+                if !self.dl_queue.is_empty() {
+                    println!("download queue dropped ({} comics): low space", self.dl_queue.len());
+                    self.dl_queue.clear();
+                }
+            } else {
+                self.start_queued();
+            }
         }
         let on_top = matches!(self.stack.last(), Some(View::Comic(v)) if v.comic.id == id);
         if st.finished && st.low_space && on_top {
