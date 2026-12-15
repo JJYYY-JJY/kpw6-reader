@@ -103,15 +103,6 @@ impl Settings {
             "阅读时：点左侧下一页，点右侧上一页，点顶部中间返回，长按放大"
         }
     }
-
-    /// The same in one short line (beside the chapter count).
-    pub fn read_hint_short(&self) -> &'static str {
-        if self.value("direction") == "ltr" {
-            "点右侧下一页 · 顶部中间返回 · 长按放大"
-        } else {
-            "点左侧下一页 · 顶部中间返回 · 长按放大"
-        }
-    }
 }
 
 #[cfg(test)]

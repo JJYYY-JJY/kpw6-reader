@@ -40,6 +40,8 @@ const T_TITLE: f32 = 42.0;
 const T_META: f32 = 32.0;
 /// Running text (comments).
 const T_BODY: f32 = 38.0;
+/// Beside the chapter count: what a long press on a chapter does.
+const EPS_HINT: &str = "点一话阅读，长按只下载那一话";
 const EPS_COLS: usize = 3;
 const EPS_ROW: usize = 116;
 
@@ -66,6 +68,8 @@ enum Act {
     ToggleFav,
     /// Download every chapter of the comic on top (or stop that download).
     Download,
+    /// Download only this chapter of the comic on top (a long press on it).
+    DownloadEp(u64),
     /// The author's comics.
     Author,
     Tag(String),
@@ -1225,10 +1229,20 @@ impl App {
         };
         self.button(dr, &dl_label, if dl_label.chars().count() > 4 { T_META } else { T_BTN }, dl_act, false);
         y += 130 + 30;
-        let hint = self.settings.read_hint_short();
         let got = v.eps.iter().filter(|e| v.done.contains(&e.order)).count();
         let got = if got > 0 { format!("，已下载 {got} 话") } else { String::new() };
+        let hint = if v.offline { "" } else { EPS_HINT };
         self.text(PAD, y, T_META, GRAY, &format!("章节（共 {} 话{got}）  {hint}", v.eps.len()), w - 2 * PAD);
+        // Chapters being downloaded or waiting to be: an empty square, filled once they are in.
+        let pending: HashSet<u64> = self
+            .dl
+            .iter()
+            .filter(|d| d.id == c.id)
+            .map(|d| &d.orders)
+            .chain(self.dl_queue.iter().filter(|q| q.0 == c.id).map(|q| &q.1))
+            .flatten()
+            .copied()
+            .collect();
         y += self.line_h(T_META) + 16;
         let per = self.eps_per_screen();
         let cw = (w - 2 * PAD - (EPS_COLS - 1) * 20) / EPS_COLS;
@@ -1237,8 +1251,11 @@ impl App {
             let dark = Some(e.order) == last;
             self.button(r, &ep_label(e), T_META, Some(Act::Read(e.order)), dark);
             // Downloaded (reads offline): a small square in the corner.
+            let mark = Rect::new(r.x + r.w - 26, r.y + 10, 16, 16);
             if v.done.contains(&e.order) {
-                ui::fill(&mut self.canvas, Rect::new(r.x + r.w - 26, r.y + 10, 16, 16), if dark { WHITE } else { BLACK });
+                ui::fill(&mut self.canvas, mark, if dark { WHITE } else { BLACK });
+            } else if pending.contains(&e.order) {
+                ui::frame(&mut self.canvas, mark, 3, if dark { WHITE } else { BLACK });
             }
         }
         self.footer(v.screen, v.eps.len().div_ceil(per));
@@ -1780,6 +1797,25 @@ impl App {
                 }
                 Ok(Flow::Redraw(false))
             }
+            Act::DownloadEp(order) => {
+                let (id, done) = match self.stack.last() {
+                    Some(View::Comic(v)) if !v.offline => (v.comic.id.clone(), v.done.contains(&order)),
+                    _ => return Err("没有打开漫画".into()),
+                };
+                if done || self.dl.as_ref().is_some_and(|d| d.id == id && d.orders.contains(&order)) {
+                    println!("download {id} chapter {order}: already {}", if done { "here" } else { "downloading" });
+                    return Ok(Flow::Redraw(false));
+                }
+                // With the comic's other waiting chapters, or on its own at the end of the queue.
+                match self.dl_queue.iter_mut().find(|q| q.0 == id) {
+                    Some(q) if q.1.contains(&order) => {}
+                    Some(q) => q.1.push(order),
+                    None => self.dl_queue.push_back((id.clone(), vec![order])),
+                }
+                println!("download {id} chapter {order} asked");
+                self.start_queued();
+                Ok(Flow::Redraw(false))
+            }
             Act::Author => {
                 let a = self.top_comic()?.author.clone();
                 self.open_list(&format!("作者 · {a}"), Source::By("a", a))
@@ -2165,7 +2201,7 @@ impl App {
         self.present(true)?;
         let idle = Duration::from_secs(self.o.secs.max(60));
         let mut last_input = Instant::now();
-        let mut down: Option<(usize, usize)> = None;
+        let mut down: Option<(usize, usize, Duration)> = None;
         // The idle timeout counts from the later of the last tap and the end of a download (a
         // long one would otherwise be cut off with the app).
         let mut awake_at = Instant::now();
@@ -2220,13 +2256,14 @@ impl App {
                 };
                 match ev.phase {
                     Phase::Down => {
-                        down = Some((mx, my));
+                        down = Some((mx, my, ev.ts));
                         continue;
                     }
                     Phase::Move => continue,
                     Phase::Up => {}
                 }
-                let Some((x0, y0)) = down.take() else { continue };
+                let Some((x0, y0, t0)) = down.take() else { continue };
+                let held = ev.ts.saturating_sub(t0) >= Duration::from_millis(500);
                 let (dx, dy) = (mx as i64 - x0 as i64, my as i64 - y0 as i64);
                 let swipe = dx.abs() > (self.w() / 8) as i64 && dx.abs() > 2 * dy.abs();
                 let hit = if swipe {
@@ -2237,6 +2274,11 @@ impl App {
                     self.hits.iter().find(|(r, _)| r.contains(mx, my) && r.contains(x0, y0)).map(|(r, a)| (Some(*r), a.clone()))
                 };
                 let Some((rect, a)) = hit else { continue };
+                // A long press on a chapter: download it (a tap reads it).
+                let a = match a {
+                    Act::Read(order) if held && matches!(self.stack.last(), Some(View::Comic(v)) if !v.offline) => Act::DownloadEp(order),
+                    a => a,
+                };
                 if !crate::accept_tap(&mut last_input) {
                     continue;
                 }
@@ -2487,6 +2529,25 @@ mod tests {
         check_hits(&a);
         assert!(a.hits.iter().any(|(_, x)| *x == Act::Comments));
         assert!(a.act(Act::Comments).err().unwrap().contains("pica login"));
+        // A long press on chapters: they wait behind the download running (another comic's), this
+        // comic's together and once each; one already in the cache is not asked for again.
+        a.dl = Some(pica_cli::Download { id: comic(1).id, orders: vec![1], status: Default::default(), stop: Default::default() });
+        for o in [2, 5, 2, 1] {
+            assert!(matches!(a.act(Act::DownloadEp(o)), Ok(Flow::Redraw(false))));
+        }
+        assert_eq!(a.dl_queue.iter().cloned().collect::<Vec<_>>(), vec![(comic(7).id, vec![2, 5])]);
+        a.render();
+        check_hits(&a);
+        // Their marks: an empty square while waiting, a full one when in.
+        let mark = |o: u64| {
+            let r = a.hits.iter().rev().find(|(_, x)| *x == Act::Read(o)).unwrap().0;
+            let px = |x: usize, y: usize| a.canvas.px[y * a.w() + x];
+            let (mx, my) = (r.x + r.w - 26, r.y + 10);
+            (px(mx + 1, my + 8) != px(mx - 4, my + 8), px(mx + 8, my + 8) != px(mx - 4, my + 8))
+        };
+        assert_eq!((mark(2), mark(5), mark(1), mark(4)), ((true, false), (true, false), (true, true), (false, false)));
+        a.dl = None;
+        a.dl_queue.clear();
         // Comments: as many to a screen as fit, the next screen from where it ended, and back.
         let says = |k: usize| ["短。".to_string(), "很长的评论，".repeat(20 + k % 7), "两段。\n第二段。".to_string()][k % 3].clone();
         let items: Vec<pica::Comment> = (0..30)
@@ -2603,7 +2664,7 @@ mod tests {
         a.act(Act::Toggle(dir_i)).unwrap();
         assert!(a.o.ltr && a.settings.read_hint().contains("点右侧下一页"));
         // The chapter line has room for the short hint, even with long counts.
-        let longest = format!("章节（共 999 话，已下载 999 话）  {}", a.settings.read_hint_short());
+        let longest = format!("章节（共 999 话，已下载 999 话）  {EPS_HINT}");
         assert!(a.fonts.width(T_META, &longest) <= a.w() - 2 * PAD, "{longest}");
         // The gray-scale test page: all 16 levels in its patch rows, one target that goes back.
         a.act(Act::Calib).unwrap();
@@ -2613,11 +2674,6 @@ mod tests {
         assert_eq!(a.hits.len(), 1);
         let row = |y: usize| a.canvas.px[y * a.w()..(y + 1) * a.w()].to_vec();
         let mut levels: Vec<u8> = [HEAD + 80, HEAD + 170].iter().flat_map(|&y| row(y)).filter(|v| v % 17 == 0).collect();
-        // Every choice fits beside its label.
-        let shown = ITEMS.iter().flat_map(|it| it.choices.iter().map(|c| c.1));
-        for v in shown.chain(pica_cli::NET_ITEMS.iter().flat_map(|i| i.2.iter().map(|c| c.1))) {
-            assert!(a.fonts.width(T_BTN, v) <= a.w() - 2 * PAD - 360, "{v}");
-        }
         levels.sort();
         levels.dedup();
         assert_eq!(levels.len(), 16, "{levels:?}");

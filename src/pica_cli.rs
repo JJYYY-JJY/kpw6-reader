@@ -727,6 +727,8 @@ pub(crate) struct DlStatus {
 /// after another, so they read offline. Setting `stop` ends it after the pages in flight.
 pub(crate) struct Download {
     pub id: String,
+    /// The chapters it was asked for.
+    pub orders: Vec<u64>,
     pub status: Arc<Mutex<DlStatus>>,
     pub stop: Arc<AtomicBool>,
 }
@@ -737,7 +739,7 @@ impl Download {
         let fetch: Arc<dyn Fetch> = Arc::new(Images(client(dir, true)?));
         let status = Arc::new(Mutex::new(DlStatus { eps_total: orders.len(), ..Default::default() }));
         let stop = Arc::new(AtomicBool::new(false));
-        let (st, sp, dir, idc) = (status.clone(), stop.clone(), dir.to_path_buf(), id.to_string());
+        let (st, sp, dir, idc, asked) = (status.clone(), stop.clone(), dir.to_path_buf(), id.to_string(), orders.clone());
         std::thread::Builder::new()
             .name("pica-get".into())
             .spawn(move || {
@@ -787,7 +789,7 @@ impl Download {
                 bump(&|s| s.finished = true);
             })
             .map_err(|e| e.to_string())?;
-        Ok(Download { id: id.to_string(), status, stop })
+        Ok(Download { id: id.to_string(), orders: asked, status, stop })
     }
 
     pub fn status(&self) -> DlStatus {

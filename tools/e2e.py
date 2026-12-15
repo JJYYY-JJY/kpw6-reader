@@ -727,6 +727,24 @@ def main():
             if gone not in before or gone in after or len(after) != len(before) - 1:
                 raise Fail(f"cache before {before}, after {after}, deleted {gone}")
             app.tap_act("Back", "home")
+            # A long press on a chapter downloads that chapter alone (comic 2: 3 chapters).
+            app.tap_act('Rank("H24")', "list")
+            app.tap_act("Open(1)", "comic")
+            x, y, w, h = app.hits()["Read(2)"]
+            at = app.mark()
+            app.send(f"hold {x + w // 2} {y + h // 2} 800")
+            app.wait(r"^download c0+2 chapter 2 asked$", after=at)
+            app.wait(r"^download c0+2 started \(1 chapters\)$", after=at)
+            app.wait(r"^download c0+2 1/1 chapters, 0 failed, 12 pages, done$", after=at, timeout=120)
+            if "reading c0" in app.log()[at:]:
+                raise Fail("the long press opened the chapter")
+            app.wait(r"^screen comic$", after=at)
+            app.shot("comic-ep-downloaded")
+            got = sorted(d for d in out(f"ls {DEV_DIR}/cache/c00000000000000000000002").split() if d.isdigit())
+            if got != ["2"]:
+                raise Fail(f"chapters in the cache after the long press: {got}")
+            app.tap_act("Back", "list")
+            app.tap_act("Back", "home")
 
         def search():
             # Pinyin: "manhua" + its first candidate (the word 漫画); then letters: "test".
