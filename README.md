@@ -40,7 +40,7 @@ ssh kindle sh /mnt/us/kpw6/kpw6-run.sh /mnt/us/kpw6/kpw6 pica read 1 3 --secs 18
 
 ## 第三方代码
 
-- rustls + ring（Apache-2.0/ISC/MIT）、ureq、serde_json、png（MIT/Apache-2.0）、webpki-roots（Mozilla 根证书，MPL-2.0 数据）
+- rustls + ring（Apache-2.0/ISC/MIT）、ureq、serde_json、png（MIT/Apache-2.0）、webpki-roots（Mozilla 根证书，CDLA-Permissive-2.0）
 - FBInk：GPL-3.0-or-later（静态链接，因此整个二进制按 GPLv3 分发）
 - libjpeg-turbo：IJG License + BSD-3-Clause + zlib（见 vendor/libjpeg-turbo/LICENSE.md）。
   This software is based in part on the work of the Independent JPEG Group.
