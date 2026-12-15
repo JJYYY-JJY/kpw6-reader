@@ -80,6 +80,8 @@ enum Act {
     /// Search for what was typed, or for a word given.
     DoSearch,
     SearchWord(String),
+    /// The next order for the list on top (newest, oldest, most liked, most viewed).
+    Sort,
     /// Pinyin input on or off; candidate i of the pinyin typed; the next/previous candidates.
     ToggleCn,
     Pick(usize),
@@ -118,6 +120,8 @@ struct ListView {
     right: String,
     /// The 已下载 row whose 删除 was tapped once (the next tap deletes).
     confirm: Option<usize>,
+    /// The server's order for this list (pica::SORTS), "" when it has no choice.
+    sort: &'static str,
 }
 
 struct ComicView {
@@ -856,7 +860,19 @@ impl App {
 
     fn render_list(&mut self, l: &ListView) {
         let w = self.w();
-        self.header(&l.title, Some("返回"), &l.right);
+        // A list the server can order: the order on the right, tap for the next one.
+        let sorts = Self::sorts(&l.src);
+        let right = match sorts.iter().find(|s| s.0 == l.sort) {
+            Some(s) => format!("{} ⇅", s.1),
+            None => l.right.clone(),
+        };
+        self.header(&l.title, Some("返回"), &right);
+        if !sorts.is_empty() {
+            let rw = self.fonts.width(T_META, &right).min(w / 3);
+            let r = Rect::new(w - PAD - rw - 20, 28, rw + 40, HEAD - 56);
+            ui::frame(&mut self.canvas, r, 2, GRAY);
+            self.hits.push((Rect::new(r.x, 0, w - r.x, HEAD - 4), Act::Sort));
+        }
         let n = self.rows_per_screen();
         let screens = l.total.max(l.items.len()).div_ceil(n);
         for k in 0..n {
@@ -1129,14 +1145,23 @@ impl App {
         }
     }
 
-    fn fetch_list(&self, src: &Source, page: u64) -> Result<Listing, String> {
+    /// The orders a source can be listed in (the first is the default).
+    fn sorts(src: &Source) -> &'static [(&'static str, &'static str)] {
         match src {
-            Source::Fav => self.api()?.favourites(page).map_err(err),
+            Source::Fav => &pica::SORTS[..2],
+            Source::Cat(_) | Source::By(..) | Source::Search(_) => pica::SORTS,
+            _ => &[],
+        }
+    }
+
+    fn fetch_list(&self, src: &Source, page: u64, sort: &str) -> Result<Listing, String> {
+        match src {
+            Source::Fav => self.api()?.favourites(page, sort).map_err(err),
             Source::Rank(tt) => self.api()?.ranking(tt).map_err(err),
-            Source::Cat(name) => self.api()?.category(name, page).map_err(err),
-            Source::By(kind, v) => self.api()?.comics_by(kind, v, page).map_err(err),
+            Source::Cat(name) => self.api()?.comics_by("c", name, page, sort).map_err(err),
+            Source::By(kind, v) => self.api()?.comics_by(kind, v, page, sort).map_err(err),
             Source::Shelf(_) | Source::Cached => Err("本地书架和已下载不分页".into()),
-            Source::Search(kw) => self.api()?.search(kw, page).map_err(err),
+            Source::Search(kw) => self.api()?.search(kw, page, sort).map_err(err),
             Source::Recent => {
                 let comics = self.recent();
                 let total = comics.len() as u64;
@@ -1149,9 +1174,10 @@ impl App {
         if !matches!(src, Source::Recent) {
             self.busy("正在加载…");
         }
-        let l = self.fetch_list(&src, 1)?;
+        let sort = Self::sorts(&src).first().map_or("", |s| s.0);
+        let l = self.fetch_list(&src, 1, sort)?;
         let total = (l.total as usize).max(l.comics.len());
-        self.stack.push(View::List(ListView { title: title.into(), src, items: l.comics, total, server_page: l.page.max(1), server_pages: l.pages.max(1), screen: 0, local: Vec::new(), right: String::new(), confirm: None }));
+        self.stack.push(View::List(ListView { title: title.into(), src, items: l.comics, total, server_page: l.page.max(1), server_pages: l.pages.max(1), screen: 0, local: Vec::new(), right: String::new(), confirm: None, sort }));
         Ok(Flow::Redraw(true))
     }
 
@@ -1179,7 +1205,7 @@ impl App {
             })
             .collect();
         let total = items.len();
-        Ok(ListView { title: title.into(), src: Source::Shelf(dir.to_path_buf()), items, total, server_page: 1, server_pages: 1, screen: 0, local, right: String::new(), confirm: None })
+        Ok(ListView { title: title.into(), src: Source::Shelf(dir.to_path_buf()), items, total, server_page: 1, server_pages: 1, screen: 0, local, right: String::new(), confirm: None, sort: "" })
     }
 
     /// The comics in the cache as a listing: complete chapters and size per comic, the total and
@@ -1196,7 +1222,7 @@ impl App {
             })
             .collect();
         let right = format!("共 {}{free}", pica_cli::human_bytes(total));
-        ListView { title: "已下载".into(), src: Source::Cached, total: items.len(), items, server_page: 1, server_pages: 1, screen: 0, local: Vec::new(), right, confirm: None }
+        ListView { title: "已下载".into(), src: Source::Cached, total: items.len(), items, server_page: 1, server_pages: 1, screen: 0, local: Vec::new(), right, confirm: None, sort: "" }
     }
 
     fn open_shelf(&mut self, dir: &Path, title: &str) -> Result<Flow, String> {
@@ -1406,6 +1432,23 @@ impl App {
             }
             Act::Tag(t) => self.open_list(&format!("标签 · {t}"), Source::By("t", t)),
             Act::Shelf => self.open_shelf(&shelf::root(), "本地漫画"),
+            Act::Sort => {
+                let (src, sort) = match self.stack.last() {
+                    Some(View::List(l)) => (l.src.clone(), l.sort),
+                    _ => return Err("没有打开列表".into()),
+                };
+                let sorts = Self::sorts(&src);
+                let Some(i) = sorts.iter().position(|s| s.0 == sort) else { return Ok(Flow::Redraw(false)) };
+                let (next, label) = sorts[(i + 1) % sorts.len()];
+                self.busy(&format!("正在按{label}排序…"));
+                let got = self.fetch_list(&src, 1, next)?;
+                if let Some(View::List(l)) = self.stack.last_mut() {
+                    l.total = (got.total as usize).max(got.comics.len());
+                    (l.items, l.server_page, l.server_pages, l.screen, l.sort) = (got.comics, got.page.max(1), got.pages.max(1), 0, next);
+                }
+                println!("sort {next}");
+                Ok(Flow::Redraw(false))
+            }
             Act::Search => {
                 self.busy("正在打开搜索…");
                 let hot = self.api().ok().and_then(|c| c.keywords().ok()).unwrap_or_default();
@@ -1567,12 +1610,12 @@ impl App {
         let step = |s: usize, n: usize| if fwd { (s + 1).min(n.saturating_sub(1)) } else { s.saturating_sub(1) };
         // A server-paged list may need its next page first.
         let more = match self.stack.last() {
-            Some(View::List(l)) if fwd && (l.screen + 2) * rows > l.items.len() && l.server_page < l.server_pages => Some((l.src.clone(), l.server_page + 1)),
+            Some(View::List(l)) if fwd && (l.screen + 2) * rows > l.items.len() && l.server_page < l.server_pages => Some((l.src.clone(), l.server_page + 1, l.sort)),
             _ => None,
         };
-        if let Some((src, page)) = more {
+        if let Some((src, page, sort)) = more {
             self.busy("正在加载…");
-            let got = self.fetch_list(&src, page)?;
+            let got = self.fetch_list(&src, page, sort)?;
             if let Some(View::List(l)) = self.stack.last_mut() {
                 l.items.extend(got.comics);
                 l.server_page = page;
@@ -1896,11 +1939,23 @@ mod tests {
         assert!(a.hits.iter().any(|(_, x)| *x == Act::Fav) && a.hits.iter().any(|(_, x)| *x == Act::Quit));
         // A list of 20 shown 6 at a time, with a second server page of 5 more.
         let items: Vec<Comic> = (0..20).map(comic).collect();
-        a.stack.push(View::List(ListView { title: "测试".into(), src: Source::Recent, items, total: 25, server_page: 1, server_pages: 1, screen: 0, local: vec![], right: String::new(), confirm: None }));
+        a.stack.push(View::List(ListView { title: "测试".into(), src: Source::Recent, items, total: 25, server_page: 1, server_pages: 1, screen: 0, local: vec![], right: String::new(), confirm: None, sort: "" }));
         a.render();
         check_hits(&a);
         assert_eq!(a.hits.iter().filter(|(_, x)| matches!(x, Act::Open(_))).count(), a.rows_per_screen());
         assert!(a.hits.iter().any(|(_, x)| *x == Act::Next) && !a.hits.iter().any(|(_, x)| *x == Act::Prev));
+        // Recent has no server order; a category has four, favourites two.
+        assert!(!a.hits.iter().any(|(_, x)| *x == Act::Sort));
+        assert_eq!((App::sorts(&Source::Cat("x".into())).len(), App::sorts(&Source::Fav).len(), App::sorts(&Source::Cached).len()), (4, 2, 0));
+        if let Some(View::List(l)) = a.stack.last_mut() {
+            (l.src, l.sort) = (Source::Cat("x".into()), "ld");
+        }
+        a.render();
+        check_hits(&a);
+        assert!(a.hits.iter().any(|(_, x)| *x == Act::Sort));
+        if let Some(View::List(l)) = a.stack.last_mut() {
+            (l.src, l.sort) = (Source::Recent, "");
+        }
         for _ in 0..10 {
             a.turn(true).unwrap();
         }

@@ -29,13 +29,13 @@ kpw6 pica login [邮箱]            输入密码登录（密码不回显、不�
 kpw6 pica logout                  删除保存的令牌
 kpw6 pica me                      账号信息（顺便检查登录是否有效）
 kpw6 pica punch                   打卡
-kpw6 pica search 关键词... [--page N]
-kpw6 pica fav [--page N]          我的收藏
+kpw6 pica search 关键词... [--page N] [--sort dd|da|ld|vd]（最新/最旧/最多爱心/最多观看）
+kpw6 pica fav [--page N] [--sort dd|da]  我的收藏
 kpw6 pica rank [24h|7d|30d]       排行榜
 kpw6 pica cats                    分类列表
-kpw6 pica cat 分类名 [--page N]   某个分类的漫画
-kpw6 pica tag 标签 [--page N]     某个标签的漫画
-kpw6 pica author 作者 [--page N]  某个作者的漫画
+kpw6 pica cat 分类名 [--page N] [--sort …]   某个分类的漫画
+kpw6 pica tag 标签 [--page N] [--sort …]     某个标签的漫画
+kpw6 pica author 作者 [--page N] [--sort …]  某个作者的漫画
 kpw6 pica info 漫画               详情和章节列表
 kpw6 pica read 漫画 [话] [阅读器选项]   在线阅读（默认上次读到的那话，没有就第 1 话）；
                                   要接管屏幕：sh /mnt/us/kpw6/kpw6-run.sh /mnt/us/kpw6/kpw6 pica read ...
@@ -66,15 +66,15 @@ pub fn main(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "search" => {
-            let (page, words) = page_opt(rest)?;
+            let (page, sort, words) = page_opt(rest)?;
             if words.is_empty() {
                 return Err("search 需要关键词".into());
             }
-            show_listing(&dir, &client(&dir, true)?.search(&words.join(" "), page)?)
+            show_listing(&dir, &client(&dir, true)?.search(&words.join(" "), page, &sort)?)
         }
         "fav" => {
-            let (page, _) = page_opt(rest)?;
-            show_listing(&dir, &client(&dir, true)?.favourites(page)?)
+            let (page, sort, _) = page_opt(rest)?;
+            show_listing(&dir, &client(&dir, true)?.favourites(page, &sort)?)
         }
         "rank" => {
             let tt = match rest.first().map(String::as_str).unwrap_or("24h") {
@@ -95,7 +95,7 @@ pub fn main(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "cat" | "tag" | "author" => {
-            let (page, words) = page_opt(rest)?;
+            let (page, sort, words) = page_opt(rest)?;
             let name = words.join(" ");
             if name.is_empty() {
                 return Err(format!("用法：kpw6 pica {cmd} 名字 [--page N]"));
@@ -105,7 +105,7 @@ pub fn main(args: &[String]) -> Result<(), String> {
                 "tag" => "t",
                 _ => "a",
             };
-            show_listing(&dir, &client(&dir, true)?.comics_by(kind, &name, page)?)
+            show_listing(&dir, &client(&dir, true)?.comics_by(kind, &name, page, &sort)?)
         }
         // Debugging: the raw JSON of a GET endpoint.
         "api" => {
@@ -275,17 +275,20 @@ fn me(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn page_opt(rest: &[String]) -> Result<(u64, Vec<String>), String> {
-    let (mut page, mut words) = (1, Vec::new());
+/// `--page N` and `--sort dd|da|ld|vd` (default dd), and the other words.
+fn page_opt(rest: &[String]) -> Result<(u64, String, Vec<String>), String> {
+    let (mut page, mut sort, mut words) = (1, "dd".to_string(), Vec::new());
     let mut it = rest.iter();
     while let Some(a) = it.next() {
         if a == "--page" {
             page = it.next().and_then(|p| p.parse().ok()).filter(|&p| p >= 1).ok_or("--page 要一个正整数")?;
+        } else if a == "--sort" {
+            sort = it.next().filter(|s| pica::SORTS.iter().any(|x| x.0 == s.as_str())).ok_or("--sort 是 dd（最新）/ da（最旧）/ ld（最多爱心）/ vd（最多观看）")?.clone();
         } else {
             words.push(a.clone());
         }
     }
-    Ok((page, words))
+    Ok((page, sort, words))
 }
 
 fn show_listing(dir: &Path, l: &Listing) -> Result<(), String> {

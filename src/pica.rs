@@ -209,6 +209,14 @@ pub fn url_encode(v: &str) -> String {
 }
 
 /// `data.categories`: the browsable categories (web links such as the forum are left out).
+/// The orders the server can list comics in (filters and search): newest first, oldest first,
+/// most liked, most viewed.
+pub const SORTS: &[(&str, &str)] = &[("dd", "最新"), ("da", "最旧"), ("ld", "最多爱心"), ("vd", "最多观看")];
+
+fn check_sort(sort: &str) -> Result<&str> {
+    SORTS.iter().any(|s| s.0 == sort).then_some(sort).ok_or_else(|| other(format!("不认识的排序 {sort}（dd/da/ld/vd）")))
+}
+
 pub fn categories_from(data: &Value) -> Result<Vec<String>> {
     let a = data.get("categories").and_then(Value::as_array).ok_or_else(|| other("响应里没有 categories"))?;
     Ok(a.iter().filter(|c| c.get("isWeb").and_then(Value::as_bool) != Some(true)).map(|c| s(c, "title")).filter(|t| !t.is_empty()).collect())
@@ -436,8 +444,8 @@ impl Client {
         self.call("POST", "users/punch-in", None)
     }
 
-    pub fn search(&self, keyword: &str, page: u64) -> Result<Listing> {
-        let body = json!({ "categories": [], "keyword": keyword, "sort": "dd" });
+    pub fn search(&self, keyword: &str, page: u64, sort: &str) -> Result<Listing> {
+        let body = json!({ "categories": [], "keyword": keyword, "sort": check_sort(sort)? });
         listing_from(&self.call("POST", &format!("comics/advanced-search?page={page}"), Some(&body))?)
     }
 
@@ -446,25 +454,22 @@ impl Client {
         Ok(strings(&self.call("GET", "keywords", None)?, "keywords"))
     }
 
-    pub fn favourites(&self, page: u64) -> Result<Listing> {
-        listing_from(&self.call("GET", &format!("users/favourite?s=dd&page={page}"), None)?)
+    /// Favourites: "dd" newest added first, "da" oldest.
+    pub fn favourites(&self, page: u64, sort: &str) -> Result<Listing> {
+        let sort = if sort == "da" { "da" } else { "dd" };
+        listing_from(&self.call("GET", &format!("users/favourite?s={sort}&page={page}"), None)?)
     }
 
     pub fn categories(&self) -> Result<Vec<String>> {
         categories_from(&self.call("GET", "categories", None)?)
     }
 
-    /// Comics of one category, newest first.
-    pub fn category(&self, name: &str, page: u64) -> Result<Listing> {
-        self.comics_by("c", name, page)
-    }
-
-    /// Comics filtered by `kind`: c (category), t (tag) or a (author); newest first.
-    pub fn comics_by(&self, kind: &str, value: &str, page: u64) -> Result<Listing> {
+    /// Comics filtered by `kind`: c (category), t (tag) or a (author), in `sort` order (SORTS).
+    pub fn comics_by(&self, kind: &str, value: &str, page: u64, sort: &str) -> Result<Listing> {
         if !["c", "t", "a"].contains(&kind) {
             return Err(other(format!("不认识的筛选 {kind}")));
         }
-        listing_from(&self.call("GET", &format!("comics?page={page}&{kind}={}&s=dd", url_encode(value)), None)?)
+        listing_from(&self.call("GET", &format!("comics?page={page}&{kind}={}&s={}", url_encode(value), check_sort(sort)?), None)?)
     }
 
     /// Add the comic to the favourites or take it out; returns whether it is in them now.

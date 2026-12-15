@@ -376,6 +376,13 @@ def main():
             app.tap_act("Cats", "cats")
             app.shot("cats")
             app.tap_act('Cat("全彩")', "list")
+            # The order chip cycles 最新 → 最旧 → 最多爱心 → 最多观看 → 最新.
+            for s in ["da", "ld", "vd", "dd"]:
+                at = app.mark()
+                app.tap_act("Sort", "list")
+                app.wait(rf"^sort {s}$", after=at)
+                if s == "ld":
+                    app.shot("cat-by-likes")
             app.tap_act("Back", "cats")
             app.tap_act("Back", "home")
 

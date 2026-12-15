@@ -53,6 +53,17 @@ def comic(n, base):
     }
 
 
+def sort_docs(docs, s):
+    """dd: as listed (comic 1 first), da: reversed, ld: most likes first, vd: odd numbers first."""
+    if s == "da":
+        return docs[::-1]
+    if s == "ld":
+        return sorted(docs, key=lambda c: -c["likesCount"])
+    if s == "vd":
+        return sorted(docs, key=lambda c: (int(c["_id"], 16) % 2 == 0, c["_id"]))
+    return docs
+
+
 def paged(docs, page, limit):
     pages = max(1, (len(docs) + limit - 1) // limit)
     return {"docs": docs[(page - 1) * limit : page * limit], "total": len(docs), "limit": limit, "page": page, "pages": pages}
@@ -114,7 +125,7 @@ class Handler(BaseHTTPRequestHandler):
             page = int(urllib.parse.parse_qs(p.query).get("page", ["1"])[0])
             kw = body.get("keyword", "")
             docs = [c for c in (comic(i, self.base) for i in range(1, 13)) if kw.lower() in (c["title"] + " " + c["author"]).lower()]
-            return self.ok({"comics": paged(docs, page, 20)})
+            return self.ok({"comics": paged(sort_docs(docs, body.get("sort", "dd")), page, 20)})
         if p.path.startswith("comics/") and p.path.endswith("/favourite"):
             i = p.path.split("/")[1]
             if i in FAVS:
@@ -160,7 +171,7 @@ class Handler(BaseHTTPRequestHandler):
             key, field = next((k, f) for k, f in (("c", "categories"), ("t", "tags"), ("a", "author")) if k in q)
             v = q[key][0]
             docs = [comic(i, self.base) for i in range(1, 13) if (v == comic(i, self.base)[field] if field == "author" else v in comic(i, self.base)[field])]
-            return self.ok({"comics": paged(docs, page, 20)})
+            return self.ok({"comics": paged(sort_docs(docs, q.get("s", ["dd"])[0]), page, 20)})
         if len(parts) >= 2 and parts[0] == "comics" and parts[1].startswith("c0"):
             n = int(parts[1], 16) & 0xFFFF
             if not 1 <= n <= 12:
