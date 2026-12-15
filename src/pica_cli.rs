@@ -174,6 +174,38 @@ pub(crate) fn load_net(dir: &Path) -> Result<Net, String> {
     Ok(net)
 }
 
+/// The network settings the settings screen cycles through: (key, [(value, shown)]).
+pub(crate) const NET_ITEMS: [(&str, &str, &[(&str, &str)]); 2] = [
+    ("quality", "图片质量", &[("original", "原图"), ("high", "高"), ("medium", "中"), ("low", "低（省流量、省空间）")]),
+    ("ip", "线路", &[("off", "直连"), ("1", "分流 1"), ("2", "分流 2")]),
+];
+
+/// The value of network setting `key` as NET_ITEMS names it ("" for one it does not list).
+pub(crate) fn net_value(net: &Net, key: &str) -> String {
+    match key {
+        "quality" => net.quality.clone(),
+        "ip" => match net.ip.map(|i| i.to_string()) {
+            None => "off".into(),
+            Some(i) => pica::LINES.iter().position(|l| *l == i).map(|k| (k + 1).to_string()).unwrap_or_default(),
+        },
+        _ => String::new(),
+    }
+}
+
+/// Network setting `key` set to the next of its choices, saved; returns the net.conf text.
+pub(crate) fn cycle_net(dir: &Path, key: &str) -> Result<Net, String> {
+    let (_, _, choices) = NET_ITEMS.iter().find(|i| i.0 == key).ok_or("没有这个网络设置")?;
+    let mut n = load_net(dir)?;
+    if key == "ip" && n.proxy.is_some() {
+        return Err("已经设置了代理（proxy），线路用不上；要改请在命令行：kpw6 pica net proxy=off".into());
+    }
+    let now = net_value(&n, key);
+    let k = choices.iter().position(|c| c.0 == now).map_or(0, |k| (k + 1) % choices.len());
+    set_net(&mut n, key, choices[k].0)?;
+    save(&dir.join("net.conf"), &net_text(&n))?;
+    Ok(n)
+}
+
 fn set_net(net: &mut Net, k: &str, v: &str) -> Result<(), String> {
     let off = v.is_empty() || v == "off";
     match k {
@@ -204,7 +236,7 @@ fn set_net(net: &mut Net, k: &str, v: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn net_text(net: &Net) -> String {
+pub(crate) fn net_text(net: &Net) -> String {
     format!(
         "ip={}\nproxy={}\nquality={}\n",
         net.ip.map(|i| i.to_string()).unwrap_or_else(|| "off".into()),

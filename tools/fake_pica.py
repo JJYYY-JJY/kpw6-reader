@@ -131,6 +131,7 @@ class Handler(BaseHTTPRequestHandler):
             Handler.stats["badsig"] += 1
             self.send(200, b'{"code":200,"message":"success"}')
             return False
+        Handler.stats["quality"] = h.get("image-quality", "")
         if h.get("authorization") != "TOKEN" and not p.startswith("auth/"):
             self.send(401, b'{"code":401,"error":"1005","message":"unauthorized"}')
             return False

@@ -14,6 +14,7 @@ never touched.
 import argparse
 import hashlib
 import io
+import json
 import os
 import re
 import subprocess
@@ -634,6 +635,26 @@ def main():
             saved = out(f"cat {DEV_DIR}/settings.txt")
             if "direction=rtl" not in saved or "sharpen=0.5" not in saved:
                 raise Fail(f"settings.txt: {saved!r}")
+            # Image quality: the next one, kept in net.conf and sent with the next request; then
+            # round to 原图 again.
+            at = app.mark()
+            app.tap_act("Net(0)", "settings")
+            app.wait(r"^setting quality=high$", after=at)
+            conf = out(f"cat {DEV_DIR}/net.conf")
+            if "quality=high" not in conf:
+                raise Fail(f"net.conf: {conf!r}")
+            app.tap_act("Back", "home")
+            app.tap_act('Rank("D7")', "list")
+            stats = json.loads(urllib.request.urlopen(f"http://{a.host}:{a.port}/stats", timeout=5).read())
+            if stats.get("quality") != "high":
+                raise Fail(f"image-quality sent: {stats.get('quality')!r}")
+            app.tap_act("Back", "home")
+            app.tap_act("Settings", "settings")
+            app.shot("settings-quality")
+            for want in ("medium", "low", "original"):
+                at = app.mark()
+                app.tap_act("Net(0)", "settings")
+                app.wait(rf"^setting quality={want}$", after=at)
             app.tap_act("Back", "home")
 
         def downloads():

@@ -92,6 +92,8 @@ enum Act {
     CandPage(bool),
     /// Delete the cache of item i of the 已下载 listing (the second tap on the same row).
     Delete(usize),
+    /// Next choice of network setting i (pica_cli::NET_ITEMS).
+    Net(usize),
     /// The comments on the comic on top; the replies to comment i of the comments on top.
     Comments,
     Replies(usize),
@@ -673,7 +675,7 @@ impl App {
     }
 
     fn settings_row_h(&self) -> usize {
-        ((self.h() - HEAD - FOOT - 20) / ITEMS.len()).min(130)
+        ((self.h() - HEAD - FOOT - 20) / (ITEMS.len() + pica_cli::NET_ITEMS.len())).min(130)
     }
 
     /// One row per setting: name on the left, current choice on the right; a tap moves on to
@@ -692,6 +694,24 @@ impl App {
             self.text(r.x + r.w - 8 - vw, ty, T_BTN, GRAY, v, vw);
             ui::fill(&mut self.canvas, Rect::new(r.x, r.y + rh - 2, r.w, 2), LIGHT);
             self.hits.push((r, Act::Toggle(i)));
+            y += rh;
+        }
+        // Network (net.conf): image quality, the line to the server.
+        let net = pica_cli::load_net(&self.dir).unwrap_or_default();
+        for (i, (key, label, choices)) in pica_cli::NET_ITEMS.iter().enumerate() {
+            let r = Rect::new(PAD, y, w - 2 * PAD, rh);
+            let ty = r.y + (rh - self.line_h(T_BTN)) / 2 + 4;
+            self.text(r.x + 8, ty, T_BTN, BLACK, label, 330);
+            let now = pica_cli::net_value(&net, key);
+            let v = match choices.iter().find(|c| c.0 == now) {
+                Some(c) => c.1.to_string(),
+                None if *key == "ip" && net.proxy.is_some() => "代理".to_string(),
+                None => now,
+            };
+            let vw = self.fonts.width(T_BTN, &v).min(r.w - 360);
+            self.text(r.x + r.w - 8 - vw, ty, T_BTN, GRAY, &v, vw);
+            ui::fill(&mut self.canvas, Rect::new(r.x, r.y + rh - 2, r.w, 2), LIGHT);
+            self.hits.push((r, Act::Net(i)));
             y += rh;
         }
         let fy = h - FOOT;
@@ -1871,6 +1891,15 @@ impl App {
                 self.refresh_cached();
                 Ok(Flow::Redraw(true))
             }
+            Act::Net(i) => {
+                let key = pica_cli::NET_ITEMS.get(i).ok_or("没有这个网络设置")?.0;
+                let n = pica_cli::cycle_net(&self.dir, key)?;
+                println!("setting {key}={}", pica_cli::net_value(&n, key));
+                // New requests use it (a download under way keeps what it started with).
+                self.api = pica_cli::client(&self.dir, false)?;
+                self.fetch = Arc::new(Images(pica_cli::client(&self.dir, false)?));
+                Ok(Flow::Redraw(false))
+            }
             Act::Toggle(i) => {
                 self.settings.cycle(i)?;
                 self.settings.apply(&mut self.o);
@@ -2516,6 +2545,23 @@ mod tests {
         a.render();
         check_hits(&a);
         assert_eq!(a.hits.iter().filter(|(_, x)| matches!(x, Act::Toggle(_))).count(), ITEMS.len());
+        assert_eq!(a.hits.iter().filter(|(_, x)| matches!(x, Act::Net(_))).count(), pica_cli::NET_ITEMS.len());
+        // Network settings: each tap the next choice, kept in net.conf; round to the start.
+        let net_conf = a.dir.join("net.conf");
+        let conf = || std::fs::read_to_string(&net_conf).unwrap_or_default();
+        for want in ["high", "medium", "low", "original"] {
+            a.act(Act::Net(0)).unwrap();
+            assert!(conf().contains(&format!("quality={want}\n")), "{}", conf());
+        }
+        a.act(Act::Net(1)).unwrap();
+        assert!(conf().contains(&format!("ip={}\n", pica::LINES[0])), "{}", conf());
+        a.act(Act::Net(1)).unwrap();
+        a.act(Act::Net(1)).unwrap();
+        assert!(conf().contains("ip=off\n"));
+        // With a proxy the line does not apply: said, not changed.
+        std::fs::write(a.dir.join("net.conf"), "proxy=socks5://127.0.0.1:1080\n").unwrap();
+        assert!(a.act(Act::Net(1)).err().unwrap().contains("代理"));
+        std::fs::remove_file(a.dir.join("net.conf")).unwrap();
         let dir_i = ITEMS.iter().position(|it| it.key == "direction").unwrap();
         assert!(!a.o.ltr);
         a.act(Act::Toggle(dir_i)).unwrap();
