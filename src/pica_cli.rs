@@ -466,17 +466,21 @@ pub(crate) fn background_then(pages: &[Page], from: usize, threads: usize, then:
 
 /// Get chapter `order` of comic `id` ready ahead of time: its page list and first `n` pages, so
 /// turning to it from the end of the one before needs no waiting. Stops between pages when
-/// `stop` is set.
-pub(crate) fn prefetch_chapter(dir: &Path, id: &str, order: u64, n: usize, fetch: Arc<dyn Fetch>, stop: &AtomicBool) {
+/// `stop` is set. The first page, when it is in.
+pub(crate) fn prefetch_chapter(dir: &Path, id: &str, order: u64, n: usize, fetch: Arc<dyn Fetch>, stop: &AtomicBool) -> Option<Page> {
     let c = client(dir, true).ok();
     let list = match chapter(c.as_ref(), dir, id, order) {
         Ok((_, list)) => list,
-        Err(e) => return eprintln!("prefetch {id} chapter {order}: {e}"),
+        Err(e) => {
+            eprintln!("prefetch {id} chapter {order}: {e}");
+            return None;
+        }
     };
     let mut got = 0;
-    for p in remote_pages(dir, id, order, &list, fetch).iter().take(n) {
+    let pages = remote_pages(dir, id, order, &list, fetch);
+    for p in pages.iter().take(n) {
         if stop.load(Ordering::Relaxed) {
-            return;
+            return None;
         }
         if let Page::Remote(r) = p {
             match r.ensure_cached() {
@@ -486,6 +490,7 @@ pub(crate) fn prefetch_chapter(dir: &Path, id: &str, order: u64, n: usize, fetch
         }
     }
     println!("prefetched {id} chapter {order} ({got} pages)");
+    pages.into_iter().next().filter(|p| matches!(p, Page::Remote(r) if r.cache.is_file()))
 }
 
 /// Chapters of comic `id` whose pages are all in the cache (they read offline).

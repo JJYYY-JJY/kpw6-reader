@@ -329,11 +329,17 @@ def main():
             at = app.mark()
             app.tap_act("Read(1)")
             app.wait(r"^reading c0\S+ chapter 1 ", after=at)
-            for _ in range(16):
+            for k in range(16):
+                if k == 12:
+                    # Chapter 2's first page is made ahead once chapter 1 is in.
+                    app.wait(r"^warm c0\S+/2/\S+ \(\d+ ms\)$", after=at, timeout=40)
                 app.tap(150, 900)
                 time.sleep(0.5)
             _, pos = app.wait(r"^reading c0\S+ chapter 2 ", after=at, timeout=40)
-            app.wait(r"^page 1/12 ", after=pos)
+            text, end = app.wait(r"^page 1/12 ", after=pos)
+            line = text[text.rfind("\n", 0, end) + 1 : text.find("\n", end)]
+            if "[warm]" not in line:
+                raise Fail(f"chapter 2 page 1 was not made ahead: {line}")
             app.shot("chapter2")
             # Menu: previous chapter, then next again.
             app.open_menu()

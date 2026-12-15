@@ -1699,6 +1699,8 @@ impl App {
     fn read_loop(&mut self, d: &mut Display, t: &mut TouchDevice, comic: &Comic, orders: &[u64], labels: &[String], mut order: u64) -> Result<Flow, String> {
         let id = &comic.id;
         let mut from_start = false;
+        // Pages made ahead before (with settings that may have changed since) are dropped.
+        let gen = crate::warm_reset();
         loop {
             let r = self.draw_busy(&format!("正在打开第 {order} 话…"));
             let _ = push_rect(d, &self.canvas, r, "DU", false);
@@ -1711,9 +1713,15 @@ impl App {
             // Once this chapter is in, the next one's list and first pages.
             let next = orders.iter().filter(|&&n| n > order).min().copied();
             let (dir, idc, fetch) = (self.dir.clone(), id.clone(), self.fetch.clone());
+            let (dw, dh, oc) = (d.w(), d.h(), o.clone());
             let stop = pica_cli::background_then(&o.pages, bm.position(&o).map_or(0, |p| p.0), 2, move |stop| {
                 if let Some(n) = next {
-                    pica_cli::prefetch_chapter(&dir, &idc, n, 3, fetch, stop);
+                    // Its first page made ready too, so turning into it needs no decoding.
+                    if let Some(first) = pica_cli::prefetch_chapter(&dir, &idc, n, 3, fetch, stop) {
+                        if !stop.load(Ordering::Relaxed) {
+                            crate::warm(&first, dw, dh, &oc, gen);
+                        }
+                    }
                 }
             });
             pica_cli::last_ep_store(&self.dir, id).save(order as usize, 0, &title)?;

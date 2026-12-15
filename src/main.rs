@@ -54,7 +54,8 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::thread::JoinHandle;
 
 use hal::display::{wfm_by_name, Display};
@@ -532,6 +533,40 @@ fn cmd_cls() -> Result<(), String> {
 
 pub(crate) static REDRAW: AtomicBool = AtomicBool::new(false);
 
+/// A page made ahead for the next reader: the first page of the next chapter, decoded while the
+/// one before is read, so turning into it needs no decoding. Kept with the page's name; only
+/// for the generation it was made in (`warm_reset` starts a new one when the settings it was
+/// made with may be gone).
+static WARM: Mutex<Option<(String, Vec<Gray>)>> = Mutex::new(None);
+static WARM_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// Drop any page made ahead and start a generation; pages made for older ones are not kept.
+pub(crate) fn warm_reset() -> u64 {
+    let mut slot = WARM.lock().unwrap_or_else(|e| e.into_inner());
+    *slot = None;
+    WARM_GEN.fetch_add(1, Ordering::AcqRel) + 1
+}
+
+/// Make `page` ahead (at low priority: it must not slow the page being read) for the next reader
+/// in generation `gen`. Long strips are left (their screens take too much memory to hold).
+pub(crate) fn warm(page: &book::Page, w: usize, h: usize, o: &Opts, gen: u64) {
+    let book::Page::Remote(r) = page else { return };
+    // SAFETY: plain syscall; who = 0 is the calling thread on Linux, and nice 10 only lowers it.
+    unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 10) };
+    let t = Instant::now();
+    match prepare(page, w, h, o, &mut Timings::default()) {
+        Ok(g) if g.len() <= 4 => {
+            let mut slot = WARM.lock().unwrap_or_else(|e| e.into_inner());
+            if WARM_GEN.load(Ordering::Acquire) == gen {
+                println!("warm {} ({:.0} ms)", r.name, t.elapsed().as_secs_f64() * 1e3);
+                *slot = Some((r.name.clone(), g));
+            }
+        }
+        Ok(_) => {}
+        Err(e) => eprintln!("warm {}: {e}", r.name),
+    }
+}
+
 extern "C" fn on_usr1(_: libc::c_int) {
     REDRAW.store(true, Ordering::Relaxed);
 }
@@ -600,6 +635,8 @@ struct Reader<'a> {
     wfm: u8,
     cache: HashMap<usize, Vec<Gray>>,
     jobs: Vec<Job>,
+    /// A page made ahead (`warm`), used if it is one of ours when first wanted.
+    warm: Option<(String, Vec<Gray>)>,
     since_flash: u32,
     prev_dark: u32,
     /// Direction of the last page turn (shapes the cache window).
@@ -608,7 +645,8 @@ struct Reader<'a> {
 
 impl<'a> Reader<'a> {
     fn new(o: &'a Opts, w: usize, h: usize) -> Self {
-        Reader { o, w, h, wfm: wfm_by_name(&o.wfm).unwrap(), cache: HashMap::new(), jobs: Vec::new(), since_flash: u32::MAX, prev_dark: 0, heading: true }
+        let warm = WARM.lock().unwrap_or_else(|e| e.into_inner()).take();
+        Reader { o, w, h, wfm: wfm_by_name(&o.wfm).unwrap(), cache: HashMap::new(), jobs: Vec::new(), warm, since_flash: u32::MAX, prev_dark: 0, heading: true }
     }
 
     /// Files worth keeping around `i`: one behind and two ahead in the direction of travel (the
@@ -679,6 +717,12 @@ impl<'a> Reader<'a> {
             let g = join(self.jobs.swap_remove(k))?;
             self.cache.insert(i, g);
             return Ok("prefetch");
+        }
+        if let Some((name, g)) = self.warm.take() {
+            if matches!(&self.o.pages[i], book::Page::Remote(r) if r.name == name) {
+                self.cache.insert(i, g);
+                return Ok("warm");
+            }
         }
         let g = prepare(&self.o.pages[i], self.w, self.h, self.o, &mut Timings::default())?;
         self.cache.insert(i, g);
