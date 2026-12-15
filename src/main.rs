@@ -963,7 +963,7 @@ fn cmd_flip(o: &Opts) -> Result<(), String> {
     // Only on the Kindle by default: never drop state files into a host's /mnt/us.
     let bm = Bookmark::new(o, Path::new("/mnt/us/kpw6").is_dir().then_some(DEFAULT_STATE));
     let title = o.files.iter().map(|f| Path::new(f).file_name().map_or(f.clone(), |n| n.to_string_lossy().into_owned())).collect::<Vec<_>>().join(", ");
-    flip_loop(&mut d, &mut t, o, &bm, &ReadCtx { stop_at_end: false, title: &title, chapters: &[], current: 0 })?;
+    flip_loop(&mut d, &mut t, o, &bm, &ReadCtx { stop_at_end: false, title: &title, chapters: &[], current: 0, busy: &|| false })?;
     Ok(())
 }
 
@@ -976,6 +976,9 @@ struct ReadCtx<'a> {
     /// (Outcome::Chapter) and its list (Outcome::Goto); `current` is this one's index.
     chapters: &'a [String],
     current: usize,
+    /// Work going on in the background (a download) that the idle timeout waits for: it counts
+    /// from the later of the last tap and the end of that work.
+    busy: &'a dyn Fn() -> bool,
 }
 
 /// Why `flip_loop` returned.
@@ -1009,10 +1012,27 @@ fn flip_loop(d: &mut Display, t: &mut TouchDevice, o: &Opts, bm: &Bookmark, ctx:
     // A page that could not be shown (its error page is up), and the way it was turned to.
     let mut failed: Option<(Pos, bool)> = None;
     let mut working = r.tick(cur.0, heading);
-    while last_input.elapsed() < idle {
-        // Short waits only while pages are being decoded ahead; then sleep until a tap (or a
-        // signal, which interrupts the wait) or the idle timeout.
-        let wait = if working { Duration::from_millis(100) } else { idle.saturating_sub(last_input.elapsed()) };
+    let mut awake_at = Instant::now();
+    loop {
+        let busy = (ctx.busy)();
+        if busy {
+            awake_at = Instant::now();
+            note_activity();
+        }
+        let quiet = last_input.elapsed().min(awake_at.elapsed());
+        if quiet >= idle {
+            break;
+        }
+        // Short waits only while pages are being decoded ahead (and a look every 30 s while a
+        // download runs); then sleep until a tap (or a signal, which interrupts the wait) or the
+        // idle timeout.
+        let wait = if working {
+            Duration::from_millis(100)
+        } else if busy {
+            (idle - quiet).min(Duration::from_secs(30))
+        } else {
+            idle - quiet
+        };
         let evs = t.poll(wait).map_err(|e| e.to_string())?;
         working = r.tick(cur.0, heading);
         if REDRAW.swap(false, Ordering::Relaxed) {
@@ -1171,8 +1191,9 @@ fn show_failed(d: &mut Display, fonts: &mut Option<ui::Fonts>, file: usize, e: &
 
 /// Taps that reach us never reach powerd (the touchscreen is grabbed), so its idle timer would
 /// start the screensaver ~10 minutes after the launch tap however much the user reads. Report
-/// activity like a touch would, at most once a minute (as KOReader does).
-fn note_activity() {
+/// activity like a touch would, at most once a minute (as KOReader does). Also while a download
+/// runs: the Kindle asleep would stop it.
+pub(crate) fn note_activity() {
     static LAST: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
     if last.is_some_and(|t| t.elapsed() < Duration::from_secs(60)) || !Path::new("/usr/bin/lipc-set-prop").exists() {
@@ -1314,6 +1335,39 @@ mod tests {
         assert_eq!((z.cx.round(), z.cy.round()), ((pw / 4) as f64, (ph / 4) as f64));
         // Panned right, as far as it goes: white; then down to the band.
         for _ in 0..5 {
+    #[test]
+    fn spreads_split_shrink_or_turn() {
+        // A spread: the top quarter black, the rest white.
+        let dir = std::env::temp_dir().join(format!("kpw6-spread-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("s.png");
+        let (pw, ph) = (1600, 1150);
+        let px = (0..pw * ph).map(|i| if i / pw < ph / 4 { 0 } else { 255 }).collect();
+        ui::write_png(&Gray { w: pw, h: ph, px }, path.to_str().unwrap()).unwrap();
+        let (w, h) = (1272, 1696);
+        let shown = |extra: &[&str]| {
+            let mut args = vec![path.to_str().unwrap().to_string(), "--no-crop".into()];
+            args.extend(extra.iter().map(|s| s.to_string()));
+            let mut o = parse(&args).unwrap();
+            o.levels = false;
+            o.sharpen = 0.0;
+            prepare(&o.pages[0], w, h, &o, &mut Timings::default()).unwrap()
+        };
+        let split = shown(&[]);
+        assert_eq!(split.len(), 2);
+        let whole = shown(&["--no-split"]);
+        assert_eq!((whole.len(), whole[0].w), (1, w));
+        // Turned: one page, upright with the Kindle turned right (the top at the left), filling
+        // the screen's height: a third larger than shrunk whole.
+        let turned = shown(&["--rotate-spreads"]);
+        assert_eq!((turned.len(), turned[0].h), (1, h));
+        let g = &turned[0];
+        assert!(g.w * g.h > whole[0].w * whole[0].h * 3 / 2, "{}x{}", g.w, g.h);
+        let col = |x: usize| (0..g.h).map(|y| g.px[y * g.w + x] as f64).sum::<f64>() / g.h as f64;
+        assert!(col(g.w / 10) < 10.0 && col(g.w * 9 / 10) > 245.0, "{} {}", col(g.w / 10), col(g.w * 9 / 10));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
             z.pan(0.5, 0.0, w, h);
         }
         assert!(mean(&z.render(w, h, &o)) > 245.0);

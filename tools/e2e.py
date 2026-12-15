@@ -198,6 +198,7 @@ def main():
     ap.add_argument("--host", default="192.168.15.201")
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--out", default=os.path.join(ROOT, "target", "e2e"))
+    ap.add_argument("--only", choices=["idle"], help="idle: with --secs 60, a slow download keeps the app up past it (about 4 min)")
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
     for f in os.listdir(a.out):
@@ -208,6 +209,7 @@ def main():
     server = subprocess.Popen([sys.executable, "-I", os.path.join(ROOT, "tools/fake_pica.py"), "--host", a.host, "--port", str(a.port)], stdout=subprocess.PIPE)
     server.stdout.readline()
     results = []
+    steps = []
     app = App(a.out)
 
     def step(name, fn):
@@ -229,7 +231,8 @@ def main():
         if rc != 0:
             raise Fail(f"shelf upload: {e.strip()}")
         env = f"KPW6_PICA_DIR={DEV_DIR} KPW6_PICA_API=http://{a.host}:{a.port}/ KPW6_TAP_FIFO={FIFO} KPW6_SHELF={DEV_DIR}/shelf APP_SIGNALS=1"
-        out(f"cd / && {env} setsid sh /mnt/us/kpw6/kpw6-run.sh {DEV_BIN} pica ui --state {DEV_DIR}/progress.txt --secs 600 > {DEV_DIR}/ui.log 2>&1 < /dev/null &")
+        secs = 60 if a.only == "idle" else 600
+        out(f"cd / && {env} setsid sh /mnt/us/kpw6/kpw6-run.sh {DEV_BIN} pica ui --state {DEV_DIR}/progress.txt --secs {secs} > {DEV_DIR}/ui.log 2>&1 < /dev/null &")
 
         def start():
             app.wait(r"^screen home$")
@@ -770,9 +773,42 @@ def main():
                 time.sleep(0.5)
             raise Fail("kpw6-run.sh did not finish after Quit")
 
-        for name, fn in [("start", start), ("ranking + swipe", ranking), ("comic", comic_page), ("fav, author, tag, download", comic_extras), ("read + back", read),
+        def idle_download():
+            # The idle timeout (60 s here) waits for a download: comic 3, slowed to take longer
+            # than that with no taps; then it counts from the end of the download.
+            server = f"http://{a.host}:{a.port}"
+            app.tap_act('Rank("H24")', "list")
+            app.tap_act("Open(2)", "comic")
+            urllib.request.urlopen(f"{server}/__rate?bps=100000", timeout=5).read()
+            try:
+                at = app.mark()
+                app.tap_act("Download", "comic")
+                t0 = time.time()
+                _, pos = app.wait(r"^download c0+3 1/1 chapters, 0 failed, 12 pages, done$", after=at, timeout=400)
+                took = time.time() - t0
+            finally:
+                urllib.request.urlopen(f"{server}/__rate?bps=4000000", timeout=5).read()
+            print(f"      download took {took:.0f} s with no taps", flush=True)
+            if took < 70:
+                raise Fail(f"the download took only {took:.0f} s: slow it down to test the 60 s timeout")
+            if re.search(r"^idle timeout", app.log()[at:pos], re.M):
+                raise Fail("idle timeout during the download")
+            t1 = time.time()
+            app.wait(r"^idle timeout \(60s\)$", after=pos, timeout=100)
+            after = time.time() - t1
+            print(f"      idle timeout {after:.0f} s after it ended", flush=True)
+            if after < 50:
+                raise Fail(f"idle timeout only {after:.0f} s after the download")
+            for _ in range(60):
+                if "lock" not in out("ls /var/tmp/kpw6/ 2>/dev/null || true").split():
+                    return
+                time.sleep(0.5)
+            raise Fail("kpw6-run.sh did not finish after the idle timeout")
+
+        steps = [("start", start), ("idle waits for a download", idle_download)] if a.only == "idle" else [("start", start), ("ranking + swipe", ranking), ("comic", comic_page), ("fav, author, tag, download", comic_extras), ("read + back", read),
                          ("next chapter", next_chapter), ("continue", resume), ("categories", categories), ("local shelf", local_shelf), ("settings", settings),
-                         ("downloads", downloads), ("search", search), ("quit", quit_)]:
+                         ("downloads", downloads), ("search", search), ("quit", quit_)]
+        for name, fn in steps:
             step(name, fn)
     except Fail:
         pass
@@ -790,7 +826,7 @@ def main():
         print(f"{'PASS' if ok else 'FAIL'}  {name:18} {info}")
     peak = max([int(m) for m in re.findall(r"rss=(\d+)KB", open(os.path.join(a.out, "ui.log")).read())] or [0])
     print(f"peak RSS while reading: {peak} KB; screenshots and ui.log in {a.out}")
-    sys.exit(0 if results and all(ok for _, ok, _ in results) and len(results) == 13 else 1)
+    sys.exit(0 if results and all(ok for _, ok, _ in results) and len(results) == len(steps) else 1)
 
 
 if __name__ == "__main__":

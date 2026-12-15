@@ -22,6 +22,14 @@ import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+
+class Server(ThreadingHTTPServer):
+    def handle_error(self, request, client_address):
+        # The app hanging up mid-response (a stopped download, a cover no longer wanted) is
+        # normal: no traceback for it.
+        if not isinstance(sys.exc_info()[1], (ConnectionResetError, BrokenPipeError)):
+            super().handle_error(request, client_address)
+
 API_KEY = "C69BAF41DA5ABD1FFEDC6D2FEA56B"
 SECRET = '~d}$Q7$eIni=V)9\\RK/P.RM4;9[7|@/CA}b~OW!3?EV`:<>M7pddUBL5n|0/*Cn'
 IMAGES = ["page_tall.jpg", "page_big.jpg", "spread.jpg", "page_tall.webp", "dark.jpg", "page_tall_lossless.webp"]
@@ -261,7 +269,7 @@ def main():
         sys.exit(f"missing {missing} in {a.images}: run tools/gen_testpages.py first")
     Handler.img_dir, Handler.base, Handler.rate = a.images, f"http://{a.host}:{a.port}", a.rate
     print(f"fake PicACG on {Handler.base}/", flush=True)
-    ThreadingHTTPServer((a.host, a.port), Handler).serve_forever()
+    Server((a.host, a.port), Handler).serve_forever()
 
 
 if __name__ == "__main__":

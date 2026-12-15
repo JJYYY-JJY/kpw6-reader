@@ -9,7 +9,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::book::{self, Fetch, Remote};
@@ -349,6 +349,8 @@ struct App {
     /// Whole-comic downloads asked for while another ran: started in turn (id, chapters).
     dl_queue: VecDeque<(String, Vec<u64>)>,
     dl_seen: Option<DlStatus>,
+    /// 退出 tapped once while downloading: the next tap quits (and stops the download).
+    quit_armed: bool,
     dl_at: Instant,
     /// Where the comic screen's download button is (updated in place as the download goes).
     dl_rect: Option<Rect>,
@@ -413,6 +415,7 @@ impl App {
             dl: None,
             dl_queue: VecDeque::new(),
             dl_seen: None,
+            quit_armed: false,
             dl_at: Instant::now(),
             dl_rect: None,
         })
@@ -667,9 +670,12 @@ impl App {
         // Bottom: how to read, and the way out.
         let fy = h - FOOT;
         ui::fill(&mut self.canvas, Rect::new(0, fy, w, 3), BLACK);
-        self.button(Rect::new(PAD, fy + 25, 300, FOOT - 50), "退出", T_BTN, Some(Act::Quit), false);
+        let armed = self.quit_armed;
+        self.button(Rect::new(PAD, fy + 25, 300, FOOT - 50), if armed { "再点退出" } else { "退出" }, T_BTN, Some(Act::Quit), armed);
         let hint_w = w - PAD * 2 - 340;
-        let hint = self.settings.read_hint();
+        let waiting = if armed { self.dl_queue.len() + self.dl.is_some() as usize } else { 0 };
+        let stop = format!("正在下载（{waiting} 本），退出就停了；下次在详情页点“下载全部”会接着下。");
+        let hint = if armed { stop.as_str() } else { self.settings.read_hint() };
         let lines = self.fonts.wrap(T_META, hint, hint_w, 2).len();
         self.para(PAD + 340, fy + (FOOT - lines * self.line_h(T_META)) / 2, T_META, GRAY, hint, hint_w, 2);
     }
@@ -1567,7 +1573,9 @@ impl App {
             let bm = crate::Bookmark::new(&o, Some(self.state.as_str()));
             println!("reading local {} ({} files)", b.name, o.pages.len());
             let names: Vec<String> = books.iter().map(|b| b.name.clone()).collect();
-            let ctx = crate::ReadCtx { stop_at_end: i + 1 < books.len(), title: &b.name, chapters: &names, current: i };
+            let dl = self.dl_status();
+            let busy = || dl.as_ref().is_some_and(|s| !s.lock().unwrap().finished);
+            let ctx = crate::ReadCtx { stop_at_end: i + 1 < books.len(), title: &b.name, chapters: &names, current: i, busy: &busy };
             match crate::flip_loop(d, t, &o, &bm, &ctx)? {
                 Outcome::Quit => return Ok(Flow::Redraw(true)),
                 Outcome::Idle => return Ok(Flow::Exit),
@@ -1644,7 +1652,14 @@ impl App {
     // ------------------------------------------------------------------ actions
 
     fn act(&mut self, a: Act) -> Result<Flow, String> {
+        let armed = std::mem::take(&mut self.quit_armed);
         match a {
+            // While downloading, the first tap says it would stop the download.
+            Act::Quit if !armed && (self.dl.is_some() || !self.dl_queue.is_empty()) => {
+                self.quit_armed = true;
+                println!("quit armed: downloading");
+                Ok(Flow::Redraw(false))
+            }
             Act::Quit => Ok(Flow::Exit),
             Act::Back => {
                 if self.stack.len() > 1 {
@@ -1933,6 +1948,11 @@ impl App {
         }
     }
 
+    /// How the running download is going, to look at from the reader.
+    fn dl_status(&self) -> Option<Arc<Mutex<pica_cli::DlStatus>>> {
+        self.dl.as_ref().map(|d| d.status.clone())
+    }
+
     fn update_download(&mut self) -> Result<(), String> {
         let Some(dl) = &self.dl else { return Ok(()) };
         let st = dl.status();
@@ -2098,7 +2118,10 @@ impl App {
             pica_cli::last_ep_store(&self.dir, id).save(order as usize, 0, &title)?;
             self.add_recent(comic, orders.len());
             println!("reading {id} chapter {order} ({} pages)", o.pages.len());
+            let dl = self.dl_status();
+            let busy = || dl.as_ref().is_some_and(|s| !s.lock().unwrap().finished);
             let ctx = crate::ReadCtx {
+                busy: &busy,
                 stop_at_end: true,
                 title: &format!("{} · {}", if title.trim().is_empty() { format!("第 {order} 话") } else { title.trim().to_string() }, comic.title),
                 chapters: labels,
@@ -2143,8 +2166,16 @@ impl App {
         let idle = Duration::from_secs(self.o.secs.max(60));
         let mut last_input = Instant::now();
         let mut down: Option<(usize, usize)> = None;
+        // The idle timeout counts from the later of the last tap and the end of a download (a
+        // long one would otherwise be cut off with the app).
+        let mut awake_at = Instant::now();
         loop {
-            if last_input.elapsed() >= idle {
+            if self.dl.is_some() {
+                awake_at = Instant::now();
+                crate::note_activity();
+            }
+            let quiet = last_input.elapsed().min(awake_at.elapsed());
+            if quiet >= idle {
                 println!("idle timeout ({}s)", idle.as_secs());
                 return Ok(());
             }
@@ -2155,7 +2186,7 @@ impl App {
             } else if self.dl.is_some() {
                 Duration::from_secs(1)
             } else {
-                idle.saturating_sub(last_input.elapsed())
+                idle.saturating_sub(quiet)
             };
             let evs = self.t.as_mut().ok_or("no touch")?.poll(wait).map_err(|e| e.to_string())?;
             if crate::REDRAW.swap(false, Ordering::Relaxed) {
@@ -2582,6 +2613,11 @@ mod tests {
         assert_eq!(a.hits.len(), 1);
         let row = |y: usize| a.canvas.px[y * a.w()..(y + 1) * a.w()].to_vec();
         let mut levels: Vec<u8> = [HEAD + 80, HEAD + 170].iter().flat_map(|&y| row(y)).filter(|v| v % 17 == 0).collect();
+        // Every choice fits beside its label.
+        let shown = ITEMS.iter().flat_map(|it| it.choices.iter().map(|c| c.1));
+        for v in shown.chain(pica_cli::NET_ITEMS.iter().flat_map(|i| i.2.iter().map(|c| c.1))) {
+            assert!(a.fonts.width(T_BTN, v) <= a.w() - 2 * PAD - 360, "{v}");
+        }
         levels.sort();
         levels.dedup();
         assert_eq!(levels.len(), 16, "{levels:?}");
@@ -2612,6 +2648,15 @@ mod tests {
         a.stack.truncate(1);
         // Waiting to download its other chapter: marked, and taken out of the queue when deleted.
         a.dl_queue.push_back(("abc123".into(), vec![2]));
+        // 退出 while downloading: the first tap says so; another tap in between takes it back.
+        assert!(matches!(a.act(Act::Quit), Ok(Flow::Redraw(false))) && a.quit_armed);
+        a.render();
+        check_hits(&a);
+        a.act(Act::Settings).unwrap();
+        assert!(!a.quit_armed);
+        a.act(Act::Back).unwrap();
+        a.act(Act::Quit).unwrap();
+        assert!(matches!(a.act(Act::Quit), Ok(Flow::Exit)));
         a.act(Act::Cached).unwrap();
         a.render();
         check_hits(&a);
