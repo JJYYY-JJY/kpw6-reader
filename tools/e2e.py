@@ -494,6 +494,28 @@ def main():
                 raise Fail(f"cache before {before}, after {after}, deleted {gone}")
             app.tap_act("Back", "home")
 
+        def search():
+            # Type "test" on the search keyboard, search, come back; then a hot word.
+            app.tap_act("Search", "search")
+            for c in "test":
+                app.tap_act(f"Key('{c}')", "search")
+            app.wait(r'^search text "test"$')
+            app.shot("search-typed")
+            app.tap_act("DoSearch", "list")
+            app.wait(r"^search test$")
+            h = app.hits()
+            if sum(k.startswith("Open(") for k in h) < 5:
+                raise Fail(f"search results: {sorted(h)}")
+            app.shot("search-results")
+            app.tap_act("Back", "search")
+            if 'SearchWord("test")' not in app.hits():
+                raise Fail("the search is not in 最近搜过")
+            app.tap_act('SearchWord("测试漫画")', "list")
+            app.tap_act("Open(0)", "comic")
+            app.tap_act("Back", "list")
+            app.tap_act("Back", "search")
+            app.tap_act("Back", "home")
+
         def quit_():
             app.tap_act("Quit")
             end = time.time() + 20
@@ -505,7 +527,7 @@ def main():
 
         for name, fn in [("start", start), ("ranking + swipe", ranking), ("comic", comic_page), ("fav, author, tag, download", comic_extras), ("read + back", read),
                          ("next chapter", next_chapter), ("continue", resume), ("categories", categories), ("local shelf", local_shelf), ("settings", settings),
-                         ("downloads", downloads), ("quit", quit_)]:
+                         ("downloads", downloads), ("search", search), ("quit", quit_)]:
             step(name, fn)
     except Fail:
         pass
@@ -523,7 +545,7 @@ def main():
         print(f"{'PASS' if ok else 'FAIL'}  {name:18} {info}")
     peak = max([int(m) for m in re.findall(r"rss=(\d+)KB", open(os.path.join(a.out, "ui.log")).read())] or [0])
     print(f"peak RSS while reading: {peak} KB; screenshots and ui.log in {a.out}")
-    sys.exit(0 if results and all(ok for _, ok, _ in results) and len(results) == 12 else 1)
+    sys.exit(0 if results and all(ok for _, ok, _ in results) and len(results) == 13 else 1)
 
 
 if __name__ == "__main__":

@@ -113,7 +113,7 @@ class Handler(BaseHTTPRequestHandler):
         if p.path == "comics/advanced-search":
             page = int(urllib.parse.parse_qs(p.query).get("page", ["1"])[0])
             kw = body.get("keyword", "")
-            docs = [comic(i, self.base) for i in range(1, 13) if kw in comic(i, self.base)["title"] or kw in comic(i, self.base)["author"]]
+            docs = [c for c in (comic(i, self.base) for i in range(1, 13)) if kw.lower() in (c["title"] + " " + c["author"]).lower()]
             return self.ok({"comics": paged(docs, page, 20)})
         if p.path.startswith("comics/") and p.path.endswith("/favourite"):
             i = p.path.split("/")[1]
@@ -146,6 +146,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.ok({"status": "ok"})
         if p.path == "users/profile":
             return self.ok({"user": {"name": "测试用户", "level": 3, "exp": 120, "title": "萌新", "isPunched": False}})
+        if p.path == "keywords":
+            return self.ok({"keywords": ["测试漫画", "Test", "没有这本"]})
         if p.path == "categories":
             cats = [{"title": "援助", "isWeb": True, "link": "https://example.invalid"}] + [{"title": c, "isWeb": False} for c in CATEGORIES]
             return self.ok({"categories": cats})

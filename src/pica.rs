@@ -441,6 +441,11 @@ impl Client {
         listing_from(&self.call("POST", &format!("comics/advanced-search?page={page}"), Some(&body))?)
     }
 
+    /// The server's hot search words.
+    pub fn keywords(&self) -> Result<Vec<String>> {
+        Ok(strings(&self.call("GET", "keywords", None)?, "keywords"))
+    }
+
     pub fn favourites(&self, page: u64) -> Result<Listing> {
         listing_from(&self.call("GET", &format!("users/favourite?s=dd&page={page}"), None)?)
     }

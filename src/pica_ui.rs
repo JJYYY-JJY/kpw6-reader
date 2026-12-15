@@ -70,6 +70,15 @@ enum Act {
     Calib,
     /// What is in the cache (downloads and pages read), with sizes.
     Cached,
+    /// The search screen.
+    Search,
+    /// Typing on the search screen: a character, backspace, clear.
+    Key(char),
+    Backspace,
+    ClearText,
+    /// Search for what was typed, or for a word given.
+    DoSearch,
+    SearchWord(String),
     /// Delete the cache of item i of the 已下载 listing (the second tap on the same row).
     Delete(usize),
 }
@@ -86,6 +95,8 @@ enum Source {
     Shelf(PathBuf),
     /// Comics in the cache.
     Cached,
+    /// A keyword search.
+    Search(String),
 }
 
 struct ListView {
@@ -116,8 +127,16 @@ struct ComicView {
     done: HashSet<u64>,
 }
 
+struct SearchView {
+    text: String,
+    /// The server's hot words, and this Kindle's last searches.
+    hot: Vec<String>,
+    recent: Vec<String>,
+}
+
 enum View {
     Home,
+    Search(SearchView),
     List(ListView),
     Cats { names: Vec<String>, screen: usize },
     Comic(ComicView),
@@ -128,6 +147,8 @@ enum View {
 
 enum Flow {
     Redraw(bool),
+    /// Only this part of the screen changed (typing).
+    Partial(Rect),
     Exit,
 }
 
@@ -414,10 +435,10 @@ impl App {
     }
 
     /// Small framed labels laid out in rows from (x0, y0) within `max_w`, down to `max_y`; the
-    /// ones that do not fit are left out.
-    fn chips(&mut self, x0: usize, y0: usize, max_w: usize, max_y: usize, items: &[(String, Option<Act>)]) {
+    /// ones that do not fit are left out. Returns the bottom of the last row drawn.
+    fn chips(&mut self, x0: usize, y0: usize, max_w: usize, max_y: usize, items: &[(String, Option<Act>)]) -> usize {
         let (size, ch, gap) = (T_META - 4.0, 70, 14);
-        let (mut x, mut y) = (x0, y0);
+        let (mut x, mut y, mut bottom) = (x0, y0, y0);
         for (label, act) in items {
             let label = self.fonts.fit(size, label, max_w.saturating_sub(32));
             let cw = self.fonts.width(size, &label) + 32;
@@ -434,8 +455,10 @@ impl App {
             if let Some(a) = act {
                 self.hits.push((r, a.clone()));
             }
+            bottom = y + ch;
             x += cw + gap;
         }
+        bottom
     }
 
     fn header(&mut self, title: &str, back: Option<&str>, right: &str) {
@@ -505,6 +528,7 @@ impl App {
             View::Comic(c) => self.render_comic(c),
             View::Settings => self.render_settings(),
             View::Calib => self.render_calib(),
+            View::Search(s) => self.render_search(s),
             View::Message(m) => {
                 self.header("提示", Some("返回"), "");
                 let w = self.w();
@@ -550,7 +574,9 @@ impl App {
             self.hits.push((r, Act::Continue));
             y += 200 + 40;
         }
-        self.button(Rect::new(PAD, y, bw, 150), "我的收藏", T_BTN, Some(Act::Fav), false);
+        let half = (bw - 30) / 2;
+        self.button(Rect::new(PAD, y, half, 150), "我的收藏", T_BTN, Some(Act::Fav), false);
+        self.button(Rect::new(PAD + half + 30, y, half, 150), "搜索", T_BTN, Some(Act::Search), false);
         y += 150 + 40;
         self.text(PAD, y, T_META, GRAY, "排行榜", bw);
         y += self.line_h(T_META) + 12;
@@ -559,7 +585,6 @@ impl App {
             self.button(Rect::new(PAD + i * (third + 30), y, third, 150), label, T_BTN, Some(Act::Rank(tt)), false);
         }
         y += 150 + 40;
-        let half = (bw - 30) / 2;
         self.button(Rect::new(PAD, y, half, 150), "分类", T_BTN, Some(Act::Cats), false);
         self.button(Rect::new(PAD + half + 30, y, half, 150), "最近阅读", T_BTN, Some(Act::Recent), false);
         y += 150 + 40;
@@ -603,6 +628,94 @@ impl App {
         let bw = 300;
         self.button(Rect::new(w - PAD - bw, fy + 25, bw, FOOT - 50), "灰阶测试页", T_META, Some(Act::Calib), false);
         self.para(PAD, fy + 24, T_META, GRAY, "点一行换到下一个选项，马上保存；画质从下一次打开漫画起生效。", w - 3 * PAD - bw, 2);
+    }
+
+    fn search_input_rect(&self) -> Rect {
+        Rect::new(PAD, HEAD + 30, self.w() - 2 * PAD, 110)
+    }
+
+    /// Keys: rows of (label, act, width in key units), bottom row first drawn last.
+    fn keyboard() -> Vec<Vec<(String, Act, usize)>> {
+        let chars = |s: &str| s.chars().map(|c| (c.to_string(), Act::Key(c), 2)).collect::<Vec<_>>();
+        let mut z = chars("zxcvbnm");
+        z.push(("⌫".into(), Act::Backspace, 6));
+        vec![
+            chars("1234567890"),
+            chars("qwertyuiop"),
+            chars("asdfghjkl"),
+            z,
+            vec![("清空".into(), Act::ClearText, 5), ("空格".into(), Act::Key(' '), 9), ("搜索".into(), Act::DoSearch, 6)],
+        ]
+    }
+
+    /// Search: what was typed, the last searches and the server's hot words (tap one to search
+    /// it), and a keyboard for letters and digits.
+    fn render_search(&mut self, v: &SearchView) {
+        let (w, h) = (self.w(), self.h());
+        self.header("搜索", Some("返回"), "");
+        let ir = self.search_input_rect();
+        ui::frame(&mut self.canvas, ir, 3, BLACK);
+        let ty = ir.y + (ir.h - self.line_h(T_TITLE)) / 2 + 4;
+        if v.text.is_empty() {
+            self.text(ir.x + 24, ty, T_META, LIGHT, "输入字母或数字，或者点下面的词", ir.w - 48);
+        } else {
+            // The end of a long text stays visible, with a cursor after it.
+            let mut shown: String = v.text.clone();
+            while self.fonts.width(T_TITLE, &shown) > ir.w - 80 {
+                shown.remove(0);
+            }
+            let tw = self.text(ir.x + 24, ty, T_TITLE, BLACK, &shown, ir.w - 60);
+            ui::fill(&mut self.canvas, Rect::new(ir.x + 24 + tw + 4, ir.y + 22, 4, ir.h - 44), BLACK);
+        }
+        // Keyboard from the bottom up.
+        let (gap, kh) = (12, 104);
+        let rows = Self::keyboard();
+        let unit = (w - 2 * PAD + gap) / 20;
+        let kb_y = h - 24 - rows.len() * (kh + gap);
+        for (ri, row) in rows.iter().enumerate() {
+            let units: usize = row.iter().map(|k| k.2).sum();
+            let mut x = PAD + (20 - units) * unit / 2;
+            let y = kb_y + ri * (kh + gap);
+            for (label, act, n) in row {
+                let r = Rect::new(x, y, n * unit - gap, kh);
+                let size = if label.chars().count() > 1 { T_META } else { T_BTN };
+                self.button(r, label, size, Some(act.clone()), *act == Act::DoSearch && !v.text.trim().is_empty());
+                x += n * unit;
+            }
+        }
+        // Words between the box and the keyboard.
+        let mut y = ir.y + ir.h + 30;
+        for (label, words) in [("最近搜过", &v.recent), ("热门", &v.hot)] {
+            if words.is_empty() || y + 120 > kb_y {
+                continue;
+            }
+            self.text(PAD, y, T_META, GRAY, label, w - 2 * PAD);
+            y += self.line_h(T_META) + 8;
+            let items: Vec<(String, Option<Act>)> = words.iter().map(|k| (k.clone(), Some(Act::SearchWord(k.clone())))).collect();
+            // At most two rows of recent words; the hot ones get the rest.
+            let max_y = if label == "热门" { kb_y - 20 } else { (y + 2 * 84).min(kb_y - 20) };
+            y = self.chips(PAD, y, w - 2 * PAD, max_y, &items) + 36;
+        }
+    }
+
+    fn search_history(&self) -> Vec<String> {
+        std::fs::read_to_string(self.dir.join("search.txt")).unwrap_or_default().lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect()
+    }
+
+    /// Search for `kw` (remembered first, newest on top, 12 kept).
+    fn search(&mut self, kw: &str) -> Result<Flow, String> {
+        let kw = kw.trim().to_string();
+        if kw.is_empty() {
+            return Ok(Flow::Redraw(false));
+        }
+        let mut words = vec![kw.clone()];
+        words.extend(self.search_history().into_iter().filter(|w| *w != kw).take(11));
+        let _ = pica_cli::save(&self.dir.join("search.txt"), &(words.join("\n") + "\n"));
+        if let Some(View::Search(v)) = self.stack.last_mut() {
+            v.recent = words;
+        }
+        println!("search {kw}");
+        self.open_list(&format!("搜索 · {kw}"), Source::Search(kw))
     }
 
     /// The gray-scale test page: the 16 panel levels, a ramp through each dither and each gamma
@@ -845,18 +958,24 @@ impl App {
             Some(View::Comic(_)) => "comic",
             Some(View::Settings) => "settings",
             Some(View::Calib) => "calib",
+            Some(View::Search(_)) => "search",
             Some(View::Message(_)) => "message",
         }
     }
 
-    fn present(&mut self, flash: bool) -> Result<(), String> {
+    /// Name the screen; under test (synthetic taps) also say where everything is, so a script
+    /// can tap by name.
+    fn announce(&self) {
         println!("screen {}", self.view_name());
-        // Under test (synthetic taps), say where everything is, so a script can tap by name.
         if std::env::var_os("KPW6_TAP_FIFO").is_some() {
             for (r, a) in &self.hits {
                 println!("hit {a:?} {} {} {} {}", r.x, r.y, r.w, r.h);
             }
         }
+    }
+
+    fn present(&mut self, flash: bool) -> Result<(), String> {
+        self.announce();
         let flash = flash || self.since_flash >= 5;
         self.since_flash = if flash { 0 } else { self.since_flash + 1 };
         let Some(d) = self.d.as_mut() else { return Ok(()) };
@@ -956,6 +1075,7 @@ impl App {
             Source::Cat(name) => self.api()?.category(name, page).map_err(err),
             Source::By(kind, v) => self.api()?.comics_by(kind, v, page).map_err(err),
             Source::Shelf(_) | Source::Cached => Err("本地书架和已下载不分页".into()),
+            Source::Search(kw) => self.api()?.search(kw, page).map_err(err),
             Source::Recent => {
                 let comics = self.recent();
                 let total = comics.len() as u64;
@@ -1225,6 +1345,39 @@ impl App {
             }
             Act::Tag(t) => self.open_list(&format!("标签 · {t}"), Source::By("t", t)),
             Act::Shelf => self.open_shelf(&shelf::root(), "本地漫画"),
+            Act::Search => {
+                self.busy("正在打开搜索…");
+                let hot = self.api().ok().and_then(|c| c.keywords().ok()).unwrap_or_default();
+                let recent = self.search_history();
+                self.stack.push(View::Search(SearchView { text: String::new(), hot, recent }));
+                Ok(Flow::Redraw(true))
+            }
+            Act::Key(_) | Act::Backspace | Act::ClearText => {
+                let Some(View::Search(v)) = self.stack.last_mut() else { return Err("没有打开搜索".into()) };
+                let was_empty = v.text.trim().is_empty();
+                match a {
+                    Act::Key(c) if v.text.chars().count() < 40 && !(c == ' ' && v.text.ends_with(' ')) => v.text.push(c),
+                    Act::Backspace => {
+                        v.text.pop();
+                    }
+                    Act::ClearText => v.text.clear(),
+                    _ => {}
+                }
+                println!("search text {:?}", v.text);
+                // The 搜索 key turns dark when there is something to search for.
+                if was_empty != v.text.trim().is_empty() {
+                    return Ok(Flow::Redraw(false));
+                }
+                Ok(Flow::Partial(self.search_input_rect()))
+            }
+            Act::DoSearch => {
+                let kw = match self.stack.last() {
+                    Some(View::Search(v)) => v.text.clone(),
+                    _ => return Err("没有打开搜索".into()),
+                };
+                self.search(&kw)
+            }
+            Act::SearchWord(kw) => self.search(&kw),
             Act::Cached => {
                 self.busy("正在统计缓存…");
                 let v = self.cached_view();
@@ -1493,6 +1646,17 @@ impl App {
                         self.render();
                         self.present(flash)?;
                     }
+                    Flow::Partial(r) => {
+                        self.render();
+                        self.announce();
+                        if let Some(d) = self.d.as_mut() {
+                            // The tapped key (inverted by highlight), then the changed part.
+                            if let Some(k) = rect {
+                                push_rect(d, &self.canvas, k, "DU", false)?;
+                            }
+                            push_rect(d, &self.canvas, r, "GC16", false)?;
+                        }
+                    }
                 }
                 last_input = Instant::now();
                 // The screen changed: the rest of this batch was aimed at the old one.
@@ -1527,7 +1691,7 @@ pub fn run(dir: &Path, args: &[String]) -> Result<(), String> {
 /// `kpw6 pica shot VIEW OUT.png [--no-covers]`.
 pub fn shot(dir: &Path, args: &[String]) -> Result<(), String> {
     let (Some(view), Some(out)) = (args.first(), args.get(1)) else {
-        return Err("用法：kpw6 pica shot home|fav|rank|cats|cat:名称|recent|comic:ID|shelf[:子文件夹]|cached|settings|calib|msg 输出.png [--no-covers] [--next N]".into());
+        return Err("用法：kpw6 pica shot home|fav|rank|cats|cat:名称|recent|comic:ID|shelf[:子文件夹]|cached|search|settings|calib|msg 输出.png [--no-covers] [--next N]".into());
     };
     let mut app = App::new(dir, None, None, crate::parse(&[])?)?;
     app.no_covers = args.iter().any(|a| a == "--no-covers");
@@ -1542,6 +1706,7 @@ pub fn shot(dir: &Path, args: &[String]) -> Result<(), String> {
         "recent" => Some(Act::Recent),
         "settings" => Some(Act::Settings),
         "cached" => Some(Act::Cached),
+        "search" => Some(Act::Search),
         "calib" => {
             app.stack.push(View::Settings);
             Some(Act::Calib)
@@ -1745,6 +1910,27 @@ mod tests {
         assert!(matches!(a.stack.last(), Some(View::List(l)) if l.items.is_empty()));
         a.render();
         a.act(Act::Back).unwrap();
+        // Search: typing changes only the box (until there is something to search), searches are
+        // remembered newest first.
+        a.stack.truncate(1);
+        a.act(Act::Search).unwrap();
+        a.render();
+        check_hits(&a);
+        assert!(a.hits.iter().any(|(_, x)| *x == Act::Key('q')) && a.hits.iter().any(|(_, x)| *x == Act::DoSearch));
+        assert!(matches!(a.act(Act::Key('a')).unwrap(), Flow::Redraw(false)), "搜索 turns dark");
+        assert!(matches!(a.act(Act::Key('b')).unwrap(), Flow::Partial(_)));
+        a.act(Act::Key(' ')).unwrap();
+        a.act(Act::Key(' ')).unwrap();
+        a.act(Act::Key('c')).unwrap();
+        a.act(Act::Backspace).unwrap();
+        assert!(matches!(a.stack.last(), Some(View::Search(v)) if v.text == "ab "));
+        a.render();
+        assert!(a.act(Act::DoSearch).err().unwrap().contains("pica login"), "no token: how to log in");
+        a.act(Act::SearchWord("zz".into())).err().unwrap();
+        assert_eq!(a.search_history(), ["zz", "ab"]);
+        a.act(Act::ClearText).unwrap();
+        a.render();
+        check_hits(&a);
         // Without a token, network screens explain how to log in instead.
         let e = a.act(Act::Fav).err().unwrap();
         assert!(e.contains("pica login"), "{e}");
