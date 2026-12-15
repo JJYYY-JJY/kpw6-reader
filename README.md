@@ -58,6 +58,9 @@ Kindle Paperwhite 6（Bellatrix4 / MTK HWTCON）上的独立漫画阅读引擎�
 - `kpw6 render 文件... --out 目录` 在任何机器上把处理结果存成 PNG，用来比较参数；
   `kpw6 jpeginfo` 看 JPEG 的编码方式。
 
+- **长条漫（webtoon）**：比屏幕高两倍以上的长图按屏幕宽度放大，一屏一屏地切开读；切口尽量落在
+  分格之间的空白里，找不到空白就上下重叠一点，免得把字切断。设置里“长条漫”可以关掉（`--no-strip`）。
+
 ## 构建
 
 - 先 `git submodule update --init`（vendor/FBInk、vendor/libjpeg-turbo）

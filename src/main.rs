@@ -28,6 +28,7 @@
 //! and archive pages are read in natural order (p2 before p10).
 //!
 //! Pipeline opts: --dither bn|bayer|none  --filter tent|box  --gamma G  --no-crop  --no-split
+//!                --no-strip (long strips are otherwise cut into screens at the screen's width)
 //!                --no-levels (keep a scan's gray paper/ink)  --sharpen A (default 0.5, 0 = off)
 //!                --luma (colour pages as plain luma, not contrast-keeping gray)
 //!                (landscape images are split into two pages at the fold, in reading order)
@@ -88,6 +89,8 @@ struct Opts {
     flash_every: u32,
     ltr: bool,
     split: bool,
+    /// Cut long strips (webtoons) into screens at the screen's width.
+    strip: bool,
     script: Option<String>,
     pause_ms: u64,
     refresh_ms: u64,
@@ -124,6 +127,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         flash_every: 8,
         ltr: false,
         split: true,
+        strip: true,
         script: None,
         pause_ms: 800,
         refresh_ms: 250,
@@ -181,6 +185,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             "--flash-every" => o.flash_every = val(&mut it, a)?.parse().map_err(|_| "bad --flash-every")?,
             "--ltr" => o.ltr = true,
             "--no-split" => o.split = false,
+            "--no-strip" => o.strip = false,
             "--state" => o.state = Some(val(&mut it, a)?),
             "--from-start" => o.from_start = true,
             "--script" => {
@@ -228,6 +233,17 @@ fn prepare(page: &book::Page, w: usize, h: usize, o: &Opts, t: &mut Timings) -> 
         vec![full]
     };
     let mut pages = Vec::with_capacity(parts.len());
+    let finish = |mut s: Gray, levels: (u8, u8), t: &mut Timings, lap: &mut Instant| {
+        pipeline::apply_tone(&mut s, levels.0, levels.1, o.gamma);
+        t.lap("tone", lap);
+        if o.sharpen > 0.0 {
+            pipeline::sharpen(&mut s, o.sharpen);
+            t.lap("sharpen", lap);
+        }
+        pipeline::quantize16(&mut s, o.dither);
+        t.lap("quantize", lap);
+        s
+    };
     for part in parts {
         let r = if o.crop {
             let r = pipeline::autocrop_in(&g, part, 235, 5, 12);
@@ -236,20 +252,29 @@ fn prepare(page: &book::Page, w: usize, h: usize, o: &Opts, t: &mut Timings) -> 
         } else {
             part
         };
+        // A long strip at the screen's width would be more than ~2 screens tall: one screen at a
+        // time, all with the same levels (taken from the whole strip).
+        let scale = w as f64 / r.w.max(1) as f64;
+        if o.strip && r.w >= 200 && r.h as f64 * scale > 2.0 * h as f64 {
+            let levels = if o.levels { pipeline::auto_levels(&pipeline::histogram(&g), colour) } else { (0, 255) };
+            let slice = (h as f64 / scale).floor() as usize;
+            let cuts = pipeline::strip_cuts(&g, r, slice);
+            t.lap("strip", &mut lap);
+            for (y0, y1) in cuts {
+                let sub = pipeline::Rect { y: y0, h: y1 - y0, ..r };
+                let dh = ((sub.h as f64 * scale).round() as usize).clamp(1, h);
+                let s = pipeline::resample_rect(&g, sub, w, dh, o.filter);
+                t.lap("resample", &mut lap);
+                pages.push(finish(s, levels, t, &mut lap));
+            }
+            continue;
+        }
         // Resample straight from the content box: no cropped copy of the page is made.
         let (dw, dh) = pipeline::fit(r.w, r.h, w, h);
-        let mut s = pipeline::resample_rect(&g, r, dw, dh, o.filter);
+        let s = pipeline::resample_rect(&g, r, dw, dh, o.filter);
         t.lap("resample", &mut lap);
-        let (black, white) = if o.levels { pipeline::auto_levels(&pipeline::histogram(&s), colour) } else { (0, 255) };
-        pipeline::apply_tone(&mut s, black, white, o.gamma);
-        t.lap("tone", &mut lap);
-        if o.sharpen > 0.0 {
-            pipeline::sharpen(&mut s, o.sharpen);
-            t.lap("sharpen", &mut lap);
-        }
-        pipeline::quantize16(&mut s, o.dither);
-        t.lap("quantize", &mut lap);
-        pages.push(s);
+        let levels = if o.levels { pipeline::auto_levels(&pipeline::histogram(&s), colour) } else { (0, 255) };
+        pages.push(finish(s, levels, t, &mut lap));
     }
     Ok(pages)
 }
@@ -467,7 +492,9 @@ fn cmd_render(o: &Opts) -> Result<(), String> {
     for (i, page) in o.pages.iter().enumerate() {
         let mut t = Timings::default();
         for (k, g) in prepare(page, 1272, 1696, o, &mut t)?.iter().enumerate() {
-            let out = format!("{dir}/{:03}{}.png", i + 1, if k > 0 { "b" } else { "" });
+            // 001.png, then 001b.png, 001c.png... for the further pages of a spread or strip.
+            let suffix = if k == 0 { String::new() } else { char::from(b'a' + (k % 26) as u8).to_string() };
+            let out = format!("{dir}/{:03}{suffix}.png", i + 1);
             ui::write_png(g, &out)?;
             println!("{out}  {}", t.report());
         }
@@ -548,6 +575,9 @@ type Pos = (usize, usize);
 /// reads, `tick` keeps both neighbours decoding in the background (direction of travel first),
 /// so a page turn either way is normally a cache hit. Jobs are never waited for unless they
 /// produce the wanted file.
+/// Most bytes of prepared pages the reader keeps (about 30 screens).
+const CACHE_BYTES: usize = 64 << 20;
+
 struct Reader<'a> {
     o: &'a Opts,
     w: usize,
@@ -604,7 +634,12 @@ impl<'a> Reader<'a> {
         self.reap(cur);
         let n = self.o.pages.len();
         let at = |d: isize| cur.checked_add_signed(d).filter(|&p| p < n);
-        let want = if fwd { [at(1), at(2), at(-1)] } else { [at(-1), at(-2), at(1)] };
+        let mut want = if fwd { [at(1), at(2), at(-1)] } else { [at(-1), at(-2), at(1)] };
+        // A long strip is many screens already: look one file ahead only (memory).
+        if self.cache.get(&cur).is_some_and(|v| v.len() > 4) {
+            want[1] = None;
+            want[2] = None;
+        }
         for p in want.into_iter().flatten() {
             if self.jobs.len() >= MAX_JOBS {
                 break;
@@ -671,8 +706,19 @@ impl<'a> Reader<'a> {
             p.0 + 1, o.pages.len(), t0.elapsed().as_secs_f64() * 1000.0, rss_kb());
         self.heading = fwd;
         self.cache.retain(|&k, _| Self::in_window(p.0, k, fwd));
+        self.trim(p.0);
         self.tick(p.0, fwd);
         Ok(p)
+    }
+
+    /// Keep the cache under CACHE_BYTES (long strips make many pages per file): drop the files
+    /// farthest from `cur` first, never `cur` itself.
+    fn trim(&mut self, cur: usize) {
+        let size = |v: &Vec<Gray>| v.iter().map(|g| g.px.len()).sum::<usize>();
+        while self.cache.values().map(size).sum::<usize>() > CACHE_BYTES {
+            let Some(&k) = self.cache.keys().filter(|&&k| k != cur).max_by_key(|&&k| k.abs_diff(cur)) else { break };
+            self.cache.remove(&k);
+        }
     }
 }
 

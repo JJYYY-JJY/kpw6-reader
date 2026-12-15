@@ -90,6 +90,52 @@ pub fn split_spread(r: Rect) -> (Rect, Rect) {
     (Rect { w: lw, ..r }, Rect { x: r.x + lw, w: r.w - lw, ..r })
 }
 
+/// Rows `[y0, y1)` of `r` to show one screen at a time when a long strip (webtoon) is scaled
+/// to the screen width, `slice` source rows being one screen. A cut goes into a gutter (a row of
+/// nearly one colour) in the last quarter of a slice when there is one, else slices overlap by a
+/// twelfth so a line cut in two is whole on one of them. Gutter rows at the top of a slice and
+/// blank rows at the very end are skipped.
+pub fn strip_cuts(g: &Gray, r: Rect, slice: usize) -> Vec<(usize, usize)> {
+    let quiet = |y: usize| {
+        let row = &g.px[y * g.w + r.x..y * g.w + r.x + r.w];
+        let (lo, hi) = row.iter().step_by(2).fold((255u8, 0u8), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+        hi - lo < 16
+    };
+    let (end, slice) = (r.y + r.h, slice.max(16));
+    let mut cuts = Vec::new();
+    let mut y0 = r.y;
+    while y0 < end {
+        let start = y0;
+        while y0 < end && !cuts.is_empty() && y0 < start + slice / 4 && quiet(y0) {
+            y0 += 1;
+        }
+        if end - y0 <= slice {
+            let mut e = end;
+            while e > y0 && quiet(e - 1) {
+                e -= 1;
+            }
+            if e > y0 {
+                cuts.push((y0, e));
+            } else if cuts.is_empty() {
+                cuts.push((y0, end));
+            }
+            break;
+        }
+        let target = y0 + slice;
+        match (y0 + slice * 3 / 4..target).rev().find(|&y| quiet(y)) {
+            Some(c) => {
+                cuts.push((y0, c));
+                y0 = c;
+            }
+            None => {
+                cuts.push((y0, target));
+                y0 = target - slice / 12;
+            }
+        }
+    }
+    cuts
+}
+
 /// Largest size with the source aspect ratio that fits in (max_w, max_h).
 /// Never returns a zero dimension (extreme aspect ratios round up to 1).
 pub fn fit(src_w: usize, src_h: usize, max_w: usize, max_h: usize) -> (usize, usize) {
@@ -965,5 +1011,40 @@ mod tests {
         let blank = Gray::new(200, 300, 255);
         let r = autocrop(&blank, 240, 5, 10);
         assert_eq!((r.w, r.h), (160, 240));
+    }
+
+    #[test]
+    fn strips_cut_in_gutters_or_overlap() {
+        // 400 wide, panels of noise separated by white gutters at rows 900..940 and 1700..1760.
+        let (w, h) = (400, 2600);
+        let mut g = Gray::new(w, h, 255);
+        for y in 0..h {
+            let gutter = (900..940).contains(&y) || (1700..1760).contains(&y) || y >= 2500;
+            if !gutter {
+                for x in 0..w {
+                    g.px[y * w + x] = ((x * 7 + y * 13) % 200) as u8;
+                }
+            }
+        }
+        let r = Rect { x: 0, y: 0, w, h };
+        let cuts = strip_cuts(&g, r, 1000);
+        // First cut in the first gutter, the next slice starts below it, the blank end is dropped.
+        assert_eq!(cuts[0].0, 0);
+        assert!((900..940).contains(&cuts[0].1), "{cuts:?}");
+        assert!(cuts[1].0 >= 940 && (1700..1760).contains(&cuts[1].1), "{cuts:?}");
+        assert!(cuts[2].0 >= 1760 && cuts.last().unwrap().1 <= 2500 + 1, "{cuts:?}");
+        for &(a, b) in &cuts {
+            assert!(b > a && b - a <= 1000);
+        }
+        // No gutters at all: full slices that overlap a little, covering every row.
+        let noisy = Gray { px: (0..w * h).map(|i| ((i * 31) % 251) as u8).collect(), w, h };
+        let cuts = strip_cuts(&noisy, r, 1000);
+        assert_eq!(cuts.first().unwrap().0, 0);
+        assert_eq!(cuts.last().unwrap().1, h);
+        for p in cuts.windows(2) {
+            assert!(p[1].0 < p[0].1 && p[0].1 - p[1].0 == 1000 / 12, "{cuts:?}");
+        }
+        // A strip shorter than a slice is one piece.
+        assert_eq!(strip_cuts(&noisy, Rect { x: 0, y: 0, w, h: 500 }, 1000), vec![(0, 500)]);
     }
 }

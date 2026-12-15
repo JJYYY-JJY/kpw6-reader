@@ -66,7 +66,7 @@ def shelf_tar(gen):
                     p = pages[k % len(pages)]
                     zf.write(os.path.join(gen, p), f"{k + 1:03d}.{p.rsplit('.', 1)[1]}")
             add(f"系列 A/{vol}.cbz", z.getvalue())
-        for k, p in enumerate(pages[:5]):
+        for k, p in enumerate(["page_tall.jpg", "strip.jpg", "dark.jpg"]):
             add(f"图片书 第1话/{k + 1:02d}.{p.rsplit('.', 1)[1]}", open(os.path.join(gen, p), "rb").read())
         add("坏的.cbz", b"not a zip")
     return buf.getvalue()
@@ -347,7 +347,7 @@ def main():
             time.sleep(1)
             app.shot("shelf")
             h = app.hits()
-            if sorted(k for k in h if k.startswith("Open(")) != ["Open(0)", "Open(1)", "Open(2)"]:
+            if sorted(k for k in h if k.startswith("Open(")) != ["Open(0)", "Open(1)", "Open(2)"]:  # series, images, broken
                 raise Fail(f"shelf rows: {sorted(h)}")
             app.tap_act("Open(0)", "list")  # the series folder
             time.sleep(1)
@@ -375,8 +375,22 @@ def main():
             prog = out(f"cat {DEV_DIR}/progress.txt")
             if "第 1 卷.cbz" not in prog or "第 2 卷.cbz" not in prog:
                 raise Fail("no shelf progress saved")
-            # A broken file says so instead of crashing.
+            # The image folder: its second file is a long strip, read one screen at a time.
             app.tap_act("Back", "list")
+            at = app.mark()
+            app.tap_act("Open(1)")
+            _, pos = app.wait(r"^reading local 图片书 第1话 \(3 files\)$", after=at)
+            app.wait(r"^page 1/3 ", after=pos)
+            for want in ("2.1", "2.2", "2.3"):
+                at = app.mark()
+                app.tap(150, 900)
+                app.wait(rf"^page {re.escape(want)}/3 ", after=at)
+            app.shot("strip")
+            app.open_menu()
+            at = app.mark()
+            app.tap_menu("Quit")
+            app.wait(r"^screen list$", after=at)
+            # A broken file says so instead of crashing.
             at = app.mark()
             app.tap_act("Open(2)")
             app.wait(r"^screen message$", after=at)

@@ -169,6 +169,11 @@ def main():
     page(1800, 2560, "dark page", dark=True).convert("RGB").save(OUT / "dark.jpg", quality=85, subsampling=2)
     scan_like(page(1200, 1704, "scan 1200x1704")).convert("RGB").save(OUT / "scan.jpg", quality=80, subsampling=2)
     color_page(1200, 1704).save(OUT / "color.jpg", quality=85, subsampling=2)
+    # A webtoon-style strip: five panels with white gutters between them.
+    strip = Image.new("L", (800, 5 * 1300 + 4 * 80), 255)
+    for k in range(5):
+        strip.paste(page(800, 1300, f"strip {k + 1}/5"), (0, k * 1380))
+    strip.convert("RGB").save(OUT / "strip.jpg", quality=85, subsampling=2)
     for p in sorted(OUT.iterdir()):
         print(f"{p.name}: {p.stat().st_size // 1024} KiB")
 
