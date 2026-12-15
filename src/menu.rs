@@ -340,6 +340,26 @@ fn show(d: &mut Display, g: &Gray, fast: bool) -> Result<(), String> {
 
 /// Run the menu over what the screen shows until it is closed or something is chosen. Taps count
 /// as activity (`last_input`); after `idle` without one the menu closes.
+/// A page saying page `n` could not be shown, why, and what a tap does now.
+pub fn error_page(f: &Fonts, w: usize, h: usize, n: usize, why: &str) -> Gray {
+    let mut g = Gray::new(w, h, WHITE);
+    let mut y = h / 3;
+    centered(f, &mut g, Rect::new(0, y, w, 80), T_BIG, BLACK, &format!("第 {n} 页打不开"));
+    y += 130;
+    let lh = (T_SMALL * 1.4) as usize;
+    for line in f.wrap(T_SMALL, why, w - 4 * PAD, 6) {
+        let lw = f.width(T_SMALL, &line);
+        f.draw(&mut g, w.saturating_sub(lw) / 2, y, T_SMALL, GRAY, &line, Rect::new(0, 0, w, h));
+        y += lh;
+    }
+    y += 60;
+    for line in ["往同一边再点一次：重试", "点另一边：回到刚才那页", "点中间：菜单"] {
+        centered(f, &mut g, Rect::new(0, y, w, lh), T_SMALL, BLACK, line);
+        y += lh + 10;
+    }
+    g
+}
+
 pub fn run(d: &mut Display, t: &mut TouchDevice, f: &Fonts, info: &Info, last_input: &mut Instant, idle: Duration) -> Result<Out, String> {
     // The whole screen (the page centred on white), not the page: the bars span the width.
     let page = &d.snapshot();

@@ -1026,7 +1026,7 @@ mod webp_tests {
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/generated"));
         let Ok(entries) = std::fs::read_dir(&dir) else {
-            eprintln!("no {} - skipped", dir.display());
+            elog!("no {} - skipped", dir.display());
             return;
         };
         let mut files: Vec<_> = entries.filter_map(|e| Some(e.ok()?.path())).filter(|p| p.extension().is_some_and(|x| x == "webp")).collect();
@@ -1034,7 +1034,7 @@ mod webp_tests {
         for f in &files {
             assert_same(&std::fs::read(f).unwrap(), &f.display().to_string());
         }
-        eprintln!("{} files in {} match", files.len(), dir.display());
+        elog!("{} files in {} match", files.len(), dir.display());
     }
 
     /// libwebp refuses a cut-short file; it then gets exactly the image-webp treatment (which

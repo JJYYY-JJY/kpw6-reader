@@ -37,6 +37,20 @@
 //!                --webp-ref (decode WebP with pure-Rust image-webp instead of libwebp)
 //! Refresh opts:  --wfm NAME  --flash  --hwdither  --flash-every N  --ltr
 
+/// eprintln!, but the line goes out in one write: stderr is unbuffered, and eprintln! writes
+/// each piece of the line separately, so a line from another thread (or stdout, when both go
+/// to one file) could land in the middle of it.
+macro_rules! elog {
+    () => {
+        elog!("")
+    };
+    ($($t:tt)*) => {{
+        use std::io::Write as _;
+        let line = format!("{}\n", format_args!($($t)*));
+        let _ = std::io::stderr().lock().write_all(line.as_bytes());
+    }};
+}
+
 mod book;
 mod calib;
 mod hal;
@@ -225,7 +239,7 @@ fn decode_source(page: &book::Page, o: &Opts, t: &mut Timings, lap: &mut Instant
     let colour = !chroma.is_empty() && {
         let c = img::color::decolor(&mut g, &chroma);
         if std::env::var_os("KPW6_DEBUG_COLOR").is_some() {
-            eprintln!("{}: {c:?}", page.name());
+            elog!("{}: {c:?}", page.name());
         }
         c.colourful
     };
@@ -395,7 +409,7 @@ fn main() {
     }
     if cmd == "fbshot" {
         if let Err(e) = args.get(2).ok_or("usage: kpw6 fbshot OUT.png".to_string()).and_then(|o| cmd_fbshot(o)) {
-            eprintln!("error: {e}");
+            elog!("error: {e}");
             std::process::exit(1);
         }
         return;
@@ -413,7 +427,7 @@ fn main() {
     }
     if cmd == "pica" {
         if let Err(e) = pica_cli::main(&args[2..]) {
-            eprintln!("error: {e}");
+            elog!("error: {e}");
             std::process::exit(1);
         }
         return;
@@ -421,7 +435,7 @@ fn main() {
     let opts = match parse(&args[2.min(args.len())..]) {
         Ok(o) => o,
         Err(e) => {
-            eprintln!("error: {e}");
+            elog!("error: {e}");
             std::process::exit(2);
         }
     };
@@ -437,12 +451,12 @@ fn main() {
         "sim" => cmd_sim(&opts),
         "render" => cmd_render(&opts),
         _ => {
-            eprintln!("{}", include_str!("main.rs").lines().take_while(|l| l.starts_with("//!")).map(|l| l.trim_start_matches("//!")).collect::<Vec<_>>().join("\n"));
+            elog!("{}", include_str!("main.rs").lines().take_while(|l| l.starts_with("//!")).map(|l| l.trim_start_matches("//!")).collect::<Vec<_>>().join("\n"));
             Ok(())
         }
     };
     if let Err(e) = rc {
-        eprintln!("error: {e}");
+        elog!("error: {e}");
         std::process::exit(1);
     }
 }
@@ -655,7 +669,7 @@ pub(crate) fn warm(page: &book::Page, w: usize, h: usize, o: &Opts, gen: u64) {
             }
         }
         Ok(_) => {}
-        Err(e) => eprintln!("warm {}: {e}", page.name()),
+        Err(e) => elog!("warm {}: {e}", page.name()),
     }
 }
 
@@ -774,7 +788,7 @@ impl<'a> Reader<'a> {
                     self.cache.insert(p, g);
                 }
                 Ok(_) => {}
-                Err(e) => eprintln!("prefetch file {}: {e}", p + 1),
+                Err(e) => elog!("prefetch file {}: {e}", p + 1),
             }
         }
     }
@@ -922,7 +936,7 @@ impl Bookmark {
     fn save(&self, o: &Opts, p: Pos) {
         if let Some(b) = &self.0 {
             if let Err(e) = b.save(p.0, p.1, &o.pages[p.0].name()) {
-                eprintln!("progress not saved: {e}");
+                elog!("progress not saved: {e}");
             }
         }
     }
@@ -982,6 +996,8 @@ fn flip_loop(d: &mut Display, t: &mut TouchDevice, o: &Opts, bm: &Bookmark, ctx:
     let mut down_at: Option<(usize, usize, Duration)> = None;
     let mut fonts: Option<ui::Fonts> = None;
     let mut zoom: Option<Zoom> = None;
+    // A page that could not be shown (its error page is up), and the way it was turned to.
+    let mut failed: Option<(Pos, bool)> = None;
     let mut working = r.tick(cur.0, heading);
     while last_input.elapsed() < idle {
         // Short waits only while pages are being decoded ahead; then sleep until a tap (or a
@@ -1053,7 +1069,7 @@ fn flip_loop(d: &mut Display, t: &mut TouchDevice, o: &Opts, bm: &Bookmark, ctx:
             // The middle of the page (between the turn zones): the menu.
             if !swipe && mx >= w * 2 / 5 && mx <= w * 3 / 5 {
                 if fonts.is_none() {
-                    fonts = ui::Fonts::load().map_err(|e| eprintln!("menu: {e}")).ok();
+                    fonts = ui::Fonts::load().map_err(|e| elog!("menu: {e}")).ok();
                 }
                 let Some(f) = fonts.as_ref() else { continue };
                 let info = menu::Info {
@@ -1069,18 +1085,19 @@ fn flip_loop(d: &mut Display, t: &mut TouchDevice, o: &Opts, bm: &Bookmark, ctx:
                     menu::Out::Chapter(next) => return Ok(Outcome::Chapter(next)),
                     menu::Out::Goto(i) => return Ok(Outcome::Goto(i)),
                     menu::Out::Close => {
+                        failed = None;
                         r.show(d, cur, heading, false)?;
                     }
                     menu::Out::Jump(p) => {
                         let fwd = p > cur.0;
                         match r.show(d, (p, 0), fwd, true) {
                             Ok(np) => {
-                                (cur, heading) = (np, fwd);
+                                (cur, heading, failed) = (np, fwd, None);
                                 bm.save(o, cur);
                             }
                             Err(e) => {
-                                eprintln!("file {}: {e}", p + 1);
-                                r.show(d, cur, heading, false)?;
+                                show_failed(d, &mut fonts, p, &e)?;
+                                failed = Some(((p, 0), fwd));
                             }
                         }
                     }
@@ -1099,24 +1116,47 @@ fn flip_loop(d: &mut Display, t: &mut TouchDevice, o: &Opts, bm: &Bookmark, ctx:
             if !(fwd || back) {
                 continue;
             }
-            let Some(target) = r.step(cur, fwd) else {
+            // After an error page: the same way tries that page again, the other way goes back
+            // to the page it was turned from.
+            let after_error = failed.is_some();
+            let target = match failed.take() {
+                Some((t, way)) if way == fwd => Some(t),
+                Some(_) => Some(cur),
+                None => r.step(cur, fwd),
+            };
+            let Some(target) = target else {
                 if fwd && ctx.stop_at_end {
                     println!("end");
                     return Ok(Outcome::End);
                 }
                 continue;
             };
-            match r.show(d, target, fwd, false) {
+            match r.show(d, target, fwd, after_error) {
                 Ok(p) => {
                     (cur, heading) = (p, fwd);
                     bm.save(o, cur);
                 }
-                Err(e) => eprintln!("file {}: {e}", target.0 + 1),
+                Err(e) => {
+                    show_failed(d, &mut fonts, target.0, &e)?;
+                    failed = Some((target, fwd));
+                }
             }
         }
     }
     println!("idle timeout ({}s)", idle.as_secs());
     Ok(Outcome::Idle)
+}
+
+/// Page file `file` (0-based) could not be shown: say so on the screen (or at least in the log).
+fn show_failed(d: &mut Display, fonts: &mut Option<ui::Fonts>, file: usize, e: &str) -> Result<(), String> {
+    elog!("file {}: {e}", file + 1);
+    println!("page {} failed", file + 1);
+    if fonts.is_none() {
+        *fonts = ui::Fonts::load().map_err(|e| elog!("menu: {e}")).ok();
+    }
+    let Some(f) = fonts.as_ref() else { return Ok(()) };
+    let g = menu::error_page(f, d.w(), d.h(), file + 1, e);
+    Screen::present(d, &g, wfm_by_name("GC16").unwrap(), false, false).map(|_| ())
 }
 
 /// Taps that reach us never reach powerd (the touchscreen is grabbed), so its idle timer would

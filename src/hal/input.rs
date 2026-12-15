@@ -133,7 +133,7 @@ fn parse_tap(line: &str, ts: Duration) -> Option<Vec<Touch>> {
 fn open_taps() -> Option<File> {
     let p = std::env::var_os("KPW6_TAP_FIFO")?;
     if !std::fs::metadata(&p).ok()?.file_type().is_fifo() {
-        eprintln!("KPW6_TAP_FIFO is not a FIFO: ignored");
+        elog!("KPW6_TAP_FIFO is not a FIFO: ignored");
         return None;
     }
     OpenOptions::new().read(true).write(true).custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC).open(p).ok()
@@ -309,7 +309,7 @@ impl TouchDevice {
             let line = String::from_utf8_lossy(&line);
             match parse_tap(&line, now_monotonic()) {
                 Some(t) => out.extend(t),
-                None => eprintln!("tap fifo: bad line {:?}", line.trim()),
+                None => elog!("tap fifo: bad line {:?}", line.trim()),
             }
         }
     }

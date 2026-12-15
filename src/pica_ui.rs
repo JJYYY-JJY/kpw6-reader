@@ -279,7 +279,7 @@ impl Covers {
                     if w < g.w { pipeline::resample_rect(&g, pipeline::Rect { x: 0, y: 0, w: g.w, h: g.h }, w, h, Filter::Tent) } else { g }
                 });
                 if let Err(e) = &g {
-                    eprintln!("{}: {e}", r.name);
+                    elog!("{}: {e}", r.name);
                 }
                 let _ = tx.send((id, g.ok()));
             });
@@ -1368,7 +1368,7 @@ impl App {
             text += &comic_tsv(old);
         }
         if let Err(e) = pica_cli::save(&self.recent_path(), &text) {
-            eprintln!("recent: {e}");
+            elog!("recent: {e}");
         }
     }
 
@@ -1429,7 +1429,7 @@ impl App {
             (Ok(l), Some(path)) => {
                 let text: String = l.comics.iter().map(comic_tsv).collect();
                 if let Err(e) = std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string()).and_then(|_| pica_cli::save(&path, &text)) {
-                    eprintln!("save list: {e}");
+                    elog!("save list: {e}");
                 }
                 (l, String::new())
             }
@@ -1928,7 +1928,7 @@ impl App {
                     self.dl = Some(dl);
                     (self.dl_seen, self.dl_at) = (None, Instant::now());
                 }
-                Err(e) => eprintln!("download {id}: {e}"),
+                Err(e) => elog!("download {id}: {e}"),
             }
         }
     }
@@ -2214,7 +2214,7 @@ impl App {
                     self.highlight(r)?;
                 }
                 let flow = self.act(a).unwrap_or_else(|e| {
-                    eprintln!("error: {e}");
+                    elog!("error: {e}");
                     self.stack.push(View::Message(e));
                     Flow::Redraw(true)
                 });

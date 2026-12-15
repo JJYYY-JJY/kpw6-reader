@@ -629,7 +629,7 @@ impl Client {
                 }
             }
             if i == 0 && urls.len() > 1 {
-                eprintln!("pica: {} 下载失败，换图片服务器重试", host_of(u));
+                elog!("pica: {} 下载失败，换图片服务器重试", host_of(u));
             }
         }
         Err(format!("图片下载失败：{}", errs.join("；")))

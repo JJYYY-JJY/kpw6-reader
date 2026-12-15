@@ -269,14 +269,14 @@ fn read_password() -> Result<String, String> {
             }
         }
     } else {
-        eprintln!("（从标准输入读一行密码；想交互输入请用 ssh -t）");
+        elog!("（从标准输入读一行密码；想交互输入请用 ssh -t）");
     }
     let mut line = String::new();
     let r = stdin.lock().read_line(&mut line);
     if let Some(t) = saved {
         // SAFETY: restores the attributes read above.
         unsafe { libc::tcsetattr(0, libc::TCSANOW, &t) };
-        eprintln!();
+        elog!();
     }
     r.map_err(|e| format!("读密码失败：{e}"))?;
     let p = line.trim_end_matches(['\r', '\n']).to_string();
@@ -507,7 +507,7 @@ pub(crate) fn background_then(pages: &[Page], from: usize, threads: usize, then:
                 }
                 let r = &remotes[(from + k) % remotes.len()];
                 if let Err(e) = r.ensure_cached() {
-                    eprintln!("pica: {e}");
+                    elog!("pica: {e}");
                 }
             }
             if left.fetch_sub(1, Ordering::AcqRel) == 1 && !stop.load(Ordering::Relaxed) {
@@ -528,7 +528,7 @@ pub(crate) fn prefetch_chapter(dir: &Path, id: &str, order: u64, n: usize, fetch
     let list = match chapter(c.as_ref(), dir, id, order) {
         Ok((_, list)) => list,
         Err(e) => {
-            eprintln!("prefetch {id} chapter {order}: {e}");
+            elog!("prefetch {id} chapter {order}: {e}");
             return None;
         }
     };
@@ -541,7 +541,7 @@ pub(crate) fn prefetch_chapter(dir: &Path, id: &str, order: u64, n: usize, fetch
         if let Page::Remote(r) = p {
             match r.ensure_cached() {
                 Ok(_) => got += 1,
-                Err(e) => eprintln!("prefetch: {e}"),
+                Err(e) => elog!("prefetch: {e}"),
             }
         }
     }
@@ -747,14 +747,14 @@ impl Download {
                         break;
                     }
                     if free_bytes(&dir).is_some_and(|f| f < MIN_FREE) {
-                        eprintln!("download {idc}: less than {} free, stopping", human_bytes(MIN_FREE));
+                        elog!("download {idc}: less than {} free, stopping", human_bytes(MIN_FREE));
                         bump(&|s| s.low_space = true);
                         break;
                     }
                     let list = match chapter(Some(&c), &dir, &idc, order) {
                         Ok((_, list)) => list,
                         Err(e) => {
-                            eprintln!("download {idc} chapter {order}: {e}");
+                            elog!("download {idc} chapter {order}: {e}");
                             bump(&|s| s.eps_failed += 1);
                             continue;
                         }
@@ -771,7 +771,7 @@ impl Download {
                                 match r.ensure_cached() {
                                     Ok(_) => bump(&|s| s.pages += 1),
                                     Err(e) => {
-                                        eprintln!("download: {e}");
+                                        elog!("download: {e}");
                                         errs.fetch_add(1, Ordering::Relaxed);
                                     }
                                 }
@@ -878,7 +878,7 @@ fn get(dir: &Path, rest: &[String]) -> Result<(), String> {
                     match r.ensure_cached() {
                         Ok(_) => done.fetch_add(1, Ordering::Relaxed),
                         Err(e) => {
-                            eprintln!("  {e}");
+                            elog!("  {e}");
                             errs.fetch_add(1, Ordering::Relaxed)
                         }
                     };

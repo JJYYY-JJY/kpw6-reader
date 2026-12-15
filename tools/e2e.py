@@ -477,6 +477,29 @@ def main():
             print(f"      card {card[0]}/{card[1]}, opened {opened[0]}/{opened[1]}", flush=True)
             if card != opened:
                 raise Fail(f"card says page {card}, opened {opened}")
+            # Offline, a page not yet downloaded cannot be shown: on to the next chapter (only its
+            # first 3 pages are in), then its page 12 by the progress bar. An error page says
+            # so; back online, the same way again shows it.
+            server = f"http://{a.host}:{a.port}"
+            urllib.request.urlopen(f"{server}/__down?on=1", timeout=5).read()
+            try:
+                app.open_menu()
+                at = app.mark()
+                app.tap_menu("Chapter(true)")
+                _, pos = app.wait(rf"^reading c0\S+ chapter {last_chapter[0] + 1} ", after=at)
+                app.wait(r"^page 1/12 ", after=pos)
+                app.open_menu()
+                bx, by, bw, bh = app.menu_hits()["Bar"]
+                at = app.mark()
+                app.tap(40, by + bh // 2)  # manga order: the last page at the left end
+                app.wait(r"^page 12 failed$", after=at, timeout=60)
+                time.sleep(0.3)
+                app.shot("page-failed")
+            finally:
+                urllib.request.urlopen(f"{server}/__down?on=0", timeout=5).read()
+            at = app.mark()
+            app.tap(150, 900)
+            app.wait(r"^page 12/12 ", after=at, timeout=60)
             at = app.mark()
             app.tap(W // 2, 40)
             app.wait(r"^screen comic$", after=at)

@@ -38,7 +38,7 @@ fn mutated_images_never_panic() {
                 Err(_) => panic!("{f}: decoder panicked on mutation {i}"),
             }
         }
-        eprintln!("{f}: {ok} decoded, {err} rejected");
+        elog!("{f}: {ok} decoded, {err} rejected");
     }
     assert!(ran > 0, "no test images in {dir} (generate testdata first)");
 }

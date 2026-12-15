@@ -284,7 +284,7 @@ fn read_central_directory(path: &Path) -> Result<Vec<Entry>, String> {
             continue;
         }
         if flags & 1 != 0 {
-            eprintln!("{}: {}: encrypted, skipped", path.display(), e.name);
+            elog!("{}: {}: encrypted, skipped", path.display(), e.name);
             continue;
         }
         if e.csize == 0xFFFF_FFFF || e.usize == 0xFFFF_FFFF || e.local_offset == 0xFFFF_FFFF {
