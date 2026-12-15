@@ -276,7 +276,8 @@ fn toc(d: &mut Display, t: &mut TouchDevice, f: &Fonts, info: &Info, last_input:
     }
     let mut down: Option<Option<TocHit>> = None;
     while last_input.elapsed() < idle {
-        for ev in t.poll(Duration::from_millis(250)).map_err(|e| e.to_string())? {
+        // Nothing changes on its own here: wait for a tap or the idle timeout.
+        for ev in t.poll(idle.saturating_sub(last_input.elapsed())).map_err(|e| e.to_string())? {
             let (x, y) = crate::map_touch(t, d, &ev);
             let at = hits.iter().find(|(r, _)| r.contains(x, y)).map(|(_, h)| *h);
             match ev.phase {
@@ -339,7 +340,8 @@ pub fn run(d: &mut Display, t: &mut TouchDevice, f: &Fonts, info: &Info, last_in
     let bar = bar_rect(d.w(), d.h());
     let mut down: Option<(usize, usize, Option<Hit>)> = None;
     while last_input.elapsed() < idle {
-        for ev in t.poll(Duration::from_millis(250)).map_err(|e| e.to_string())? {
+        // Nothing changes on its own here: wait for a tap or the idle timeout.
+        for ev in t.poll(idle.saturating_sub(last_input.elapsed())).map_err(|e| e.to_string())? {
             let (x, y) = crate::map_touch(t, d, &ev);
             let at = hits.iter().find(|(r, _)| r.contains(x, y)).map(|(_, h)| *h);
             match ev.phase {
