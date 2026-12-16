@@ -544,9 +544,16 @@ impl Client {
 
     /// One API call; retried on network errors (not on HTTP answers). Returns `data`.
     pub fn call(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
+        self.exchange(method, path, body).unwrap_or_else(|lost| Err(other(lost.msg)))
+    }
+
+    /// One API call: Ok with the server's answer (which may be an error it reports), or Err when
+    /// no answer came. A GET is tried again on any network error; a POST only while nothing of
+    /// it has gone out (DNS, connecting): one the server may have acted on is never sent twice.
+    fn exchange(&self, method: &str, path: &str, body: Option<&Value>) -> std::result::Result<Result<Value>, Lost> {
         let url = format!("{}{path}", self.net.api);
         let mut last = String::new();
-        let mut tries = 0;
+        let (mut tries, mut maybe_sent) = (0, false);
         for attempt in 0..3 {
             // Wi-Fi off: no retries (they only add 6 s before the offline copy or the hint).
             if attempt > 0 && wifi_down() {
@@ -591,6 +598,12 @@ impl Client {
                 Ok(r) => r,
                 Err(e) => {
                     last = format!("{}: {e}", host_of(&url));
+                    if !before_sending(&e) {
+                        maybe_sent = true;
+                        if method == "POST" {
+                            break;
+                        }
+                    }
                     continue;
                 }
             };
@@ -599,12 +612,16 @@ impl Client {
                 Ok(t) => t,
                 Err(e) => {
                     last = format!("{}: {e}", host_of(&url));
+                    maybe_sent = true;
+                    if method == "POST" {
+                        break;
+                    }
                     continue;
                 }
             };
-            return parse_reply(status, &text);
+            return Ok(parse_reply(status, &text));
         }
-        Err(other(format!("网络错误（试了 {tries} 次）：{last}")))
+        Err(Lost { msg: format!("网络错误（试了 {tries} 次）：{last}"), maybe_sent })
     }
 
     pub fn login(&self, email: &str, password: &str) -> Result<String> {
@@ -663,23 +680,34 @@ impl Client {
 
     /// Add the comic to the favourites or take it out; returns whether it is in them now.
     /// Like or unlike (it flips); whether it is liked now.
+    /// Switch 喜欢; whether the comic is liked now.
     pub fn like(&self, id: &str) -> Result<bool> {
-        check_id(id)?;
-        let d = self.call("POST", &format!("comics/{id}/like"), Some(&json!({})))?;
-        match d.get("action").and_then(Value::as_str) {
-            Some("like") => Ok(true),
-            Some("unlike") => Ok(false),
-            a => Err(other(format!("喜欢的回复看不懂：{a:?}"))),
-        }
+        self.toggle(id, "like", "isLiked", ("like", "unlike"), "喜欢")
     }
 
+    /// Switch 收藏; whether the comic is a favourite now.
     pub fn favourite(&self, id: &str) -> Result<bool> {
+        self.toggle(id, "favourite", "isFavourite", ("favourite", "un_favourite"), "收藏")
+    }
+
+    /// The server switches these each time a POST arrives. When the reply is lost after the
+    /// POST may have gone out, it is not sent again (that would switch it back): the comic's
+    /// details say how it stands now.
+    fn toggle(&self, id: &str, what: &str, key: &str, (on, off): (&str, &str), name: &str) -> Result<bool> {
         check_id(id)?;
-        let d = self.call("POST", &format!("comics/{id}/favourite"), Some(&json!({})))?;
+        let d = match self.exchange("POST", &format!("comics/{id}/{what}"), Some(&json!({}))) {
+            Ok(reply) => reply?,
+            Err(lost) if lost.maybe_sent => {
+                elog!("{name} {id}: {}; asking how it stands", lost.msg);
+                let now = self.comic(id).ok().and_then(|(_, raw)| raw.get(key).and_then(Value::as_bool));
+                return now.ok_or_else(|| other(lost.msg));
+            }
+            Err(lost) => return Err(other(lost.msg)),
+        };
         match d.get("action").and_then(Value::as_str) {
-            Some("favourite") => Ok(true),
-            Some("un_favourite") => Ok(false),
-            a => Err(other(format!("收藏的回复看不懂：{a:?}"))),
+            Some(a) if a == on => Ok(true),
+            Some(a) if a == off => Ok(false),
+            a => Err(other(format!("{name}的回复看不懂：{a:?}"))),
         }
     }
 
@@ -826,6 +854,27 @@ impl Client {
     }
 }
 
+/// No answer to a call: why, and whether the request may have reached the server.
+struct Lost {
+    msg: String,
+    maybe_sent: bool,
+}
+
+/// Whether a failed request failed before any of it went out (looking up the host, connecting,
+/// a proxy refusing): only then is a POST safe to send again.
+fn before_sending(e: &ureq::Error) -> bool {
+    use std::io::ErrorKind::*;
+    use ureq::Timeout;
+    match e {
+        ureq::Error::HostNotFound | ureq::Error::ConnectionFailed | ureq::Error::ConnectProxyFailed(_) => true,
+        ureq::Error::Timeout(Timeout::Resolve | Timeout::Connect) => true,
+        ureq::Error::Io(io) => {
+            matches!(io.kind(), ConnectionRefused | AddrNotAvailable | NetworkUnreachable | HostUnreachable)
+        }
+        _ => false,
+    }
+}
+
 /// Comic, user and comment ids are 24 hex digits; anything else would end up in a URL or file path.
 fn check_id(id: &str) -> Result<()> {
     if id.len() == 24 && id.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -873,6 +922,62 @@ pub fn parse_reply(status: u16, body: &[u8]) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A server that switches 收藏/喜欢 on each POST and then hangs up without answering (the
+    /// reply lost on the way back), and tells the comic's state on GET. Counts the POSTs.
+    fn toggle_server() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let api = format!("http://{}/", l.local_addr().unwrap());
+        let posts = Arc::new(AtomicUsize::new(0));
+        let (n, fav, liked) = (posts.clone(), Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let Ok(mut s) = s else { continue };
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match s.read(&mut tmp) {
+                        Ok(0) | Err(_) => break,
+                        Ok(k) => buf.extend_from_slice(&tmp[..k]),
+                    }
+                }
+                let head = String::from_utf8_lossy(&buf).to_string();
+                if head.starts_with("POST") {
+                    n.fetch_add(1, SeqCst);
+                    let flag = if head.contains("/favourite ") { &fav } else { &liked };
+                    flag.fetch_xor(true, SeqCst);
+                    continue; // hang up: no reply
+                }
+                let body = json!({ "code": 200, "message": "success", "data": { "comic": {
+                    "_id": "5822a6e3ad7ede654696e482", "title": "T",
+                    "isFavourite": fav.load(SeqCst), "isLiked": liked.load(SeqCst) } } })
+                .to_string();
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+        (api, posts)
+    }
+
+    /// 收藏 and 喜欢 switch on the server each time they arrive: one whose reply is lost is not
+    /// sent again (that would switch it back), and the state reported is the server's.
+    #[test]
+    fn a_toggle_whose_reply_is_lost_is_not_sent_again() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (api, posts) = toggle_server();
+        let c = Client::new(Net { api, ..Net::default() }, Some("t".into())).unwrap();
+        let id = "5822a6e3ad7ede654696e482";
+        assert!(c.favourite(id).unwrap());
+        assert_eq!(posts.load(SeqCst), 1, "the POST was sent again");
+        assert!(!c.favourite(id).unwrap());
+        assert!(c.like(id).unwrap());
+        assert_eq!(posts.load(SeqCst), 3);
+        // Nothing listening: nothing was sent, so it is an error, not a state.
+        let dead = Client::new(Net { api: "http://127.0.0.1:9/".into(), ..Net::default() }, Some("t".into())).unwrap();
+        assert!(dead.favourite(id).is_err());
+    }
 
     #[test]
     fn comments_pinned_first_hidden_left_out() {
