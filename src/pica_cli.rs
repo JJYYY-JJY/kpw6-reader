@@ -1419,7 +1419,7 @@ pub(crate) mod tests {
     /// pages, and counts image downloads.
     pub(crate) struct Fake {
         pub(crate) api: String,
-        image_hits: Arc<Mutex<Vec<String>>>,
+        pub(crate) image_hits: Arc<Mutex<Vec<String>>>,
     }
 
     /// A local pica server: sign-in (me@example.com / pw gives TOKEN123), profile, one comic.
@@ -1766,7 +1766,7 @@ pub(crate) mod tests {
     }
 
     /// A logged-in cache dir for comic bbbb… against the fake server.
-    fn dl_dir(f: &Fake, name: &str) -> PathBuf {
+    pub(crate) fn dl_dir(f: &Fake, name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("kpw6-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -1785,7 +1785,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn finish(d: &Download, secs: u64) -> DlStatus {
+    pub(crate) fn finish(d: &Download, secs: u64) -> DlStatus {
         let t0 = std::time::Instant::now();
         while !d.status().finished {
             assert!(t0.elapsed() < std::time::Duration::from_secs(secs), "download did not finish");
