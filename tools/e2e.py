@@ -561,10 +561,14 @@ def main():
                 if s == "ld":
                     app.shot("cat-by-likes")
             app.tap_act("Back", "cats")
-            # Comic 1 (first in the 24-hour ranking) has 45 chapters: 倒序 shows the newest
-            # first; 正序 again from the first.
+            # Comic 1 (first in the 24-hour ranking) has 45 chapters. Had it 40 when last read,
+            # the list says 5 are new.
             app.tap_act("Back", "home")
+            out(f"""cd {DEV_DIR} && awk -F'\\t' -v OFS='\\t' '$1 == "c00000000000000000000001" {{ $5 = 40 }} 1' recent.tsv > recent.tmp && mv recent.tmp recent.tsv""")
+            at = app.mark()
             app.tap_act('Rank("H24")', "list")
+            app.wait(r"^new chapters c00000000000000000000001 \+5$", after=at)
+            # 倒序 shows the newest first; 正序 again from the first.
             app.tap_act("Open(0)", "comic")
             if "EpsOrder" not in app.hits():
                 raise Fail(f"no 正序/倒序 for 45 chapters: {sorted(app.hits())}")
@@ -650,6 +654,19 @@ def main():
             app.tap_act("Open(2)")
             app.wait(r"^screen message$", after=at)
             app.tap_act("Back", "list")
+            # 最近读: the image book (read last) first, then the series; 名称 again after (kept in
+            # shelf-sort.txt, and the next run starts by name).
+            at = app.mark()
+            app.tap_act("Sort", "list")
+            text, end = app.wait(r"^shelf recent: .+$", after=at)
+            order = text[text.rfind("\n", 0, end) + 1 : end].split(": ", 1)[1].split(" | ")
+            print(f"      shelf by 最近读: {order}", flush=True)
+            if order != ["图片书 第1话", "系列 A", "坏的"]:
+                raise Fail(f"shelf by 最近读: {order}")
+            app.shot("shelf-recent")
+            at = app.mark()
+            app.tap_act("Sort", "list")
+            app.wait(r"^sort name$", after=at)
             at = app.mark()
             app.tap_act("Back", "home")
             # The image book was read last: 继续阅读 on the home screen is that book now, and

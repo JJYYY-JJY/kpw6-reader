@@ -104,6 +104,23 @@ pub fn scan(dir: &Path) -> Result<Vec<Item>, String> {
     Ok(items)
 }
 
+/// Order `items` by when they were read, the last first (a folder: its book read last); those
+/// never read keep their order after them. `state` is the progress file.
+pub fn sort_recent(items: &mut [Item], state: &Path) {
+    let keys = crate::progress::keys(state);
+    let rank = |it: &Item| -> usize {
+        let Ok(p) = std::fs::canonicalize(&it.path) else { return usize::MAX };
+        let p = p.to_string_lossy();
+        let inside = format!("{p}/");
+        let hit = match it.kind {
+            Kind::Folder(_) => keys.iter().position(|k| k.starts_with(&inside)),
+            Kind::Book(_) => keys.iter().position(|k| *k == p),
+        };
+        hit.unwrap_or(usize::MAX)
+    };
+    items.sort_by_cached_key(rank);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -139,6 +156,16 @@ mod tests {
         assert_eq!(vol2.progress(&state), None);
         Progress::new(&state, &[vol2.arg()]).save(1, 0, "p2.png").unwrap();
         assert_eq!(vol2.progress(&state), Some((2, 2)));
+        // The last read first: Vol 10, then the folder (a chapter in it), then Vol 2; the rest as
+        // they were.
+        Progress::new(&state, &[d.join("Series/ch2").to_string_lossy().into_owned()]).save(0, 0, "1.jpg").unwrap();
+        Progress::new(&state, &[items[4].arg()]).save(0, 0, "p1.jpg").unwrap();
+        let mut by_recent = items.clone();
+        sort_recent(&mut by_recent, &state);
+        assert_eq!(by_recent.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["Vol 10", "Series", "Vol 2", "bad", "Book"]);
+        // Nothing read (no progress file): the order stays as it is.
+        sort_recent(&mut by_recent, &d.join("none.txt"));
+        assert_eq!(by_recent.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["Vol 10", "Series", "Vol 2", "bad", "Book"]);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

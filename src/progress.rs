@@ -59,6 +59,11 @@ impl Progress {
     }
 }
 
+/// Every book's key, the one read last first.
+pub fn keys(path: &Path) -> Vec<String> {
+    fs::read_to_string(path).map(|s| s.lines().filter_map(|l| l.split('\t').next().filter(|k| !k.is_empty()).map(str::to_owned)).collect()).unwrap_or_default()
+}
+
 /// The key of the book saved last (the file keeps the most recent first).
 pub fn latest(path: &Path) -> Option<String> {
     fs::read_to_string(path).ok()?.lines().next()?.split('\t').next().filter(|k| !k.is_empty()).map(str::to_owned)

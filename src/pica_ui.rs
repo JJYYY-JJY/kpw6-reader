@@ -269,6 +269,35 @@ fn hide_blocked(blocked: &BTreeSet<String>, src: &Source, l: &mut Listing) -> us
     hidden
 }
 
+/// A list row's second line: author · how far it was read (or how many chapters) · new chapters
+/// since it was last read · pages · 完结 · likes. `read`: the chapter it was left at; `seen`:
+/// how many chapters it had then.
+fn row_meta(c: &Comic, read: Option<u64>, seen: Option<u64>) -> String {
+    let mut meta = Vec::new();
+    if !c.author.is_empty() {
+        meta.push(c.author.clone());
+    }
+    match read {
+        Some(o) if c.eps > 0 => meta.push(format!("读到第 {o}/{} 话", c.eps)),
+        Some(o) => meta.push(format!("读到第 {o} 话")),
+        None if c.eps > 0 => meta.push(format!("{} 话", c.eps)),
+        None => {}
+    }
+    if let Some(was) = seen.filter(|&s| s > 0 && c.eps > s) {
+        meta.push(format!("更新 {} 话", c.eps - was));
+    }
+    if c.pages > 0 {
+        meta.push(format!("{} 页", c.pages));
+    }
+    if c.finished {
+        meta.push("完结".into());
+    }
+    if c.likes > 0 {
+        meta.push(format!("♥{}", c.likes));
+    }
+    meta.join(" · ")
+}
+
 /// The header's "name  Lv.N", from the server's profile.
 fn user_line(u: &serde_json::Value) -> String {
     let g = |k: &str| u.get(k).map(|v| v.as_str().map(String::from).unwrap_or_else(|| v.to_string())).unwrap_or_default();
@@ -412,6 +441,8 @@ struct App {
     punched: Option<bool>,
     /// Categories whose comics the lists leave out (屏蔽分类, blocked.txt).
     blocked: BTreeSet<String>,
+    /// How the local shelf is ordered: "name" or "recent" (shelf-sort.txt).
+    shelf_sort: &'static str,
     profile_rx: Option<mpsc::Receiver<(String, Option<bool>)>>,
     d: Option<Display>,
     t: Option<TouchDevice>,
@@ -478,6 +509,7 @@ impl App {
             slots: Vec::new(),
             user: (!api.logged_in()).then(|| "未登录".to_string()),
             punched: None,
+            shelf_sort: if std::fs::read_to_string(dir.join("shelf-sort.txt")).is_ok_and(|s| s.trim() == "recent") { "recent" } else { "name" },
             blocked: std::fs::read_to_string(dir.join("blocked.txt")).unwrap_or_default().lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect(),
             api,
             covers: Covers::new(dir.join("cache").join("covers"), fetch.clone()),
@@ -1180,6 +1212,9 @@ impl App {
         let w = self.w();
         // Comics read before (not the shelf's books or the cache's list, which say more).
         let read = if matches!(l.src, Source::Shelf(_) | Source::Cached) { HashMap::new() } else { pica_cli::last_eps(&self.dir) };
+        // How many chapters each comic had when it was last read (from 最近阅读): more now is new.
+        let seen: HashMap<String, u64> =
+            if matches!(l.src, Source::Shelf(_) | Source::Cached | Source::Recent) { HashMap::new() } else { self.recent().into_iter().map(|c| (c.id, c.eps)).collect() };
         // A list the server can order: the order on the right, tap for the next one.
         let order = Self::sorts(&l.src).iter().find(|s| s.0 == l.sort);
         let right = match order {
@@ -1221,29 +1256,14 @@ impl App {
             let tx = cr.x + cr.w + 30;
             let tw = r.w.min(w - PAD) - tx;
             self.para(tx, r.y + 22, T_TITLE, BLACK, &c.title, tw, 2);
-            let mut meta = Vec::new();
-            if !c.author.is_empty() {
-                meta.push(c.author.clone());
-            }
-            // Read before: the chapter it was left at, of how many.
-            let at = read.get(&c.id).copied();
-            match at {
-                Some(o) if c.eps > 0 => meta.push(format!("读到第 {o}/{} 话", c.eps)),
-                Some(o) => meta.push(format!("读到第 {o} 话")),
-                None if c.eps > 0 => meta.push(format!("{} 话", c.eps)),
-                None => {}
-            }
-            if c.pages > 0 {
-                meta.push(format!("{} 页", c.pages));
-            }
-            if c.finished {
-                meta.push("完结".into());
-            }
-            if c.likes > 0 {
-                meta.push(format!("♥{}", c.likes));
+            let meta = row_meta(c, read.get(&c.id).copied(), seen.get(&c.id).copied());
+            if let Some(&was) = seen.get(&c.id).filter(|&&s| s > 0 && c.eps > s) {
+                if std::env::var_os("KPW6_TAP_FIFO").is_some() {
+                    println!("new chapters {} +{}", c.id, c.eps - was);
+                }
             }
             let mh = self.line_h(T_META);
-            self.text(tx, r.y + ROW - 22 - mh, T_META, GRAY, &meta.join(" · "), tw);
+            self.text(tx, r.y + ROW - 22 - mh, T_META, GRAY, &meta, tw);
             ui::fill(&mut self.canvas, Rect::new(PAD, r.y + ROW - 1, w - 2 * PAD, 1), LIGHT);
             self.hits.push((r, Act::Open(i)));
         }
@@ -1718,6 +1738,7 @@ impl App {
     fn sorts(src: &Source) -> &'static [(&'static str, &'static str)] {
         match src {
             Source::Fav => &pica::SORTS[..2],
+            Source::Shelf(_) => &[("name", "名称"), ("recent", "最近读")],
             Source::Cat(_) | Source::By(..) | Source::Search(_) | Source::All => pica::SORTS,
             _ => &[],
         }
@@ -1806,12 +1827,19 @@ impl App {
 
     /// A folder of the local shelf as a listing (the shelf's root may not exist yet: then empty).
     fn shelf_view(&self, dir: &Path, title: &str) -> Result<ListView, String> {
-        let local = match shelf::scan(dir) {
+        let mut local = match shelf::scan(dir) {
             Ok(v) => v,
             Err(_) if dir == shelf::root() => Vec::new(),
             Err(e) => return Err(e),
         };
         let state = Path::new(&self.state);
+        if self.shelf_sort == "recent" {
+            shelf::sort_recent(&mut local, state);
+        }
+        // Under test, the order (the e2e shelf is made-up books; a reader's own stay out of logs).
+        if std::env::var_os("KPW6_TAP_FIFO").is_some() {
+            println!("shelf {}: {}", self.shelf_sort, local.iter().map(|i| i.name.as_str()).collect::<Vec<_>>().join(" | "));
+        }
         let items: Vec<Comic> = local
             .iter()
             .map(|it| {
@@ -1834,7 +1862,7 @@ impl App {
             })
             .collect();
         let total = items.len();
-        Ok(ListView { title: title.into(), src: Source::Shelf(dir.to_path_buf()), items, total, server_page: 1, server_pages: 1, screen: 0, local, right: String::new(), confirm: None, sort: "" })
+        Ok(ListView { title: title.into(), src: Source::Shelf(dir.to_path_buf()), items, total, server_page: 1, server_pages: 1, screen: 0, local, right: String::new(), confirm: None, sort: self.shelf_sort })
     }
 
     /// 已下载, on top, read again (a comic deleted or downloaded): the same screen of it, and a
@@ -2227,6 +2255,20 @@ impl App {
                     Some(View::List(l)) => (l.src.clone(), l.sort),
                     _ => return Err("没有打开列表".into()),
                 };
+                // The shelf: ordered here (by name, or the last read first), the choice kept.
+                if let Source::Shelf(dir) = &src {
+                    self.shelf_sort = if sort == "recent" { "name" } else { "recent" };
+                    pica_cli::save(&self.dir.join("shelf-sort.txt"), self.shelf_sort)?;
+                    let title = match self.stack.last() {
+                        Some(View::List(l)) => l.title.clone(),
+                        _ => String::new(),
+                    };
+                    let v = self.shelf_view(dir, &title)?;
+                    self.stack.pop();
+                    self.stack.push(View::List(v));
+                    println!("sort {}", self.shelf_sort);
+                    return Ok(Flow::Redraw(false));
+                }
                 if matches!(src, Source::Random) {
                     self.busy("正在换一批…");
                     let (got, _) = self.fetch_list(&src, 1, "")?;
@@ -2981,6 +3023,17 @@ mod tests {
             assert!(!text.windows(2).any(|w| w == b"pw"), "{name}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rows_say_how_far_and_what_is_new() {
+        let c = pica::Comic { author: "作者".into(), eps: 12, pages: 240, likes: 7, ..comic(1) };
+        assert_eq!(row_meta(&c, None, None), "作者 · 12 话 · 240 页 · ♥7");
+        assert_eq!(row_meta(&c, Some(9), Some(9)), "作者 · 读到第 9/12 话 · 更新 3 话 · 240 页 · ♥7");
+        // As many as then (or fewer, or not known): nothing new.
+        for seen in [Some(12), Some(20), Some(0), None] {
+            assert_eq!(row_meta(&c, Some(12), seen), "作者 · 读到第 12/12 话 · 240 页 · ♥7");
+        }
     }
 
     #[test]
