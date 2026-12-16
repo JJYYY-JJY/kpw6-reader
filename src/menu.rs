@@ -125,7 +125,11 @@ pub fn local_ymd(secs: Option<i64>) -> Option<(i32, u32, u32)> {
     // SAFETY: time(NULL) only returns; localtime_r writes the tm we pass and nothing else.
     let t = secs.map_or_else(|| unsafe { libc::time(std::ptr::null_mut()) }, |s| s as _);
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    (!unsafe { libc::localtime_r(&t, &mut tm) }.is_null()).then_some((tm.tm_year + 1900, tm.tm_mon as u32 + 1, tm.tm_mday as u32))
+    (!unsafe { libc::localtime_r(&t, &mut tm) }.is_null()).then_some((
+        tm.tm_year + 1900,
+        tm.tm_mon as u32 + 1,
+        tm.tm_mday as u32,
+    ))
 }
 
 /// Battery level in percent, and whether it is charging (from /sys/class/power_supply).
@@ -220,7 +224,8 @@ fn draw(f: &Fonts, page: &Gray, info: &Info, shown: usize, light: Option<(i32, i
     hits.push((Rect::new(0, bar.y, w, bar.h), Hit::Bar));
     let by = h - 210;
     let bw = (w - 2 * PAD - 4 * 20) / 5;
-    let light_label = light.map_or("—".to_string(), |(v, m)| if v == 0 { "灯 关".into() } else { format!("灯 {v}/{m}") });
+    let light_label =
+        light.map_or("—".to_string(), |(v, m)| if v == 0 { "灯 关".into() } else { format!("灯 {v}/{m}") });
     let buttons: [(&str, Option<Hit>); 5] = [
         ("上一话", info.prev_chapter().then_some(Hit::Chapter(false))),
         ("暗", light.filter(|l| l.0 > 0).map(|_| Hit::Light(-1))),
@@ -264,7 +269,15 @@ fn draw_toc(f: &Fonts, w: usize, h: usize, info: &Info, screen: usize) -> (Gray,
     let mut hits = Vec::new();
     let per = toc_per_screen(h);
     let screens = info.chapters.len().div_ceil(per).max(1);
-    f.draw(&mut g, PAD, (TOP - 64) / 2, T_BIG, BLACK, &format!("目录（共 {} 话）", info.chapters.len()), Rect::new(0, 0, w - 240, TOP));
+    f.draw(
+        &mut g,
+        PAD,
+        (TOP - 64) / 2,
+        T_BIG,
+        BLACK,
+        &format!("目录（共 {} 话）", info.chapters.len()),
+        Rect::new(0, 0, w - 240, TOP),
+    );
     let close = Rect::new(w - 230, 0, 230, TOP - 4);
     ui::fill(&mut g, Rect::new(w - 232, 30, 2, TOP - 64), LIGHT);
     centered(f, &mut g, close, T_BIG, BLACK, "关闭");
@@ -288,19 +301,34 @@ fn draw_toc(f: &Fonts, w: usize, h: usize, info: &Info, screen: usize) -> (Gray,
     let fy = h - TOC_FOOT;
     ui::fill(&mut g, Rect::new(0, fy, w, 3), BLACK);
     let third = w / 3;
-    for (fwd, x, label, on) in [(false, 0, "上一页", screen > 0), (true, w - third, "下一页", screen + 1 < screens)] {
+    for (fwd, x, label, on) in [(false, 0, "上一页", screen > 0), (true, w - third, "下一页", screen + 1 < screens)]
+    {
         let r = Rect::new(x, fy + 3, third, TOC_FOOT - 3);
         centered(f, &mut g, r, T_BIG, if on { BLACK } else { LIGHT }, label);
         if on {
             hits.push((r, TocHit::Screen(fwd)));
         }
     }
-    centered(f, &mut g, Rect::new(third, fy + 3, third, TOC_FOOT - 3), T_SMALL, GRAY, &format!("{} / {screens}", screen + 1));
+    centered(
+        f,
+        &mut g,
+        Rect::new(third, fy + 3, third, TOC_FOOT - 3),
+        T_SMALL,
+        GRAY,
+        &format!("{} / {screens}", screen + 1),
+    );
     (g, hits)
 }
 
 /// The chapter list until one is picked (Some) or it is closed (None).
-fn toc(d: &mut Display, t: &mut TouchDevice, f: &Fonts, info: &Info, last_input: &mut Instant, idle: Duration) -> Result<Option<usize>, String> {
+fn toc(
+    d: &mut Display,
+    t: &mut TouchDevice,
+    f: &Fonts,
+    info: &Info,
+    last_input: &mut Instant,
+    idle: Duration,
+) -> Result<Option<usize>, String> {
     let per = toc_per_screen(d.h());
     let mut screen = info.current / per;
     let (g, mut hits) = draw_toc(f, d.w(), d.h(), info, screen);
@@ -385,7 +413,14 @@ pub fn error_page(f: &Fonts, w: usize, h: usize, n: usize, why: &str) -> Gray {
     g
 }
 
-pub fn run(d: &mut Display, t: &mut TouchDevice, f: &Fonts, info: &Info, last_input: &mut Instant, idle: Duration) -> Result<Out, String> {
+pub fn run(
+    d: &mut Display,
+    t: &mut TouchDevice,
+    f: &Fonts,
+    info: &Info,
+    last_input: &mut Instant,
+    idle: Duration,
+) -> Result<Out, String> {
     // The whole screen (the page centred on white), not the page: the bars span the width.
     let page = &d.snapshot();
     let mut lt = light();
@@ -432,7 +467,12 @@ pub fn run(d: &mut Display, t: &mut TouchDevice, f: &Fonts, info: &Info, last_in
                                 let (g, h) = draw(f, page, info, shown, lt);
                                 hits = h;
                                 show(d, &g, false)?;
-                                println!("menu page {}/{} light {lt:?} status {}", info.page + 1, info.pages, status_text(clock(), battery()));
+                                println!(
+                                    "menu page {}/{} light {lt:?} status {}",
+                                    info.page + 1,
+                                    info.pages,
+                                    status_text(clock(), battery())
+                                );
                                 print_hits(&hits);
                             }
                         },
@@ -497,14 +537,29 @@ mod tests {
         let Ok(f) = Fonts::load() else { return };
         let page = Gray::new(1272, 1696, 0x88);
         let chapters: Vec<String> = (1..=45).map(|i| format!("第 {i} 话 · 标题")).collect();
-        let info = Info { title: "第 3 话 · 一个很长很长很长很长很长很长很长很长很长很长的标题", page: 5, pages: 20, chapters: &chapters[..3], current: 2, rtl: true, flip_dir: true };
+        let info = Info {
+            title: "第 3 话 · 一个很长很长很长很长很长很长很长很长很长很长的标题",
+            page: 5,
+            pages: 20,
+            chapters: &chapters[..3],
+            current: 2,
+            rtl: true,
+            flip_dir: true,
+        };
         let (g, hits) = draw(&f, &page, &info, 5, Some((0, 24)));
         assert_eq!((g.w, g.h), (1272, 1696));
         for (r, _) in &hits {
             assert!(r.x + r.w <= 1272 && r.y + r.h <= 1696, "{r:?}");
         }
         let has = |h: Hit| hits.iter().any(|(_, x)| *x == h);
-        assert!(has(Hit::Chapter(false)) && !has(Hit::Chapter(true)) && has(Hit::Light(1)) && !has(Hit::Light(-1)) && has(Hit::Toc) && has(Hit::Direction));
+        assert!(
+            has(Hit::Chapter(false))
+                && !has(Hit::Chapter(true))
+                && has(Hit::Light(1))
+                && !has(Hit::Light(-1))
+                && has(Hit::Toc)
+                && has(Hit::Direction)
+        );
         // No two targets overlap.
         for (i, (a, _)) in hits.iter().enumerate() {
             for (b, _) in hits.iter().skip(i + 1).filter(|(_, h)| *h != Hit::Close) {

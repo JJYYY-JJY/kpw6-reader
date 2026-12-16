@@ -177,7 +177,8 @@ pub fn open(args: &[String]) -> Result<Vec<Page>, String> {
             let spine = if has_ext(a, &["epub"]) { epub_order(p, &all) } else { None };
             let entries = match spine {
                 Some(names) => {
-                    let mut by_name: std::collections::HashMap<String, Entry> = all.into_iter().map(|e| (e.name.clone(), e)).collect();
+                    let mut by_name: std::collections::HashMap<String, Entry> =
+                        all.into_iter().map(|e| (e.name.clone(), e)).collect();
                     names.iter().filter_map(|n| by_name.remove(n)).collect()
                 }
                 None => {
@@ -212,7 +213,10 @@ pub fn direction(path: &Path) -> Option<bool> {
     let f = File::open(path).ok()?;
     let read = |pick: &dyn Fn(&str) -> bool| -> Option<String> {
         let e = entries.iter().find(|e| pick(&e.name))?;
-        (e.usize <= 4 << 20).then(|| read_entry_from(&f, e).ok()).flatten().map(|b| String::from_utf8_lossy(&b).into_owned())
+        (e.usize <= 4 << 20)
+            .then(|| read_entry_from(&f, e).ok())
+            .flatten()
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
     };
     if has_ext(&a, &["epub"]) {
         let container = read(&|n| n == "META-INF/container.xml")?;
@@ -241,7 +245,10 @@ fn epub_order(path: &Path, entries: &[Entry]) -> Option<Vec<String>> {
     let by_name: std::collections::HashMap<&str, &Entry> = entries.iter().map(|e| (e.name.as_str(), e)).collect();
     let read = |name: &str| -> Option<String> {
         let e = by_name.get(name)?;
-        (e.usize <= 4 << 20).then(|| read_entry_from(&f, e).ok()).flatten().map(|b| String::from_utf8_lossy(&b).into_owned())
+        (e.usize <= 4 << 20)
+            .then(|| read_entry_from(&f, e).ok())
+            .flatten()
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
     };
     let container = read("META-INF/container.xml")?;
     let opf_path = tags(&container, "rootfile").into_iter().find_map(|t| attr(t, "full-path"))?;
@@ -249,7 +256,9 @@ fn epub_order(path: &Path, entries: &[Entry]) -> Option<Vec<String>> {
     let opf_dir = parent_of(&opf_path);
     let items: Vec<(String, String, String)> = tags(&opf, "item")
         .into_iter()
-        .filter_map(|t| Some((attr(t, "id")?, join_href(&opf_dir, &attr(t, "href")?), attr(t, "media-type").unwrap_or_default())))
+        .filter_map(|t| {
+            Some((attr(t, "id")?, join_href(&opf_dir, &attr(t, "href")?), attr(t, "media-type").unwrap_or_default()))
+        })
         .collect();
     let mut out: Vec<String> = Vec::new();
     for idref in tags(&opf, "itemref").into_iter().filter_map(|t| attr(t, "idref")) {
@@ -261,9 +270,11 @@ fn epub_order(path: &Path, entries: &[Entry]) -> Option<Vec<String>> {
         let Some(doc) = read(href) else { continue };
         let dir = parent_of(href);
         let refs = tags(&doc, "img").into_iter().filter_map(|t| attr(t, "src"));
-        let refs = refs.chain(tags(&doc, "image").into_iter().filter_map(|t| attr(t, "xlink:href").or_else(|| attr(t, "href"))));
+        let refs = refs
+            .chain(tags(&doc, "image").into_iter().filter_map(|t| attr(t, "xlink:href").or_else(|| attr(t, "href"))));
         // In document order (an <img> and an SVG <image> could both be there).
-        let mut found: Vec<(usize, String)> = refs.map(|r| (doc.find(r.as_str()).unwrap_or(usize::MAX), join_href(&dir, &r))).collect();
+        let mut found: Vec<(usize, String)> =
+            refs.map(|r| (doc.find(r.as_str()).unwrap_or(usize::MAX), join_href(&dir, &r))).collect();
         found.sort();
         out.extend(found.into_iter().map(|f| f.1).filter(|n| is_image(n)));
     }
@@ -306,7 +317,13 @@ fn attr(tag: &str, name: &str) -> Option<String> {
         let q = rest.chars().next().filter(|c| *c == '"' || *c == '\'')?;
         let end = rest[1..].find(q)?;
         let v = &rest[1..1 + end];
-        return Some(v.replace("&amp;", "&").replace("&apos;", "'").replace("&quot;", "\"").replace("&lt;", "<").replace("&gt;", ">"));
+        return Some(
+            v.replace("&amp;", "&")
+                .replace("&apos;", "'")
+                .replace("&quot;", "\"")
+                .replace("&lt;", "<")
+                .replace("&gt;", ">"),
+        );
     }
     None
 }
@@ -320,7 +337,8 @@ fn parent_of(p: &str) -> String {
 fn join_href(dir: &str, href: &str) -> String {
     let href = href.split(['#', '?']).next().unwrap_or("");
     let href = percent_decode(href);
-    let mut parts: Vec<&str> = if href.starts_with('/') { Vec::new() } else { dir.split('/').filter(|s| !s.is_empty()).collect() };
+    let mut parts: Vec<&str> =
+        if href.starts_with('/') { Vec::new() } else { dir.split('/').filter(|s| !s.is_empty()).collect() };
     for seg in href.split('/') {
         match seg {
             "" | "." => {}
@@ -437,7 +455,8 @@ fn read_central_directory(path: &Path) -> Result<Vec<Entry>, String> {
             return Err("corrupt ZIP (bad central directory entry)".into());
         }
         let (flags, method) = (u16le(&cd, p + 8), u16le(&cd, p + 10));
-        let (nlen, xlen, clen) = (u16le(&cd, p + 28) as usize, u16le(&cd, p + 30) as usize, u16le(&cd, p + 32) as usize);
+        let (nlen, xlen, clen) =
+            (u16le(&cd, p + 28) as usize, u16le(&cd, p + 30) as usize, u16le(&cd, p + 32) as usize);
         if p + 46 + nlen + xlen + clen > cd.len() {
             return Err("corrupt ZIP (entry runs past the central directory)".into());
         }
@@ -655,10 +674,22 @@ mod tests {
             ("mimetype", b"application/epub+zip", false),
             ("META-INF/container.xml", container, true),
             ("OEBPS/content.opf", opf, true),
-            ("OEBPS/Text/p10.xhtml", br#"<html><body><div><img alt="" src="../Images/p10.jpg"/></div></body></html>"#, true),
-            ("OEBPS/Text/p 2.xhtml", br#"<html><body><img src='../Images/p2a.jpg'/><img src="../Images/p2b.jpg#x"/></body></html>"#, true),
+            (
+                "OEBPS/Text/p10.xhtml",
+                br#"<html><body><div><img alt="" src="../Images/p10.jpg"/></div></body></html>"#,
+                true,
+            ),
+            (
+                "OEBPS/Text/p 2.xhtml",
+                br#"<html><body><img src='../Images/p2a.jpg'/><img src="../Images/p2b.jpg#x"/></body></html>"#,
+                true,
+            ),
             ("OEBPS/Text/toc.xhtml", b"<html><body><p>Contents</p></body></html>", true),
-            ("OEBPS/Text/svg.xhtml", br#"<svg><image width="10" height="10" xlink:href="../Images/s.webp"/></svg>"#, true),
+            (
+                "OEBPS/Text/svg.xhtml",
+                br#"<svg><image width="10" height="10" xlink:href="../Images/s.webp"/></svg>"#,
+                true,
+            ),
             ("OEBPS/Images/p2a.jpg", b"2a", false),
             ("OEBPS/Images/p2b.jpg", b"2b", false),
             ("OEBPS/Images/p10.jpg", b"10", false),
@@ -672,9 +703,14 @@ mod tests {
         let read: Vec<Vec<u8>> = pages.iter().map(|p| p.read().unwrap()).collect();
         assert_eq!(read, [&b"10"[..], b"2a", b"2b", b"s", b"raw"]);
         // A package it cannot read: every image, in natural order, as for a CBZ.
-        let z = zip(&[("META-INF/container.xml", b"<container/>", false), ("b/p10.jpg", b"10", false), ("b/p2.jpg", b"2", false)]);
+        let z = zip(&[
+            ("META-INF/container.xml", b"<container/>", false),
+            ("b/p10.jpg", b"10", false),
+            ("b/p2.jpg", b"2", false),
+        ]);
         std::fs::write(&p, &z).unwrap();
-        let read: Vec<Vec<u8>> = open(&[p.to_string_lossy().into_owned()]).unwrap().iter().map(|p| p.read().unwrap()).collect();
+        let read: Vec<Vec<u8>> =
+            open(&[p.to_string_lossy().into_owned()]).unwrap().iter().map(|p| p.read().unwrap()).collect();
         assert_eq!(read, [&b"2"[..], b"10"]);
         assert_eq!(join_href("OEBPS/Text", "../Images/a%20b.jpg#f"), "OEBPS/Images/a b.jpg");
         assert_eq!(join_href("", "/x/./y.png"), "x/y.png");
@@ -687,11 +723,47 @@ mod tests {
         let d = tmpdir("direction");
         let container = br#"<container><rootfiles><rootfile full-path="c.opf"/></rootfiles></container>"#;
         let cases: [(&str, Vec<(&str, &[u8], bool)>, Option<bool>); 7] = [
-            ("rtl.epub", vec![("META-INF/container.xml", container, false), ("c.opf", br#"<package><spine toc="ncx" page-progression-direction="rtl"></spine></package>"#, true)], Some(false)),
-            ("ltr.epub", vec![("META-INF/container.xml", container, false), ("c.opf", br#"<package><spine page-progression-direction='ltr'/></package>"#, false)], Some(true)),
-            ("none.epub", vec![("META-INF/container.xml", container, false), ("c.opf", b"<package><spine></spine></package>", false)], None),
-            ("manga.cbz", vec![("ComicInfo.xml", b"<ComicInfo><Manga>YesAndRightToLeft</Manga></ComicInfo>", true), ("1.jpg", b"x", false)], Some(false)),
-            ("comic.cbz", vec![("sub/comicinfo.xml", b"<ComicInfo><Manga> No </Manga></ComicInfo>", false)], Some(true)),
+            (
+                "rtl.epub",
+                vec![
+                    ("META-INF/container.xml", container, false),
+                    (
+                        "c.opf",
+                        br#"<package><spine toc="ncx" page-progression-direction="rtl"></spine></package>"#,
+                        true,
+                    ),
+                ],
+                Some(false),
+            ),
+            (
+                "ltr.epub",
+                vec![
+                    ("META-INF/container.xml", container, false),
+                    ("c.opf", br#"<package><spine page-progression-direction='ltr'/></package>"#, false),
+                ],
+                Some(true),
+            ),
+            (
+                "none.epub",
+                vec![
+                    ("META-INF/container.xml", container, false),
+                    ("c.opf", b"<package><spine></spine></package>", false),
+                ],
+                None,
+            ),
+            (
+                "manga.cbz",
+                vec![
+                    ("ComicInfo.xml", b"<ComicInfo><Manga>YesAndRightToLeft</Manga></ComicInfo>", true),
+                    ("1.jpg", b"x", false),
+                ],
+                Some(false),
+            ),
+            (
+                "comic.cbz",
+                vec![("sub/comicinfo.xml", b"<ComicInfo><Manga> No </Manga></ComicInfo>", false)],
+                Some(true),
+            ),
             ("yes.cbz", vec![("ComicInfo.xml", b"<ComicInfo><Manga>Yes</Manga></ComicInfo>", false)], None),
             ("plain.zip", vec![("1.jpg", b"x", false)], None),
         ];
@@ -711,9 +783,17 @@ mod tests {
         let d = tmpdir("epubfuzz");
         let opf = r#"<package><manifest><item id="a" href="文/第1页.xhtml" media-type="application/xhtml+xml"/><item id='b' href="图/二.png" media-type="image/png"/></manifest><spine><itemref idref="a"/><itemref idref="b"/></spine></package>"#;
         let z = zip(&[
-            ("META-INF/container.xml", r#"<container><rootfile full-path="O/内容.opf"/></container>"#.as_bytes(), false),
+            (
+                "META-INF/container.xml",
+                r#"<container><rootfile full-path="O/内容.opf"/></container>"#.as_bytes(),
+                false,
+            ),
             ("O/内容.opf", opf.as_bytes(), false),
-            ("O/文/第1页.xhtml", r#"<html><img src="../图/一.jpg"/><image xlink:href='../图/%E4%BA%8C.png'/></html>"#.as_bytes(), false),
+            (
+                "O/文/第1页.xhtml",
+                r#"<html><img src="../图/一.jpg"/><image xlink:href='../图/%E4%BA%8C.png'/></html>"#.as_bytes(),
+                false,
+            ),
             ("O/图/一.jpg", b"1", false),
             ("O/图/二.png", b"2", false),
         ]);
@@ -785,7 +865,8 @@ mod tests {
         for n in ["p10.jpg", "p9.webp", "p1.jpeg", "readme.md", ".hidden.jpg"] {
             std::fs::write(d.join(n), n).unwrap();
         }
-        let pages = open(&[d.to_string_lossy().into_owned(), d.join("p10.jpg").to_string_lossy().into_owned()]).unwrap();
+        let pages =
+            open(&[d.to_string_lossy().into_owned(), d.join("p10.jpg").to_string_lossy().into_owned()]).unwrap();
         let names: Vec<String> = pages.iter().map(Page::name).collect();
         assert_eq!(names, ["p1.jpeg", "p9.webp", "p10.jpg", "p10.jpg"]);
         assert_eq!(pages[1].read().unwrap(), b"p9.webp");

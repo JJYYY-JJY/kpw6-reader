@@ -81,7 +81,8 @@ pub struct Info {
 
 /// Header-only parse (no allocation). None if libwebp cannot read the headers.
 pub fn probe(data: &[u8]) -> Option<Info> {
-    let mut f = ffi::WebPBitstreamFeatures { width: 0, height: 0, has_alpha: 0, has_animation: 0, format: 0, pad: [0; 5] };
+    let mut f =
+        ffi::WebPBitstreamFeatures { width: 0, height: 0, has_alpha: 0, has_animation: 0, format: 0, pad: [0; 5] };
     // SAFETY: libwebp reads at most data.len() bytes of `data` and writes only `f`.
     let st = unsafe { ffi::WebPGetFeatures(data.as_ptr(), data.len(), &mut f) };
     if st != VP8StatusCode::VP8_STATUS_OK || f.width <= 0 || f.height <= 0 {
@@ -145,7 +146,8 @@ impl<'d> Decoder<'d> {
     fn written(&self) -> Option<(c_int, c_int)> {
         let (mut w, mut rows) = (0, 0);
         // SAFETY: read-only getter on a live decoder; the null out-params are optional.
-        let buf = unsafe { ffi::WebPIDecodedArea(self.idec.as_ptr(), ptr::null_mut(), ptr::null_mut(), &mut w, &mut rows) };
+        let buf =
+            unsafe { ffi::WebPIDecodedArea(self.idec.as_ptr(), ptr::null_mut(), ptr::null_mut(), &mut w, &mut rows) };
         (!buf.is_null()).then_some((w, rows))
     }
 }
@@ -169,7 +171,12 @@ impl Drop for Decoder<'_> {
 ///
 /// SAFETY: every pointer in `buf` must point to a live, writable allocation of at least the
 /// size stated next to it, not otherwise accessed until this returns.
-unsafe fn decode_into(data: &[u8], info: &Info, colorspace: WEBP_CSP_MODE, buf: ffi::WebPDecBuffer__bindgen_ty_1) -> Result<(), String> {
+unsafe fn decode_into(
+    data: &[u8],
+    info: &Info,
+    colorspace: WEBP_CSP_MODE,
+    buf: ffi::WebPDecBuffer__bindgen_ty_1,
+) -> Result<(), String> {
     let mut cfg = ffi::WebPDecoderConfig::new().map_err(|()| "libwebp: decoder ABI mismatch".to_string())?;
     cfg.options.use_threads = USE_THREADS as c_int;
     cfg.output.colorspace = colorspace;

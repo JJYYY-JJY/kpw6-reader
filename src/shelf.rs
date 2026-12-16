@@ -100,7 +100,11 @@ pub fn scan(dir: &Path) -> Result<Vec<Item>, String> {
             Some(Item { path, name, kind })
         })
         .collect();
-    items.sort_by(|a, b| matches!(b.kind, Kind::Folder(_)).cmp(&matches!(a.kind, Kind::Folder(_))).then_with(|| natural_cmp(&a.name, &b.name)));
+    items.sort_by(|a, b| {
+        matches!(b.kind, Kind::Folder(_))
+            .cmp(&matches!(a.kind, Kind::Folder(_)))
+            .then_with(|| natural_cmp(&a.name, &b.name))
+    });
     Ok(items)
 }
 
@@ -155,7 +159,16 @@ mod tests {
         mk("notes.txt", b"x");
         let items = scan(&d).unwrap();
         let got: Vec<(&str, &Kind)> = items.iter().map(|i| (i.name.as_str(), &i.kind)).collect();
-        assert_eq!(got, vec![("Series", &Kind::Folder(2)), ("bad", &Kind::Book(0)), ("Book", &Kind::Book(0)), ("Vol 2", &Kind::Book(2)), ("Vol 10", &Kind::Book(1))]);
+        assert_eq!(
+            got,
+            vec![
+                ("Series", &Kind::Folder(2)),
+                ("bad", &Kind::Book(0)),
+                ("Book", &Kind::Book(0)),
+                ("Vol 2", &Kind::Book(2)),
+                ("Vol 10", &Kind::Book(1))
+            ]
+        );
         let inner = scan(&d.join("Series")).unwrap();
         assert_eq!(inner.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["ch1", "ch2"]);
         // Progress comes from the reader's progress file, keyed by the book's path.
@@ -170,12 +183,21 @@ mod tests {
         Progress::new(&state, &[items[4].arg()]).save(0, 0, "p1.jpg").unwrap();
         let mut by_recent = items.clone();
         sort_recent(&mut by_recent, &state);
-        assert_eq!(by_recent.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["Vol 10", "Series", "Vol 2", "bad", "Book"]);
+        assert_eq!(
+            by_recent.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(),
+            ["Vol 10", "Series", "Vol 2", "bad", "Book"]
+        );
         // Reading on still goes by name: Vol 2, then Vol 10 (the folder is not a book).
-        assert_eq!(reading_order(&by_recent).iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["bad", "Book", "Vol 2", "Vol 10"]);
+        assert_eq!(
+            reading_order(&by_recent).iter().map(|i| i.name.as_str()).collect::<Vec<_>>(),
+            ["bad", "Book", "Vol 2", "Vol 10"]
+        );
         // Nothing read (no progress file): the order stays as it is.
         sort_recent(&mut by_recent, &d.join("none.txt"));
-        assert_eq!(by_recent.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["Vol 10", "Series", "Vol 2", "bad", "Book"]);
+        assert_eq!(
+            by_recent.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(),
+            ["Vol 10", "Series", "Vol 2", "bad", "Book"]
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 }

@@ -18,9 +18,14 @@ pub const BLACK: u8 = 0x00;
 pub const GRAY: u8 = 0x55;
 pub const LIGHT: u8 = 0xBB;
 
-const KINDLE_FONTS: &[&str] = &["/usr/java/lib/fonts/STHeitiMedium.ttf", "/usr/java/lib/fonts/TBGothicMed_213.ttf", "/usr/java/lib/fonts/code2000.ttf"];
+const KINDLE_FONTS: &[&str] = &[
+    "/usr/java/lib/fonts/STHeitiMedium.ttf",
+    "/usr/java/lib/fonts/TBGothicMed_213.ttf",
+    "/usr/java/lib/fonts/code2000.ttf",
+];
 /// For previews on a desktop Linux (index 2 of Noto Sans CJK is the Simplified Chinese face).
-const DESKTOP_FONTS: &[&str] = &["/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc#2", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"];
+const DESKTOP_FONTS: &[&str] =
+    &["/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc#2", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Rect {

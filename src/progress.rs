@@ -46,7 +46,8 @@ impl Progress {
 
     pub fn save(&self, file: usize, page: usize, name: &str) -> Result<(), String> {
         let mine = format!("{}\t{file}\t{page}\t{}", self.key, clean(name));
-        let others = self.lines().into_iter().filter(|l| l.split('\t').next() != Some(&self.key) && l.split('\t').count() == 4);
+        let others =
+            self.lines().into_iter().filter(|l| l.split('\t').next() != Some(&self.key) && l.split('\t').count() == 4);
         let body: Vec<String> = std::iter::once(mine).chain(others).take(MAX_BOOKS).collect();
         let tmp = self.path.with_extension("tmp");
         let write = || -> std::io::Result<()> {
@@ -61,7 +62,9 @@ impl Progress {
 
 /// Every book's key, the one read last first.
 pub fn keys(path: &Path) -> Vec<String> {
-    fs::read_to_string(path).map(|s| s.lines().filter_map(|l| l.split('\t').next().filter(|k| !k.is_empty()).map(str::to_owned)).collect()).unwrap_or_default()
+    fs::read_to_string(path)
+        .map(|s| s.lines().filter_map(|l| l.split('\t').next().filter(|k| !k.is_empty()).map(str::to_owned)).collect())
+        .unwrap_or_default()
 }
 
 /// The key of the book saved last (the file keeps the most recent first).

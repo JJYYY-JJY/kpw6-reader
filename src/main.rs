@@ -224,7 +224,9 @@ fn parse(args: &[String]) -> Result<Opts, String> {
                 o.script = Some(v);
             }
             "--pause-ms" => o.pause_ms = val(&mut it, a)?.parse::<u64>().map_err(|_| "bad --pause-ms")?.min(60_000),
-            "--refresh-ms" => o.refresh_ms = val(&mut it, a)?.parse::<u64>().map_err(|_| "bad --refresh-ms")?.min(10_000),
+            "--refresh-ms" => {
+                o.refresh_ms = val(&mut it, a)?.parse::<u64>().map_err(|_| "bad --refresh-ms")?.min(10_000)
+            }
             s if s.starts_with("--") => return Err(format!("unknown option {s}")),
             f => o.files.push(f.to_string()),
         }
@@ -239,7 +241,8 @@ fn parse(args: &[String]) -> Result<Opts, String> {
 fn decode_source(page: &book::Page, o: &Opts, t: &mut Timings, lap: &mut Instant) -> Result<(Gray, bool), String> {
     let data = page.read()?;
     t.lap("read", lap);
-    let (mut g, chroma) = img::decode::decode_page(&data, o.webp, o.color).map_err(|e| format!("{}: {e}", page.name()))?;
+    let (mut g, chroma) =
+        img::decode::decode_page(&data, o.webp, o.color).map_err(|e| format!("{}: {e}", page.name()))?;
     drop(data);
     t.lap("decode", lap);
     let colour = !chroma.is_empty() && {
@@ -265,7 +268,11 @@ fn page_parts(g: &Gray, o: &Opts) -> Vec<pipeline::Rect> {
     let full = pipeline::Rect { x: 0, y: 0, w: g.w, h: g.h };
     if o.split && pipeline::is_spread(g.w, g.h) {
         let (l, r) = pipeline::split_spread(full);
-        if o.ltr { vec![l, r] } else { vec![r, l] }
+        if o.ltr {
+            vec![l, r]
+        } else {
+            vec![r, l]
+        }
     } else {
         vec![full]
     }
@@ -350,7 +357,10 @@ impl Zoom {
         let mut t = Timings::default();
         let mut lap = Instant::now();
         let (src, colour) = decode_source(&o.pages[file], o, &mut t, &mut lap)?;
-        let rects: Vec<pipeline::Rect> = page_parts(&src, o).into_iter().map(|p| if o.crop { pipeline::autocrop_in(&src, p, 235, 5, 12) } else { p }).collect();
+        let rects: Vec<pipeline::Rect> = page_parts(&src, o)
+            .into_iter()
+            .map(|p| if o.crop { pipeline::autocrop_in(&src, p, 235, 5, 12) } else { p })
+            .collect();
         if rects.iter().any(|&r| is_strip(r, w, h, o)) {
             return Err("长条漫不放大".into());
         }
@@ -362,7 +372,8 @@ impl Zoom {
         } else {
             (0, 255)
         };
-        let (cx, cy) = (rect.x as f64 + fx.clamp(0.0, 1.0) * rect.w as f64, rect.y as f64 + fy.clamp(0.0, 1.0) * rect.h as f64);
+        let (cx, cy) =
+            (rect.x as f64 + fx.clamp(0.0, 1.0) * rect.w as f64, rect.y as f64 + fy.clamp(0.0, 1.0) * rect.h as f64);
         Ok(Zoom { file, part, src, rect, levels, cx, cy })
     }
 
@@ -388,8 +399,14 @@ impl Zoom {
         self.cy = self.cy.clamp(r.y as f64 + vh / 2.0, (r.y + r.h) as f64 - vh / 2.0);
         let x0 = ((self.cx - vw / 2.0).round() as usize).clamp(r.x, r.x + r.w - 1);
         let y0 = ((self.cy - vh / 2.0).round() as usize).clamp(r.y, r.y + r.h - 1);
-        let sub = pipeline::Rect { x: x0, y: y0, w: (vw.round() as usize).clamp(1, r.x + r.w - x0), h: (vh.round() as usize).clamp(1, r.y + r.h - y0) };
-        let (dw, dh) = (((sub.w as f64 * s).round() as usize).clamp(1, w), ((sub.h as f64 * s).round() as usize).clamp(1, h));
+        let sub = pipeline::Rect {
+            x: x0,
+            y: y0,
+            w: (vw.round() as usize).clamp(1, r.x + r.w - x0),
+            h: (vh.round() as usize).clamp(1, r.y + r.h - y0),
+        };
+        let (dw, dh) =
+            (((sub.w as f64 * s).round() as usize).clamp(1, w), ((sub.h as f64 * s).round() as usize).clamp(1, h));
         let mut g = pipeline::resample_rect(&self.src, sub, dw, dh, o.filter);
         pipeline::apply_tone(&mut g, self.levels.0, self.levels.1, o.gamma);
         if o.sharpen > 0.0 {
@@ -403,7 +420,9 @@ impl Zoom {
 fn rss_kb() -> u64 {
     std::fs::read_to_string("/proc/self/status")
         .ok()
-        .and_then(|s| s.lines().find(|l| l.starts_with("VmHWM:")).and_then(|l| l.split_whitespace().nth(1)?.parse().ok()))
+        .and_then(|s| {
+            s.lines().find(|l| l.starts_with("VmHWM:")).and_then(|l| l.split_whitespace().nth(1)?.parse().ok())
+        })
         .unwrap_or(0)
 }
 
@@ -461,7 +480,15 @@ fn main() {
         "sim" => cmd_sim(&opts),
         "render" => cmd_render(&opts),
         _ => {
-            elog!("{}", include_str!("main.rs").lines().take_while(|l| l.starts_with("//!")).map(|l| l.trim_start_matches("//!")).collect::<Vec<_>>().join("\n"));
+            elog!(
+                "{}",
+                include_str!("main.rs")
+                    .lines()
+                    .take_while(|l| l.starts_with("//!"))
+                    .map(|l| l.trim_start_matches("//!"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            );
             Ok(())
         }
     };
@@ -483,7 +510,10 @@ fn cmd_info() -> Result<(), String> {
     let d = Display::open(true)?;
     println!("{}", d.describe());
     match TouchDevice::find(TOUCH_NAME) {
-        Ok(t) => println!("touch {} '{}' x={}..{} y={}..{} monotonic_ts={}", t.path, t.name, t.abs_x.minimum, t.abs_x.maximum, t.abs_y.minimum, t.abs_y.maximum, t.mono_ts),
+        Ok(t) => println!(
+            "touch {} '{}' x={}..{} y={}..{} monotonic_ts={}",
+            t.path, t.name, t.abs_x.minimum, t.abs_x.maximum, t.abs_y.minimum, t.abs_y.maximum, t.mono_ts
+        ),
         Err(e) => println!("touch: {e}"),
     }
     Ok(())
@@ -507,11 +537,20 @@ fn cmd_bench(o: &Opts) -> Result<(), String> {
             }
             std::hint::black_box(&g);
         }
-        println!("{} → {parts}× {}x{} best of {}: {}  peakRSS={}KB", f.name(), w, h, o.n.max(1), best.unwrap().report(), rss_kb());
+        println!(
+            "{} → {parts}× {}x{} best of {}: {}  peakRSS={}KB",
+            f.name(),
+            w,
+            h,
+            o.n.max(1),
+            best.unwrap().report(),
+            rss_kb()
+        );
         if o.hash {
             // Hash the decoder output itself (before crop/resample/quantize can hide a ±1), so
             // decoders and builds can be compared across machines.
-            let g = img::decode::decode_gray_with(&f.read()?, o.webp, o.color).map_err(|e| format!("{}: {e}", f.name()))?;
+            let g =
+                img::decode::decode_gray_with(&f.read()?, o.webp, o.color).map_err(|e| format!("{}: {e}", f.name()))?;
             println!("  decoded {}x{} fnv1a={:016x}", g.w, g.h, fnv1a(&g.px));
         }
     }
@@ -531,8 +570,18 @@ fn cmd_show(o: &Opts) -> Result<(), String> {
     d.show_centered(&g);
     t.lap("blit", &mut lap);
     let r = d.refresh(0, 0, 0, 0, wfm_by_name(&o.wfm).unwrap(), o.flash, o.hw_dither)?;
-    println!("{}  | {} flash={} submit={:.1}ms complete={:.1}ms  page={}x{} dark={}‰ peakRSS={}KB",
-        t.report(), o.wfm, o.flash, r.submit_ms, r.complete_ms, g.w, g.h, pipeline::dark_permille(&g), rss_kb());
+    println!(
+        "{}  | {} flash={} submit={:.1}ms complete={:.1}ms  page={}x{} dark={}‰ peakRSS={}KB",
+        t.report(),
+        o.wfm,
+        o.flash,
+        r.submit_ms,
+        r.complete_ms,
+        g.w,
+        g.h,
+        pipeline::dark_permille(&g),
+        rss_kb()
+    );
     if o.hold > 0.0 {
         std::thread::sleep(Duration::from_secs_f64(o.hold));
     }
@@ -552,7 +601,7 @@ fn cmd_sweep(o: &Opts) -> Result<(), String> {
     for (area, x, y, rw, rh) in regions {
         for (i, m) in modes.iter().chain(["GC16"].iter()).enumerate() {
             let flash = i == modes.len(); // last pass: GC16 with flash
-            // Start every pass from white so each mode does the same white→page transition.
+                                          // Start every pass from white so each mode does the same white→page transition.
             d.fill(0xFF);
             d.refresh(0, 0, 0, 0, wfm_by_name("GC16").unwrap(), true, false)?;
             d.show_centered(&g);
@@ -594,8 +643,10 @@ fn map_touch(t: &TouchDevice, d: &Display, ev: &hal::input::Touch) -> (usize, us
 fn cmd_touch(o: &Opts) -> Result<(), String> {
     let mut d = Display::open(false)?;
     let mut t = open_touch(o)?;
-    println!("touch {} '{}' x={}..{} y={}..{} grab={} monotonic_ts={} — tap around for {}s (corners help verify mapping)",
-        t.path, t.name, t.abs_x.minimum, t.abs_x.maximum, t.abs_y.minimum, t.abs_y.maximum, o.grab, t.mono_ts, o.secs);
+    println!(
+        "touch {} '{}' x={}..{} y={}..{} grab={} monotonic_ts={} — tap around for {}s (corners help verify mapping)",
+        t.path, t.name, t.abs_x.minimum, t.abs_x.maximum, t.abs_y.minimum, t.abs_y.maximum, o.grab, t.mono_ts, o.secs
+    );
     d.fill(0xFF);
     d.refresh(0, 0, 0, 0, wfm_by_name("GC16").unwrap(), true, false)?;
     let end = Instant::now() + Duration::from_secs(o.secs);
@@ -610,8 +661,15 @@ fn cmd_touch(o: &Opts) -> Result<(), String> {
             let (rx, ry) = (mx.saturating_sub(s / 2).min(d.w() - s), my.saturating_sub(s / 2).min(d.h() - s));
             d.fill_rect(rx, ry, s, s, 0x00);
             let r = d.refresh(rx, ry, s, s, wfm_by_name("DU").unwrap(), false, false)?;
-            let lat = if t.mono_ts { format!("{:.1}ms", now_monotonic().saturating_sub(ev.ts).as_secs_f64() * 1000.0) } else { "n/a".into() };
-            println!("Down raw=({},{}) view=({mx},{my}) refresh={:.1}ms touch→complete={lat}", ev.x, ev.y, r.complete_ms);
+            let lat = if t.mono_ts {
+                format!("{:.1}ms", now_monotonic().saturating_sub(ev.ts).as_secs_f64() * 1000.0)
+            } else {
+                "n/a".into()
+            };
+            println!(
+                "Down raw=({},{}) view=({mx},{my}) refresh={:.1}ms touch→complete={lat}",
+                ev.x, ev.y, r.complete_ms
+            );
         }
     }
     Ok(())
@@ -769,7 +827,18 @@ impl<'a> Reader<'a> {
                 _ => None,
             }
         };
-        Reader { o, w, h, wfm: wfm_by_name(&o.wfm).unwrap(), cache: HashMap::new(), jobs: Vec::new(), warm, since_flash: u32::MAX, prev_dark: 0, heading: true }
+        Reader {
+            o,
+            w,
+            h,
+            wfm: wfm_by_name(&o.wfm).unwrap(),
+            cache: HashMap::new(),
+            jobs: Vec::new(),
+            warm,
+            since_flash: u32::MAX,
+            prev_dark: 0,
+            heading: true,
+        }
     }
 
     /// Files worth keeping around `i`: one behind and two ahead in the direction of travel (the
@@ -883,7 +952,8 @@ impl<'a> Reader<'a> {
         let flash = force_flash
             || self.since_flash.saturating_add(1) >= o.flash_every
             || (self.prev_dark > 200 && dark + 150 < self.prev_dark);
-        let refresh_ms = d.present(g, if flash { wfm_by_name("GC16").unwrap() } else { self.wfm }, flash, o.hw_dither)?;
+        let refresh_ms =
+            d.present(g, if flash { wfm_by_name("GC16").unwrap() } else { self.wfm }, flash, o.hw_dither)?;
         self.since_flash = if flash { 0 } else { self.since_flash.saturating_add(1) };
         self.prev_dark = dark;
         let part = if pages.len() > 1 { format!(".{}", p.1 + 1) } else { String::new() };
@@ -967,8 +1037,19 @@ fn cmd_flip(o: &Opts) -> Result<(), String> {
     let mut t = open_touch(o)?;
     // Only on the Kindle by default: never drop state files into a host's /mnt/us.
     let bm = Bookmark::new(o, Path::new("/mnt/us/kpw6").is_dir().then_some(DEFAULT_STATE));
-    let title = o.files.iter().map(|f| Path::new(f).file_name().map_or(f.clone(), |n| n.to_string_lossy().into_owned())).collect::<Vec<_>>().join(", ");
-    flip_loop(&mut d, &mut t, o, &bm, &ReadCtx { stop_at_end: false, title: &title, chapters: &[], current: 0, busy: &|| false, flip_dir: false })?;
+    let title = o
+        .files
+        .iter()
+        .map(|f| Path::new(f).file_name().map_or(f.clone(), |n| n.to_string_lossy().into_owned()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    flip_loop(
+        &mut d,
+        &mut t,
+        o,
+        &bm,
+        &ReadCtx { stop_at_end: false, title: &title, chapters: &[], current: 0, busy: &|| false, flip_dir: false },
+    )?;
     Ok(())
 }
 
@@ -1074,7 +1155,12 @@ fn flip_loop(d: &mut Display, t: &mut TouchDevice, o: &Opts, bm: &Bookmark, ctx:
                     let t1 = Instant::now();
                     let g = z.render(w, h, o);
                     let ms = r.present_zoom(d, &g, false)?;
-                    println!("zoom pan to {:.0},{:.0} ({:.0} ms + refresh {ms:.0} ms)", z.cx, z.cy, t1.elapsed().as_secs_f64() * 1000.0 - ms);
+                    println!(
+                        "zoom pan to {:.0},{:.0} ({:.0} ms + refresh {ms:.0} ms)",
+                        z.cx,
+                        z.cy,
+                        t1.elapsed().as_secs_f64() * 1000.0 - ms
+                    );
                 } else {
                     zoom = None;
                     println!("zoom off");
@@ -1094,7 +1180,14 @@ fn flip_loop(d: &mut Display, t: &mut TouchDevice, o: &Opts, bm: &Bookmark, ctx:
                     Ok(mut z) => {
                         let g = z.render(w, h, o);
                         let ms = r.present_zoom(d, &g, true)?;
-                        println!("zoom {}.{} at {:.0},{:.0} ({:.0} ms + refresh {ms:.0} ms)", z.file + 1, z.part + 1, z.cx, z.cy, t1.elapsed().as_secs_f64() * 1000.0 - ms);
+                        println!(
+                            "zoom {}.{} at {:.0},{:.0} ({:.0} ms + refresh {ms:.0} ms)",
+                            z.file + 1,
+                            z.part + 1,
+                            z.cx,
+                            z.cy,
+                            t1.elapsed().as_secs_f64() * 1000.0 - ms
+                        );
                         zoom = Some(z);
                     }
                     Err(e) => println!("zoom: {e}"),
@@ -1160,7 +1253,11 @@ fn flip_loop(d: &mut Display, t: &mut TouchDevice, o: &Opts, bm: &Bookmark, ctx:
                 (right != o.ltr, right == o.ltr)
             } else {
                 let (left, right) = (mx < w * 2 / 5, mx > w * 3 / 5);
-                if o.ltr { (right, left) } else { (left, right) }
+                if o.ltr {
+                    (right, left)
+                } else {
+                    (left, right)
+                }
             };
             if !(fwd || back) {
                 continue;
@@ -1211,7 +1308,9 @@ fn flip_loop(d: &mut Display, t: &mut TouchDevice, o: &Opts, bm: &Bookmark, ctx:
 pub(crate) fn wifi_hint(e: &str, wlan: Option<&str>) -> Option<&'static str> {
     let network = e.contains("网络错误") || e.contains("图片下载失败");
     match wlan.map(str::trim) {
-        Some(s) if network && s != "up" => Some("Wi-Fi 没有连上：在 Kindle 的设置里打开 Wi-Fi（飞行模式要关）；已下载的漫画不用网络也能读。"),
+        Some(s) if network && s != "up" => {
+            Some("Wi-Fi 没有连上：在 Kindle 的设置里打开 Wi-Fi（飞行模式要关）；已下载的漫画不用网络也能读。")
+        }
         _ => None,
     }
 }
@@ -1419,7 +1518,17 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("p.png");
         let (pw, ph) = (600, 800);
-        let px = (0..pw * ph).map(|i| if i / pw >= 700 { 128 } else if i % pw < 300 { 0 } else { 255 }).collect();
+        let px = (0..pw * ph)
+            .map(|i| {
+                if i / pw >= 700 {
+                    128
+                } else if i % pw < 300 {
+                    0
+                } else {
+                    255
+                }
+            })
+            .collect();
         ui::write_png(&Gray { w: pw, h: ph, px }, path.to_str().unwrap()).unwrap();
         let mut o = parse(&[path.to_str().unwrap().to_string(), "--no-crop".into()]).unwrap();
         o.levels = false;

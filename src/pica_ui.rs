@@ -14,15 +14,15 @@ use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use crate::book::{self, Fetch, Remote};
+use crate::calib;
 use crate::hal::display::{wfm_by_name, Display};
 use crate::hal::input::{Phase, TouchDevice};
 use crate::img::decode::{decode_gray_with, WebpDecoder};
 use crate::img::pipeline::{self, Filter, Gray};
 use crate::pica::{self, Client, Comic, Ep, Listing};
 use crate::pica_cli::{self, DlStatus, Download, Images};
-use crate::settings::{self, Settings, ITEMS};
-use crate::calib;
 use crate::pinyin;
+use crate::settings::{self, Settings, ITEMS};
 use crate::shelf;
 use crate::ui::{self, Fonts, Rect, BLACK, GRAY, LIGHT, WHITE};
 use crate::{Opts, Outcome};
@@ -248,7 +248,11 @@ enum View {
     Login(LoginView),
     List(ListView),
     /// The categories; with `block`, the ones to hide from the lists (tap to hide or show).
-    Cats { names: Vec<String>, screen: usize, block: bool },
+    Cats {
+        names: Vec<String>,
+        screen: usize,
+        block: bool,
+    },
     Comic(ComicView),
     Comments(CommentsView),
     Settings,
@@ -274,7 +278,10 @@ fn rank_title(tt: &str) -> &'static str {
 /// Leave out the comics of hidden categories where the server chose them (see `fetch_list`);
 /// returns how many went (the listing's total goes down as much).
 fn hide_blocked(blocked: &BTreeSet<String>, src: &Source, l: &mut Listing) -> usize {
-    let browse = matches!(src, Source::All | Source::Rank(_) | Source::Cat(_) | Source::By(..) | Source::Search(_) | Source::Random);
+    let browse = matches!(
+        src,
+        Source::All | Source::Rank(_) | Source::Cat(_) | Source::By(..) | Source::Search(_) | Source::Random
+    );
     if !browse || blocked.is_empty() {
         return 0;
     }
@@ -326,7 +333,8 @@ fn row_meta(c: &Comic, read: Option<u64>, seen: Option<u64>) -> String {
 
 /// The header's "name  Lv.N", from the server's profile.
 fn user_line(u: &serde_json::Value) -> String {
-    let g = |k: &str| u.get(k).map(|v| v.as_str().map(String::from).unwrap_or_else(|| v.to_string())).unwrap_or_default();
+    let g =
+        |k: &str| u.get(k).map(|v| v.as_str().map(String::from).unwrap_or_else(|| v.to_string())).unwrap_or_default();
     format!("{}  Lv.{}", g("name"), g("level"))
 }
 
@@ -422,7 +430,10 @@ impl ReaderDownloads {
             if !st.finished {
                 return true;
             }
-            println!("download {} {}/{} chapters, {} failed, {} pages, done", d.id, st.eps_done, st.eps_total, st.eps_failed, st.pages);
+            println!(
+                "download {} {}/{} chapters, {} failed, {} pages, done",
+                d.id, st.eps_done, st.eps_total, st.eps_failed, st.pages
+            );
             self.ended.borrow_mut().push((d.id.clone(), st.clone()));
             *dl = None;
             if st.low_space {
@@ -475,7 +486,12 @@ fn copy_rect(src: &Gray, dst: &mut Gray, r: Rect) {
 }
 
 fn push_rect(d: &mut Display, canvas: &Gray, r: Rect, wfm: &str, flash: bool) -> Result<(), String> {
-    let r = Rect::new(r.x.min(canvas.w), r.y.min(canvas.h), r.w.min(canvas.w - r.x.min(canvas.w)), r.h.min(canvas.h - r.y.min(canvas.h)));
+    let r = Rect::new(
+        r.x.min(canvas.w),
+        r.y.min(canvas.h),
+        r.w.min(canvas.w - r.x.min(canvas.w)),
+        r.h.min(canvas.h - r.y.min(canvas.h)),
+    );
     if r.w == 0 || r.h == 0 || canvas.w < 2 || canvas.h < 2 {
         return Ok(());
     }
@@ -485,7 +501,8 @@ fn push_rect(d: &mut Display, canvas: &Gray, r: Rect, wfm: &str, flash: bool) ->
     let r = Rect::new(x, y, w, h);
     let mut sub = Gray::new(r.w, r.h, WHITE);
     for y in 0..r.h {
-        sub.px[y * r.w..(y + 1) * r.w].copy_from_slice(&canvas.px[(r.y + y) * canvas.w + r.x..(r.y + y) * canvas.w + r.x + r.w]);
+        sub.px[y * r.w..(y + 1) * r.w]
+            .copy_from_slice(&canvas.px[(r.y + y) * canvas.w + r.x..(r.y + y) * canvas.w + r.x + r.w]);
     }
     d.blit(&sub, r.x, r.y);
     d.refresh(r.x, r.y, r.w, r.h, wfm_by_name(wfm).unwrap(), flash, false).map(|_| ())
@@ -513,7 +530,18 @@ impl Covers {
 
     fn new(dir: PathBuf, fetch: Arc<dyn Fetch>) -> Self {
         let (tx, rx) = mpsc::channel();
-        Covers { dir, fetch, mem: HashMap::new(), order: VecDeque::new(), queue: VecDeque::new(), pending: HashSet::new(), failed: HashSet::new(), running: 0, tx, rx }
+        Covers {
+            dir,
+            fetch,
+            mem: HashMap::new(),
+            order: VecDeque::new(),
+            queue: VecDeque::new(),
+            pending: HashSet::new(),
+            failed: HashSet::new(),
+            running: 0,
+            tx,
+            rx,
+        }
     }
 
     fn want(&mut self, id: &str, url: &str) {
@@ -535,12 +563,17 @@ impl Covers {
             let tx = self.tx.clone();
             std::thread::spawn(move || {
                 let bytes = match &local {
-                    Some(p) => book::open(std::slice::from_ref(p)).and_then(|pages| pages.first().ok_or("没有图片".to_string())?.read()),
+                    Some(p) => book::open(std::slice::from_ref(p))
+                        .and_then(|pages| pages.first().ok_or("没有图片".to_string())?.read()),
                     None => r.read(),
                 };
                 let g = bytes.and_then(|b| decode_gray_with(&b, WebpDecoder::Libwebp, true)).map(|g| {
                     let (w, h) = pipeline::fit(g.w, g.h, 400, 540);
-                    if w < g.w { pipeline::resample_rect(&g, pipeline::Rect { x: 0, y: 0, w: g.w, h: g.h }, w, h, Filter::Tent) } else { g }
+                    if w < g.w {
+                        pipeline::resample_rect(&g, pipeline::Rect { x: 0, y: 0, w: g.w, h: g.h }, w, h, Filter::Tent)
+                    } else {
+                        g
+                    }
                 });
                 if let Err(e) = &g {
                     elog!("{}: {e}", r.name);
@@ -681,8 +714,18 @@ impl App {
             slots: Vec::new(),
             user: (!api.logged_in()).then(|| "未登录".to_string()),
             punched: None,
-            shelf_sort: if std::fs::read_to_string(dir.join("shelf-sort.txt")).is_ok_and(|s| s.trim() == "recent") { "recent" } else { "name" },
-            blocked: std::fs::read_to_string(dir.join("blocked.txt")).unwrap_or_default().lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect(),
+            shelf_sort: if std::fs::read_to_string(dir.join("shelf-sort.txt")).is_ok_and(|s| s.trim() == "recent") {
+                "recent"
+            } else {
+                "name"
+            },
+            blocked: std::fs::read_to_string(dir.join("blocked.txt"))
+                .unwrap_or_default()
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(String::from)
+                .collect(),
             api,
             covers: Covers::new(dir.join("cache").join("covers"), fetch.clone()),
             fetch,
@@ -934,7 +977,8 @@ impl App {
         let bw = w - 2 * PAD;
         let mut y = HEAD + 40;
         if !self.api.logged_in() || self.user.as_deref() == Some("登录已过期") {
-            let hint = if self.api.logged_in() { "登录已过期：再登录一次就好。" } else { "还没有登录。" };
+            let hint =
+                if self.api.logged_in() { "登录已过期：再登录一次就好。" } else { "还没有登录。" };
             self.text(PAD, y + 30, T_BTN, BLACK, hint, bw - 300);
             self.button(Rect::new(w - PAD - 260, y, 260, 120), "登录", T_BTN, Some(Act::Login), true);
             y += 120 + 30;
@@ -953,8 +997,20 @@ impl App {
             };
             println!("home {label}");
             self.text(tx, r.y + 28, T_BTN, WHITE, &label, r.x + r.w - tx - 20);
-            let folder = if Some(dir.as_path()) == std::fs::canonicalize(shelf::root()).ok().as_deref() { String::new() } else { dir.file_name().map(|f| f.to_string_lossy() + " / ").unwrap_or_default().into_owned() };
-            self.para(tx, r.y + 28 + self.line_h(T_BTN) + 6, T_META, LIGHT, &format!("{folder}{}", b.name), r.x + r.w - tx - 20, 2);
+            let folder = if Some(dir.as_path()) == std::fs::canonicalize(shelf::root()).ok().as_deref() {
+                String::new()
+            } else {
+                dir.file_name().map(|f| f.to_string_lossy() + " / ").unwrap_or_default().into_owned()
+            };
+            self.para(
+                tx,
+                r.y + 28 + self.line_h(T_BTN) + 6,
+                T_META,
+                LIGHT,
+                &format!("{folder}{}", b.name),
+                r.x + r.w - tx - 20,
+                2,
+            );
             self.hits.push((r, Act::Continue));
             y += 200 + 40;
         } else if let Some((c, order)) = self.recent().into_iter().next().map(|c| {
@@ -979,29 +1035,49 @@ impl App {
             println!("updates on home: {news}");
         }
         let upd = if news > 0 { format!("追更 · {news}") } else { "追更".to_string() };
-        for (i, (label, act)) in [("我的收藏", Act::Fav), (upd.as_str(), Act::Updates), ("搜索", Act::Search)].into_iter().enumerate() {
+        for (i, (label, act)) in
+            [("我的收藏", Act::Fav), (upd.as_str(), Act::Updates), ("搜索", Act::Search)].into_iter().enumerate()
+        {
             self.button(Rect::new(PAD + i * (third + 30), y, third, 150), label, T_BTN, Some(act), false);
         }
         y += 150 + 40;
         self.text(PAD, y, T_META, GRAY, "排行榜", bw);
         y += self.line_h(T_META) + 12;
         let quarter = (bw - 3 * 30) / 4;
-        for (i, (label, act)) in [("24 小时", Act::Rank("H24")), ("7 天", Act::Rank("D7")), ("30 天", Act::Rank("D30")), ("骑士榜", Act::Knights)].into_iter().enumerate() {
+        for (i, (label, act)) in [
+            ("24 小时", Act::Rank("H24")),
+            ("7 天", Act::Rank("D7")),
+            ("30 天", Act::Rank("D30")),
+            ("骑士榜", Act::Knights),
+        ]
+        .into_iter()
+        .enumerate()
+        {
             self.button(Rect::new(PAD + i * (quarter + 30), y, quarter, 150), label, T_BTN, Some(act), false);
         }
         y += 150 + 40;
-        for (i, (label, act)) in [("最新", Act::All), ("分类", Act::Cats), ("最近阅读", Act::Recent)].into_iter().enumerate() {
+        for (i, (label, act)) in
+            [("最新", Act::All), ("分类", Act::Cats), ("最近阅读", Act::Recent)].into_iter().enumerate()
+        {
             self.button(Rect::new(PAD + i * (third + 30), y, third, 150), label, T_BTN, Some(act), false);
         }
         y += 150 + 40;
-        for (i, (label, act)) in [("本地漫画", Act::Shelf), ("已下载", Act::Cached), ("设置", Act::Settings)].into_iter().enumerate() {
+        for (i, (label, act)) in
+            [("本地漫画", Act::Shelf), ("已下载", Act::Cached), ("设置", Act::Settings)].into_iter().enumerate()
+        {
             self.button(Rect::new(PAD + i * (third + 30), y, third, 150), label, T_BTN, Some(act), false);
         }
         // Bottom: how to read, and the way out.
         let fy = h - FOOT;
         ui::fill(&mut self.canvas, Rect::new(0, fy, w, 3), BLACK);
         let armed = self.armed == Some(Act::Quit);
-        self.button(Rect::new(PAD, fy + 25, 300, FOOT - 50), if armed { "再点退出" } else { "退出" }, T_BTN, Some(Act::Quit), armed);
+        self.button(
+            Rect::new(PAD, fy + 25, 300, FOOT - 50),
+            if armed { "再点退出" } else { "退出" },
+            T_BTN,
+            Some(Act::Quit),
+            armed,
+        );
         let hint_w = w - PAD * 2 - 340;
         let waiting = if armed { self.dl_queue.len() + self.dl.is_some() as usize } else { 0 };
         let stop = format!("正在下载（{waiting} 本）：退出就先停下，下次打开时接着下。");
@@ -1009,7 +1085,12 @@ impl App {
         let going = self.dl.as_ref().map(|d| {
             let st = d.status();
             let q = self.dl_queue.len();
-            format!("正在后台下载：{}/{} 话{}。", st.eps_done + st.eps_failed, st.eps_total, if q > 0 { format!("，还有 {q} 本排队") } else { String::new() })
+            format!(
+                "正在后台下载：{}/{} 话{}。",
+                st.eps_done + st.eps_failed,
+                st.eps_total,
+                if q > 0 { format!("，还有 {q} 本排队") } else { String::new() }
+            )
         });
         let hint = match (&going, armed) {
             (_, true) => stop.as_str(),
@@ -1064,7 +1145,11 @@ impl App {
         let r = Rect::new(PAD, y, w - 2 * PAD, rh);
         let ty = r.y + (rh - self.line_h(T_BTN)) / 2 + 4;
         self.text(r.x + 8, ty, T_BTN, BLACK, "屏蔽分类", 330);
-        let v = if self.blocked.is_empty() { "无".to_string() } else { self.blocked.iter().cloned().collect::<Vec<_>>().join("、") };
+        let v = if self.blocked.is_empty() {
+            "无".to_string()
+        } else {
+            self.blocked.iter().cloned().collect::<Vec<_>>().join("、")
+        };
         let vw = self.fonts.width(T_BTN, &v).min(r.w - 360);
         self.text(r.x + r.w - 8 - vw, ty, T_BTN, GRAY, &v, vw);
         ui::fill(&mut self.canvas, Rect::new(r.x, r.y + rh - 2, r.w, 2), LIGHT);
@@ -1098,7 +1183,15 @@ impl App {
         ui::fill(&mut self.canvas, Rect::new(0, fy, w, 3), BLACK);
         let bw = 300;
         self.button(Rect::new(w - PAD - bw, fy + 25, bw, FOOT - 50), "灰阶测试页", T_META, Some(Act::Calib), false);
-        self.para(PAD, fy + 24, T_META, GRAY, "点一行换到下一个选项，马上保存；画质从下一次打开漫画起生效。", w - 3 * PAD - bw, 2);
+        self.para(
+            PAD,
+            fy + 24,
+            T_META,
+            GRAY,
+            "点一行换到下一个选项，马上保存；画质从下一次打开漫画起生效。",
+            w - 3 * PAD - bw,
+            2,
+        );
     }
 
     fn search_input_rect(&self) -> Rect {
@@ -1148,7 +1241,12 @@ impl App {
             chars("qwertyuiop"),
             chars("asdfghjkl"),
             z,
-            vec![("拼音".into(), Act::ToggleCn, 4), ("清空".into(), Act::ClearText, 4), ("空格".into(), Act::Key(' '), 6), ("搜索".into(), Act::DoSearch, 6)],
+            vec![
+                ("拼音".into(), Act::ToggleCn, 4),
+                ("清空".into(), Act::ClearText, 4),
+                ("空格".into(), Act::Key(' '), 6),
+                ("搜索".into(), Act::DoSearch, 6),
+            ],
         ]
     }
 
@@ -1175,7 +1273,9 @@ impl App {
     /// may hold; every printable ASCII character is on one of the two.
     fn login_keyboard(v: &LoginView) -> Vec<Vec<(String, Act, usize)>> {
         let chars = |s: &str| {
-            s.chars().map(|c| (if v.shift { c.to_ascii_uppercase() } else { c }.to_string(), Act::Key(c), 2)).collect::<Vec<_>>()
+            s.chars()
+                .map(|c| (if v.shift { c.to_ascii_uppercase() } else { c }.to_string(), Act::Key(c), 2))
+                .collect::<Vec<_>>()
         };
         let (r2, r3, mut r4) = if v.sym {
             (chars("!#$%^&*()="), chars("+[]{}\\|;:'"), chars("\",/<>?~`"))
@@ -1263,7 +1363,11 @@ impl App {
         ui::frame(&mut self.canvas, ir, 3, BLACK);
         let ty = ir.y + (ir.h - self.line_h(T_TITLE)) / 2 + 4;
         if v.text.is_empty() && v.py.is_empty() {
-            let hint = if v.cn { "打拼音选字，或者点下面的词" } else { "输入字母或数字，或者点下面的词" };
+            let hint = if v.cn {
+                "打拼音选字，或者点下面的词"
+            } else {
+                "输入字母或数字，或者点下面的词"
+            };
             self.text(ir.x + 24, ty, T_META, LIGHT, hint, ir.w - 48);
         } else {
             // The end of a long text stays visible, then the pinyin being typed (underlined), then
@@ -1290,7 +1394,11 @@ impl App {
             let cands = pinyin::candidates(&v.py);
             let pages = self.cand_pages(&cands);
             if cands.is_empty() {
-                let hint = if v.py.is_empty() { "拼音候选会在这里出现；“拼音”键切换到英文" } else { "没有这个拼音" };
+                let hint = if v.py.is_empty() {
+                    "拼音候选会在这里出现；“拼音”键切换到英文"
+                } else {
+                    "没有这个拼音"
+                };
                 self.text(cr.x + 8, cr.y + (cr.h - self.line_h(T_META)) / 2, T_META, LIGHT, hint, cr.w - 16);
             } else {
                 let page = v.cand_page.min(pages.len() - 1);
@@ -1307,7 +1415,13 @@ impl App {
                     x += cw;
                 }
                 if page + 1 < pages.len() {
-                    self.button(Rect::new(cr.x + cr.w - arrow + 10, cr.y, arrow - 10, cr.h), "›", T_BTN, Some(Act::CandPage(true)), false);
+                    self.button(
+                        Rect::new(cr.x + cr.w - arrow + 10, cr.y, arrow - 10, cr.h),
+                        "›",
+                        T_BTN,
+                        Some(Act::CandPage(true)),
+                        false,
+                    );
                 }
             }
             ui::fill(&mut self.canvas, Rect::new(cr.x, cr.y + cr.h + 6, cr.w, 2), LIGHT);
@@ -1325,7 +1439,8 @@ impl App {
             }
             self.text(PAD, y, T_META, GRAY, label, w - 2 * PAD);
             y += self.line_h(T_META) + 8;
-            let items: Vec<(String, Option<Act>)> = words.iter().map(|k| (k.clone(), Some(Act::SearchWord(k.clone())))).collect();
+            let items: Vec<(String, Option<Act>)> =
+                words.iter().map(|k| (k.clone(), Some(Act::SearchWord(k.clone())))).collect();
             // At most two rows of recent words; the hot ones get the rest.
             let max_y = if label == "热门" { kb_y - 20 } else { (y + 2 * 84).min(kb_y - 20) };
             y = self.chips(PAD, y, w - 2 * PAD, max_y, &items) + 36;
@@ -1333,7 +1448,13 @@ impl App {
     }
 
     fn search_history(&self) -> Vec<String> {
-        std::fs::read_to_string(self.dir.join("search.txt")).unwrap_or_default().lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect()
+        std::fs::read_to_string(self.dir.join("search.txt"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(String::from)
+            .collect()
     }
 
     /// Search for `kw` (remembered first, newest on top, 12 kept).
@@ -1430,10 +1551,17 @@ impl App {
     fn render_list(&mut self, l: &ListView) {
         let w = self.w();
         // Comics read before (not the shelf's books or the cache's list, which say more).
-        let read = if matches!(l.src, Source::Shelf(_) | Source::Cached) { HashMap::new() } else { pica_cli::last_eps(&self.dir) };
+        let read = if matches!(l.src, Source::Shelf(_) | Source::Cached) {
+            HashMap::new()
+        } else {
+            pica_cli::last_eps(&self.dir)
+        };
         // How many chapters each comic had when it was last read (from 最近阅读): more now is new.
-        let seen: HashMap<String, u64> =
-            if matches!(l.src, Source::Shelf(_) | Source::Cached | Source::Recent) { HashMap::new() } else { self.recent().into_iter().map(|c| (c.id, c.eps)).collect() };
+        let seen: HashMap<String, u64> = if matches!(l.src, Source::Shelf(_) | Source::Cached | Source::Recent) {
+            HashMap::new()
+        } else {
+            self.recent().into_iter().map(|c| (c.id, c.eps)).collect()
+        };
         // A list the server can order: the order on the right, tap for the next one.
         let order = Self::sorts(&l.src).iter().find(|s| s.0 == l.sort);
         let right = match order {
@@ -1458,7 +1586,16 @@ impl App {
         };
         self.header(&l.title, Some("返回"), &right);
         if order.is_some() || clear || random || fetch_new {
-            self.header_chip(&right, if clear { Act::ClearRecent } else if fetch_new { Act::DownloadUpdates } else { Act::Sort });
+            self.header_chip(
+                &right,
+                if clear {
+                    Act::ClearRecent
+                } else if fetch_new {
+                    Act::DownloadUpdates
+                } else {
+                    Act::Sort
+                },
+            );
         }
         let n = self.rows_per_screen();
         let screens = l.total.max(l.items.len()).div_ceil(n);
@@ -1506,7 +1643,15 @@ impl App {
             } else if matches!(l.src, Source::Updates) {
                 self.para(PAD, HEAD + 60, T_META, GRAY, "收藏里读过的漫画都没有新的话。\n\n这里只看读过的：比上次读的时候多出来几话就列在这里（多的在前），点开接着读。", w - 2 * PAD, 8);
             } else if matches!(l.src, Source::Cached) {
-                self.para(PAD, HEAD + 60, T_META, GRAY, "还没有缓存。\n\n读过的页面和“下载全部”下好的漫画会出现在这里，可以看每本占多大，不要的删掉。", w - 2 * PAD, 8);
+                self.para(
+                    PAD,
+                    HEAD + 60,
+                    T_META,
+                    GRAY,
+                    "还没有缓存。\n\n读过的页面和“下载全部”下好的漫画会出现在这里，可以看每本占多大，不要的删掉。",
+                    w - 2 * PAD,
+                    8,
+                );
             } else {
                 self.centered(Rect::new(0, HEAD, w, h - HEAD - FOOT), T_BTN, GRAY, "这里还没有漫画");
             }
@@ -1524,7 +1669,9 @@ impl App {
             names.iter().map(|n| (n.as_str(), Act::Block(n.clone()), self.blocked.contains(n))).collect()
         } else {
             self.header("分类", Some("返回"), "");
-            std::iter::once(("随机本子", Act::Random, false)).chain(names.iter().map(|n| (n.as_str(), Act::Cat(n.clone()), false))).collect()
+            std::iter::once(("随机本子", Act::Random, false))
+                .chain(names.iter().map(|n| (n.as_str(), Act::Cat(n.clone()), false)))
+                .collect()
         };
         let screens = cells.len().div_ceil(per);
         for (k, (name, act, dark)) in cells.into_iter().skip(screen * per).take(per).enumerate() {
@@ -1581,7 +1728,17 @@ impl App {
                     m.push_str(" ›");
                 }
             }
-            let meta = format!("{}{}", if first { "原评论 · " } else if c.top { "置顶 · " } else { "" }, meta.join(" · "));
+            let meta = format!(
+                "{}{}",
+                if first {
+                    "原评论 · "
+                } else if c.top {
+                    "置顶 · "
+                } else {
+                    ""
+                },
+                meta.join(" · ")
+            );
             let top = y;
             self.text(PAD, y, T_META, GRAY, &meta, tw);
             y += mh + 8;
@@ -1596,7 +1753,11 @@ impl App {
                 self.hits.push((Rect::new(0, y0, w, y.min(bottom).saturating_sub(y0)), Act::Replies(i)));
             }
             // Under the comment replied to, a heavier line.
-            ui::fill(&mut self.canvas, Rect::new(PAD, y, tw, if first { 3 } else { 1 }), if first { BLACK } else { LIGHT });
+            ui::fill(
+                &mut self.canvas,
+                Rect::new(PAD, y, tw, if first { 3 } else { 1 }),
+                if first { BLACK } else { LIGHT },
+            );
             y += 22;
             i += 1;
         }
@@ -1629,7 +1790,13 @@ impl App {
     fn render_comic(&mut self, v: &ComicView) {
         let w = self.w();
         let c = &v.comic;
-        let right = if v.offline { "离线（用的是缓存）".to_string() } else if v.comments > 0 { format!("评论 {}", v.comments) } else { "评论".to_string() };
+        let right = if v.offline {
+            "离线（用的是缓存）".to_string()
+        } else if v.comments > 0 {
+            format!("评论 {}", v.comments)
+        } else {
+            "评论".to_string()
+        };
         self.header("详情", Some("返回"), &right);
         // Comments (online): a chip on the right of the header.
         if !v.offline {
@@ -1710,7 +1877,13 @@ impl App {
         let fav = if v.fav == Some(true) { "已收藏" } else { "收藏" };
         self.button(Rect::new(PAD + rw + 20, y, fw, 130), fav, T_BTN, (!v.offline).then_some(Act::ToggleFav), false);
         let like = if v.liked == Some(true) { "已喜欢" } else { "喜欢" };
-        self.button(Rect::new(PAD + rw + fw + 40, y, fw, 130), like, T_BTN, (!v.offline).then_some(Act::ToggleLike), false);
+        self.button(
+            Rect::new(PAD + rw + fw + 40, y, fw, 130),
+            like,
+            T_BTN,
+            (!v.offline).then_some(Act::ToggleLike),
+            false,
+        );
         let dr = Rect::new(w - PAD - dw, y, dw, 130);
         self.dl_rect = Some(dr);
         // All here and downloaded on purpose (read online in full, it is still 下载全部: a tap
@@ -1755,7 +1928,8 @@ impl App {
             .collect();
         y += self.line_h(T_META) + 16;
         let cw = (w - 2 * PAD - (EPS_COLS - 1) * 20) / EPS_COLS;
-        let eps: Box<dyn Iterator<Item = &Ep>> = if v.rev { Box::new(v.eps.iter().rev()) } else { Box::new(v.eps.iter()) };
+        let eps: Box<dyn Iterator<Item = &Ep>> =
+            if v.rev { Box::new(v.eps.iter().rev()) } else { Box::new(v.eps.iter()) };
         for (k, e) in eps.skip(v.screen * per).take(per).enumerate() {
             let r = Rect::new(PAD + (k % EPS_COLS) * (cw + 20), y + (k / EPS_COLS) * EPS_ROW, cw, EPS_ROW - 20);
             let dark = Some(e.order) == last;
@@ -1823,7 +1997,9 @@ impl App {
         };
         let dark = pipeline::dark_permille(&self.canvas);
         let big = new_screen || r.w * r.h * 3 >= full.w * full.h;
-        let flash = self.shown.is_none() || (big && (self.since_flash + 1 >= UI_FLASH_EVERY || (self.prev_dark > 200 && dark + 150 < self.prev_dark)));
+        let flash = self.shown.is_none()
+            || (big
+                && (self.since_flash + 1 >= UI_FLASH_EVERY || (self.prev_dark > 200 && dark + 150 < self.prev_dark)));
         if big {
             d.blit(&self.canvas, 0, 0);
             d.refresh(0, 0, 0, 0, wfm_by_name("GC16").unwrap(), flash, false)?;
@@ -1921,7 +2097,11 @@ impl App {
                 let wrong = e.contains("1004") || e.contains("invalid email or password");
                 if let Some(View::Login(v)) = self.stack.last_mut() {
                     v.on_pass = true;
-                    v.note = if wrong { "邮箱或密码不对，再输一次密码试试。".into() } else { format!("登录失败：{e}") };
+                    v.note = if wrong {
+                        "邮箱或密码不对，再输一次密码试试。".into()
+                    } else {
+                        format!("登录失败：{e}")
+                    };
                 }
                 return Ok(Flow::Redraw(false));
             }
@@ -2005,7 +2185,9 @@ impl App {
     /// "继续阅读 · 第 3 话 · 12/30 页": where comic `id` was left (its chapter `order`), with the
     /// page when it is known.
     fn continue_label(&self, id: &str, order: u64) -> String {
-        let at = crate::progress::Progress::new(Path::new(&self.state), &[format!("pica:{id}:{order}")]).load().map(|s| s.0 + 1);
+        let at = crate::progress::Progress::new(Path::new(&self.state), &[format!("pica:{id}:{order}")])
+            .load()
+            .map(|s| s.0 + 1);
         let pages = std::fs::read_to_string(self.dir.join("cache").join(id).join(order.to_string()).join("pages.tsv"))
             .map(|t| t.lines().skip(1).filter(|l| l.contains('\t')).count())
             .unwrap_or(0);
@@ -2121,7 +2303,8 @@ impl App {
     /// A list saved by `open_list`, and the header text that says it is (when it was saved).
     fn saved_list(path: &Path, title: &str) -> Option<(Listing, String)> {
         let comics = comics_from_tsv(&std::fs::read_to_string(path).ok()?);
-        let when = std::fs::metadata(path).and_then(|m| m.modified()).ok().map(crate::menu::day_time).unwrap_or_default();
+        let when =
+            std::fs::metadata(path).and_then(|m| m.modified()).ok().map(crate::menu::day_time).unwrap_or_default();
         println!("list {title} offline ({} comics, saved {when})", comics.len());
         let n = comics.len() as u64;
         Some((Listing { comics, page: 1, pages: 1, total: n }, format!("离线 · {when}")))
@@ -2136,7 +2319,10 @@ impl App {
         let (l, right) = match (self.fetch_list(&src, 1, sort).map(|g| g.0), saved) {
             (Ok(l), Some(path)) => {
                 let text: String = l.comics.iter().map(comic_tsv).collect();
-                if let Err(e) = std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string()).and_then(|_| pica_cli::save(&path, &text)) {
+                if let Err(e) = std::fs::create_dir_all(path.parent().unwrap())
+                    .map_err(|e| e.to_string())
+                    .and_then(|_| pica_cli::save(&path, &text))
+                {
                     elog!("save list: {e}");
                 }
                 (l, String::new())
@@ -2156,7 +2342,19 @@ impl App {
         let total = (l.total as usize).max(l.comics.len());
         // Offline, the order cannot change: no order chip.
         let sort = if right.is_empty() { sort } else { "" };
-        self.stack.push(View::List(ListView { title: title.into(), src, items: l.comics, total, server_page: l.page.max(1), server_pages: l.pages.max(1), screen: 0, local: Vec::new(), right, confirm: None, sort }));
+        self.stack.push(View::List(ListView {
+            title: title.into(),
+            src,
+            items: l.comics,
+            total,
+            server_page: l.page.max(1),
+            server_pages: l.pages.max(1),
+            screen: 0,
+            local: Vec::new(),
+            right,
+            confirm: None,
+            sort,
+        }));
         Ok(Flow::Redraw(true))
     }
 
@@ -2173,13 +2371,20 @@ impl App {
         }
         // Under test, the order (the e2e shelf is made-up books; a reader's own stay out of logs).
         if std::env::var_os("KPW6_TAP_FIFO").is_some() {
-            println!("shelf {}: {}", self.shelf_sort, local.iter().map(|i| i.name.as_str()).collect::<Vec<_>>().join(" | "));
+            println!(
+                "shelf {}: {}",
+                self.shelf_sort,
+                local.iter().map(|i| i.name.as_str()).collect::<Vec<_>>().join(" | ")
+            );
         }
         let items: Vec<Comic> = local
             .iter()
             .map(|it| {
                 let (meta, thumb) = match it.kind {
-                    shelf::Kind::Folder(n) => (format!("文件夹 · {n} 本"), shelf::first_book(&it.path).map(|p| format!("local:{}", p.display())).unwrap_or_default()),
+                    shelf::Kind::Folder(n) => (
+                        format!("文件夹 · {n} 本"),
+                        shelf::first_book(&it.path).map(|p| format!("local:{}", p.display())).unwrap_or_default(),
+                    ),
                     shelf::Kind::Book(0) => ("打不开（没有图片，或者不是 ZIP）".to_string(), String::new()),
                     shelf::Kind::Book(n) => {
                         let what = if it.path.is_dir() {
@@ -2193,17 +2398,39 @@ impl App {
                         (format!("{what} · {n} 页{at}"), format!("local:{}", it.arg()))
                     }
                 };
-                Comic { id: format!("local:{}", it.arg()), title: it.name.clone(), author: meta, thumb, ..Comic::default() }
+                Comic {
+                    id: format!("local:{}", it.arg()),
+                    title: it.name.clone(),
+                    author: meta,
+                    thumb,
+                    ..Comic::default()
+                }
             })
             .collect();
         let total = items.len();
-        Ok(ListView { title: title.into(), src: Source::Shelf(dir.to_path_buf()), items, total, server_page: 1, server_pages: 1, screen: 0, local, right: String::new(), confirm: None, sort: self.shelf_sort })
+        Ok(ListView {
+            title: title.into(),
+            src: Source::Shelf(dir.to_path_buf()),
+            items,
+            total,
+            server_page: 1,
+            server_pages: 1,
+            screen: 0,
+            local,
+            right: String::new(),
+            confirm: None,
+            sort: self.shelf_sort,
+        })
     }
 
     /// 已下载, on top, read again (a comic deleted or downloaded): the same screen of it, and a
     /// 确认删除 still on the comic it was on.
     fn refresh_cached(&mut self) {
-        let Some(View::List(old)) = self.stack.last().filter(|v| matches!(v, View::List(l) if matches!(l.src, Source::Cached))) else { return };
+        let Some(View::List(old)) =
+            self.stack.last().filter(|v| matches!(v, View::List(l) if matches!(l.src, Source::Cached)))
+        else {
+            return;
+        };
         let sure = old.confirm.and_then(|i| old.items.get(i)).map(|c| c.id.clone());
         let screen = old.screen;
         let mut v = self.cached_view();
@@ -2217,7 +2444,8 @@ impl App {
     fn cached_view(&self) -> ListView {
         let all = pica_cli::cached(&self.dir);
         let total: u64 = all.iter().map(|c| c.bytes).sum();
-        let free = pica_cli::free_bytes(&self.dir).map(|f| format!(" · 剩 {}", pica_cli::human_bytes(f))).unwrap_or_default();
+        let free =
+            pica_cli::free_bytes(&self.dir).map(|f| format!(" · 剩 {}", pica_cli::human_bytes(f))).unwrap_or_default();
         let items: Vec<Comic> = all
             .into_iter()
             .map(|c| {
@@ -2235,7 +2463,19 @@ impl App {
             })
             .collect();
         let right = format!("共 {}{free}", pica_cli::human_bytes(total));
-        ListView { title: "已下载".into(), src: Source::Cached, total: items.len(), items, server_page: 1, server_pages: 1, screen: 0, local: Vec::new(), right, confirm: None, sort: "" }
+        ListView {
+            title: "已下载".into(),
+            src: Source::Cached,
+            total: items.len(),
+            items,
+            server_page: 1,
+            server_pages: 1,
+            screen: 0,
+            local: Vec::new(),
+            right,
+            confirm: None,
+            sort: "",
+        }
     }
 
     fn open_shelf(&mut self, dir: &Path, title: &str) -> Result<Flow, String> {
@@ -2253,7 +2493,9 @@ impl App {
         // By name, even when the shelf shows 最近读: the next book is the next volume.
         let only = shelf::reading_order(&books);
         let k = only.iter().position(|b| Some(&b.path) == books.get(i).map(|x| &x.path)).ok_or("书架已经变了")?;
-        let (Some(mut d), Some(mut t)) = (self.d.take(), self.t.take()) else { return Err("没有屏幕（shot 模式不能阅读）".into()) };
+        let (Some(mut d), Some(mut t)) = (self.d.take(), self.t.take()) else {
+            return Err("没有屏幕（shot 模式不能阅读）".into());
+        };
         let r = self.local_loop(&mut d, &mut t, &only, k);
         self.d = Some(d);
         self.t = Some(t);
@@ -2270,7 +2512,13 @@ impl App {
         r
     }
 
-    fn local_loop(&mut self, d: &mut Display, t: &mut TouchDevice, books: &[shelf::Item], mut i: usize) -> Result<Flow, String> {
+    fn local_loop(
+        &mut self,
+        d: &mut Display,
+        t: &mut TouchDevice,
+        books: &[shelf::Item],
+        mut i: usize,
+    ) -> Result<Flow, String> {
         let mut from_start = false;
         let mut gen = crate::warm_reset();
         loop {
@@ -2302,7 +2550,14 @@ impl App {
             let names: Vec<String> = books.iter().map(|b| b.name.clone()).collect();
             let dls = self.take_downloads();
             let busy = || dls.busy();
-            let ctx = crate::ReadCtx { stop_at_end: i + 1 < books.len(), title: &b.name, chapters: &names, current: i, busy: &busy, flip_dir: true };
+            let ctx = crate::ReadCtx {
+                stop_at_end: i + 1 < books.len(),
+                title: &b.name,
+                chapters: &names,
+                current: i,
+                busy: &busy,
+                flip_dir: true,
+            };
             let out = crate::flip_loop(d, t, &o, &bm, &ctx);
             self.put_downloads(dls);
             match out? {
@@ -2355,16 +2610,22 @@ impl App {
         let (comic, raw, eps, offline) = match online {
             Ok((comic, raw, eps)) => {
                 let _ = pica_cli::save(&cdir.join("comic.json"), &raw.to_string());
-                let text: String = eps.iter().map(|e| format!("{}\t{}\n", e.order, e.title.replace(['\t', '\n'], " "))).collect();
+                let text: String =
+                    eps.iter().map(|e| format!("{}\t{}\n", e.order, e.title.replace(['\t', '\n'], " "))).collect();
                 let _ = pica_cli::save(&cdir.join("eps.tsv"), &text);
                 (comic, raw, eps, false)
             }
             Err(e) => {
-                let raw: serde_json::Value = std::fs::read_to_string(cdir.join("comic.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).ok_or(e.clone())?;
+                let raw: serde_json::Value = std::fs::read_to_string(cdir.join("comic.json"))
+                    .ok()
+                    .and_then(|t| serde_json::from_str(&t).ok())
+                    .ok_or(e.clone())?;
                 let eps: Vec<Ep> = std::fs::read_to_string(cdir.join("eps.tsv"))
                     .unwrap_or_default()
                     .lines()
-                    .filter_map(|l| l.split_once('\t').and_then(|(o, t)| Some(Ep { order: o.parse().ok()?, title: t.into() })))
+                    .filter_map(|l| {
+                        l.split_once('\t').and_then(|(o, t)| Some(Ep { order: o.parse().ok()?, title: t.into() }))
+                    })
                     .collect();
                 if eps.is_empty() {
                     return Err(e);
@@ -2375,9 +2636,15 @@ impl App {
         let desc = raw.get("description").and_then(|d| d.as_str()).unwrap_or_default().trim().to_string();
         let fav = if offline { None } else { comic.fav };
         let done = pica_cli::complete_eps(&self.dir, id);
-        let comments = ["totalComments", "commentsCount"].iter().find_map(|k| raw.get(*k).and_then(|n| n.as_u64())).unwrap_or(0);
+        let comments =
+            ["totalComments", "commentsCount"].iter().find_map(|k| raw.get(*k).and_then(|n| n.as_u64())).unwrap_or(0);
         let liked = if offline { None } else { raw.get("isLiked").and_then(|l| l.as_bool()) };
-        let updated = raw.get("updated_at").and_then(|t| t.as_str()).and_then(pica::iso_secs).map(|s| updated_label(crate::menu::local_ymd(Some(s)), crate::menu::local_ymd(None))).unwrap_or_default();
+        let updated = raw
+            .get("updated_at")
+            .and_then(|t| t.as_str())
+            .and_then(pica::iso_secs)
+            .map(|s| updated_label(crate::menu::local_ymd(Some(s)), crate::menu::local_ymd(None)))
+            .unwrap_or_default();
         let mut v = ComicView { comic, desc, eps, screen: 0, offline, fav, liked, done, comments, rev: false, updated };
         self.focus_last(&mut v);
         self.stack.push(View::Comic(v));
@@ -2386,7 +2653,8 @@ impl App {
 
     /// Show the page of chapters that holds the one last read.
     fn focus_last(&self, v: &mut ComicView) {
-        if let Some(i) = pica_cli::last_ep(&self.dir, &v.comic.id).and_then(|o| v.eps.iter().position(|e| e.order == o)) {
+        if let Some(i) = pica_cli::last_ep(&self.dir, &v.comic.id).and_then(|o| v.eps.iter().position(|e| e.order == o))
+        {
             let i = if v.rev { v.eps.len() - 1 - i } else { i };
             v.screen = i / self.eps_per_screen();
         }
@@ -2413,7 +2681,9 @@ impl App {
             Act::ClearRecent => {
                 for f in [self.recent_path(), self.dir.join("last-ep.txt")] {
                     match std::fs::remove_file(&f) {
-                        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("{}: {e}", f.display())),
+                        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                            return Err(format!("{}: {e}", f.display()))
+                        }
                         _ => {}
                     }
                 }
@@ -2459,7 +2729,9 @@ impl App {
                     };
                 }
                 // 骑士榜: a row is a user; their uploads.
-                if let Some(View::List(l)) = self.stack.last().filter(|v| matches!(v, View::List(l) if matches!(l.src, Source::Knights))) {
+                if let Some(View::List(l)) =
+                    self.stack.last().filter(|v| matches!(v, View::List(l) if matches!(l.src, Source::Knights)))
+                {
                     let u = l.items.get(i).cloned().ok_or("列表已经变了")?;
                     return self.open_list(&format!("上传者 · {}", u.title), Source::By("ca", u.id));
                 }
@@ -2474,10 +2746,16 @@ impl App {
                 // A local book: its folder of the shelf, and on from where it was left.
                 if let Some((dir, b)) = self.last_local() {
                     let root = std::fs::canonicalize(shelf::root()).ok();
-                    let title = if Some(dir.as_path()) == root.as_deref() { "本地漫画".to_string() } else { dir.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default() };
+                    let title = if Some(dir.as_path()) == root.as_deref() {
+                        "本地漫画".to_string()
+                    } else {
+                        dir.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default()
+                    };
                     self.open_shelf(&dir, &title)?;
                     let i = match self.stack.last() {
-                        Some(View::List(l)) => l.local.iter().position(|it| std::fs::canonicalize(&it.path).ok().as_ref() == Some(&b.path)),
+                        Some(View::List(l)) => {
+                            l.local.iter().position(|it| std::fs::canonicalize(&it.path).ok().as_ref() == Some(&b.path))
+                        }
                         _ => None,
                     };
                     return self.read_local(i.ok_or("书架已经变了")?);
@@ -2506,7 +2784,17 @@ impl App {
                 self.busy("正在加载评论…");
                 let c = self.api()?.comments(&id, 1).map_err(err)?;
                 println!("comments {id} page 1/{} ({} of {})", c.pages, c.items.len(), c.total);
-                self.stack.push(View::Comments(CommentsView { id, replies: false, items: c.items, page: 1, pages: c.pages, total: c.total, starts: vec![0], screen: 0, end: 0 }));
+                self.stack.push(View::Comments(CommentsView {
+                    id,
+                    replies: false,
+                    items: c.items,
+                    page: 1,
+                    pages: c.pages,
+                    total: c.total,
+                    starts: vec![0],
+                    screen: 0,
+                    end: 0,
+                }));
                 Ok(Flow::Redraw(true))
             }
             Act::Replies(i) => {
@@ -2517,7 +2805,17 @@ impl App {
                 println!("replies {} page 1/{} ({} of {})", parent.id, c.pages, c.items.len(), c.total);
                 let id = parent.id.clone();
                 let items = std::iter::once(pica::Comment { top: false, ..parent }).chain(c.items).collect();
-                self.stack.push(View::Comments(CommentsView { id, replies: true, items, page: 1, pages: c.pages, total: c.total, starts: vec![0], screen: 0, end: 0 }));
+                self.stack.push(View::Comments(CommentsView {
+                    id,
+                    replies: true,
+                    items,
+                    page: 1,
+                    pages: c.pages,
+                    total: c.total,
+                    starts: vec![0],
+                    screen: 0,
+                    end: 0,
+                }));
                 Ok(Flow::Redraw(true))
             }
             Act::EpsOrder => {
@@ -2551,12 +2849,18 @@ impl App {
             }
             Act::Download => {
                 let (id, todo) = match self.stack.last() {
-                    Some(View::Comic(v)) => (v.comic.id.clone(), v.eps.iter().map(|e| e.order).filter(|o| !v.done.contains(o)).collect::<Vec<_>>()),
+                    Some(View::Comic(v)) => (
+                        v.comic.id.clone(),
+                        v.eps.iter().map(|e| e.order).filter(|o| !v.done.contains(o)).collect::<Vec<_>>(),
+                    ),
                     _ => return Err("没有打开漫画".into()),
                 };
                 // Running: stop it (the next in the queue starts). Queued: take it out. Another
                 // running: wait in the queue behind it. All here already (read online): kept.
-                if todo.is_empty() && !self.dl.as_ref().is_some_and(|d| d.id == id) && !self.dl_queue.iter().any(|q| q.0 == id) {
+                if todo.is_empty()
+                    && !self.dl.as_ref().is_some_and(|d| d.id == id)
+                    && !self.dl_queue.iter().any(|q| q.0 == id)
+                {
                     pica_cli::mark_kept(&self.dir, &id);
                     println!("download {id}: all here, kept");
                 } else if let Some(dl) = self.dl.take_if(|d| d.id == id) {
@@ -2578,7 +2882,11 @@ impl App {
             Act::DownloadUpdates => {
                 let Some(View::List(l)) = self.stack.last() else { return Err("不在追更".into()) };
                 let todo = self.updates_to_download(&l.items);
-                println!("updates download: {} comics, {} chapters", todo.len(), todo.iter().map(|t| t.1.len()).sum::<usize>());
+                println!(
+                    "updates download: {} comics, {} chapters",
+                    todo.len(),
+                    todo.iter().map(|t| t.1.len()).sum::<usize>()
+                );
                 self.dl_queue.extend(todo);
                 self.start_queued();
                 Ok(Flow::Redraw(false))
@@ -2677,7 +2985,8 @@ impl App {
                 let (got, _) = self.fetch_list(&src, 1, next)?;
                 if let Some(View::List(l)) = self.stack.last_mut() {
                     l.total = (got.total as usize).max(got.comics.len());
-                    (l.items, l.server_page, l.server_pages, l.screen, l.sort) = (got.comics, got.page.max(1), got.pages.max(1), 0, next);
+                    (l.items, l.server_page, l.server_pages, l.screen, l.sort) =
+                        (got.comics, got.page.max(1), got.pages.max(1), 0, next);
                 }
                 println!("sort {next}");
                 Ok(Flow::Redraw(false))
@@ -2686,14 +2995,35 @@ impl App {
                 self.busy("正在打开搜索…");
                 let hot = self.api().ok().and_then(|c| c.keywords().ok()).unwrap_or_default();
                 let recent = self.search_history();
-                self.stack.push(View::Search(SearchView { text: String::new(), py: String::new(), cn: true, cand_page: 0, hot, recent }));
+                self.stack.push(View::Search(SearchView {
+                    text: String::new(),
+                    py: String::new(),
+                    cn: true,
+                    cand_page: 0,
+                    hot,
+                    recent,
+                }));
                 Ok(Flow::Redraw(true))
             }
             Act::Login => {
-                self.stack.push(View::Login(LoginView { email: String::new(), pass: String::new(), on_pass: false, shift: false, sym: false, show: false, note: String::new() }));
+                self.stack.push(View::Login(LoginView {
+                    email: String::new(),
+                    pass: String::new(),
+                    on_pass: false,
+                    shift: false,
+                    sym: false,
+                    show: false,
+                    note: String::new(),
+                }));
                 Ok(Flow::Redraw(true))
             }
-            Act::Key(_) | Act::Backspace | Act::ClearText | Act::LoginField(_) | Act::Shift | Act::Symbols | Act::ShowPass
+            Act::Key(_)
+            | Act::Backspace
+            | Act::ClearText
+            | Act::LoginField(_)
+            | Act::Shift
+            | Act::Symbols
+            | Act::ShowPass
                 if matches!(self.stack.last(), Some(View::Login(_))) =>
             {
                 self.login_key(a)
@@ -2738,9 +3068,20 @@ impl App {
                             v.text.push(c);
                         }
                     }
-                    Act::Key(c) if v.text.chars().count() < 40 && !(c == ' ' && (v.text.is_empty() || v.text.ends_with(' '))) => v.text.push(c),
+                    Act::Key(c)
+                        if v.text.chars().count() < 40
+                            && !(c == ' ' && (v.text.is_empty() || v.text.ends_with(' '))) =>
+                    {
+                        v.text.push(c)
+                    }
                     Act::Pick(i) => pick(v, i),
-                    Act::CandPage(fwd) => v.cand_page = if fwd { (v.cand_page + 1).min(pages.len().saturating_sub(1)) } else { v.cand_page.saturating_sub(1) },
+                    Act::CandPage(fwd) => {
+                        v.cand_page = if fwd {
+                            (v.cand_page + 1).min(pages.len().saturating_sub(1))
+                        } else {
+                            v.cand_page.saturating_sub(1)
+                        }
+                    }
                     Act::Backspace if !v.py.is_empty() => {
                         v.py.pop();
                         v.cand_page = 0;
@@ -2835,7 +3176,8 @@ impl App {
     /// downloads.tsv brought up to date (only written when the downloads changed).
     fn save_downloads(&mut self) {
         let running = self.dl.as_ref().map(|d| (d.id.as_str(), d.orders.as_slice()));
-        let list: Vec<(&str, &[u64])> = running.into_iter().chain(self.dl_queue.iter().map(|(id, o)| (id.as_str(), o.as_slice()))).collect();
+        let list: Vec<(&str, &[u64])> =
+            running.into_iter().chain(self.dl_queue.iter().map(|(id, o)| (id.as_str(), o.as_slice()))).collect();
         let text = pica_cli::downloads_text(&list);
         if text != self.dl_saved {
             pica_cli::save_downloads(&self.dir, &text);
@@ -2852,7 +3194,11 @@ impl App {
     /// The downloads, handed to the reader (which moves the queue on while it is open: see
     /// ReaderDownloads); given back with `put_downloads`.
     fn take_downloads(&mut self) -> ReaderDownloads {
-        ReaderDownloads { dir: self.dir.clone(), cell: RefCell::new((self.dl.take(), std::mem::take(&mut self.dl_queue))), ended: RefCell::new(Vec::new()) }
+        ReaderDownloads {
+            dir: self.dir.clone(),
+            cell: RefCell::new((self.dl.take(), std::mem::take(&mut self.dl_queue))),
+            ended: RefCell::new(Vec::new()),
+        }
     }
 
     /// The downloads back from the reader. One that ran out of space meanwhile says so (as
@@ -2877,7 +3223,14 @@ impl App {
         let id = dl.id.clone();
         self.dl_at = Instant::now();
         self.dl_seen = Some(st.clone());
-        println!("download {id} {}/{} chapters, {} failed, {} pages{}", st.eps_done, st.eps_total, st.eps_failed, st.pages, if st.finished { ", done" } else { "" });
+        println!(
+            "download {id} {}/{} chapters, {} failed, {} pages{}",
+            st.eps_done,
+            st.eps_total,
+            st.eps_failed,
+            st.pages,
+            if st.finished { ", done" } else { "" }
+        );
         if st.finished {
             self.dl = None;
             if st.low_space {
@@ -2969,7 +3322,11 @@ impl App {
         // a whole page (up to 5 pages a tap, so the tap always shows something new if it can).
         for k in 0..5 {
             let more = match self.stack.last() {
-                Some(View::List(l)) if fwd && (l.screen + 2) * rows > l.items.len() && l.server_page < l.server_pages => Some((l.src.clone(), l.server_page + 1, l.sort)),
+                Some(View::List(l))
+                    if fwd && (l.screen + 2) * rows > l.items.len() && l.server_page < l.server_pages =>
+                {
+                    Some((l.src.clone(), l.server_page + 1, l.sort))
+                }
                 _ => None,
             };
             let Some((src, page, sort)) = more else { break };
@@ -2989,7 +3346,9 @@ impl App {
                 l.confirm = None;
                 l.screen = step(l.screen, l.total.max(l.items.len()).div_ceil(rows).min(l.items.len().div_ceil(rows)));
             }
-            Some(View::Cats { names, screen, block }) => *screen = step(*screen, (names.len() + usize::from(!*block)).div_ceil(cats)),
+            Some(View::Cats { names, screen, block }) => {
+                *screen = step(*screen, (names.len() + usize::from(!*block)).div_ceil(cats))
+            }
             Some(View::Comic(v)) => v.screen = step(v.screen, v.eps.len().div_ceil(eps)),
             _ => {}
         }
@@ -2999,10 +3358,16 @@ impl App {
     /// Read from chapter `order` of the comic on top; at the end of a chapter go on to the next.
     fn read(&mut self, order: u64) -> Result<Flow, String> {
         let (comic, orders, labels) = match self.stack.last() {
-            Some(View::Comic(v)) => (v.comic.clone(), v.eps.iter().map(|e| e.order).collect::<Vec<_>>(), v.eps.iter().map(ep_label).collect::<Vec<_>>()),
+            Some(View::Comic(v)) => (
+                v.comic.clone(),
+                v.eps.iter().map(|e| e.order).collect::<Vec<_>>(),
+                v.eps.iter().map(ep_label).collect::<Vec<_>>(),
+            ),
             _ => return Err("没有打开漫画".into()),
         };
-        let (Some(mut d), Some(mut t)) = (self.d.take(), self.t.take()) else { return Err("没有屏幕（shot 模式不能阅读）".into()) };
+        let (Some(mut d), Some(mut t)) = (self.d.take(), self.t.take()) else {
+            return Err("没有屏幕（shot 模式不能阅读）".into());
+        };
         let r = self.read_loop(&mut d, &mut t, &comic, &orders, &labels, order);
         self.d = Some(d);
         self.t = Some(t);
@@ -3026,7 +3391,15 @@ impl App {
         }
     }
 
-    fn read_loop(&mut self, d: &mut Display, t: &mut TouchDevice, comic: &Comic, orders: &[u64], labels: &[String], mut order: u64) -> Result<Flow, String> {
+    fn read_loop(
+        &mut self,
+        d: &mut Display,
+        t: &mut TouchDevice,
+        comic: &Comic,
+        orders: &[u64],
+        labels: &[String],
+        mut order: u64,
+    ) -> Result<Flow, String> {
         let id = &comic.id;
         let mut from_start = false;
         // Pages made ahead before (with settings that may have changed since) are dropped.
@@ -3034,7 +3407,8 @@ impl App {
         loop {
             let r = self.draw_busy(&format!("正在打开第 {order} 话…"));
             let _ = push_rect(d, &self.canvas, r, "DU", false);
-            let (title, list) = pica_cli::chapter(self.api().ok(), &self.dir, id, order).map_err(|e| chapter_error(e, self.api.logged_in()))?;
+            let (title, list) = pica_cli::chapter(self.api().ok(), &self.dir, id, order)
+                .map_err(|e| chapter_error(e, self.api.logged_in()))?;
             pica_cli::touch_chapter(&self.dir, id, order);
             let mut o = self.o.clone();
             o.files = vec![format!("pica:{id}:{order}")];
@@ -3067,7 +3441,11 @@ impl App {
             let ctx = crate::ReadCtx {
                 busy: &busy,
                 stop_at_end: true,
-                title: &format!("{} · {}", if title.trim().is_empty() { format!("第 {order} 话") } else { title.trim().to_string() }, comic.title),
+                title: &format!(
+                    "{} · {}",
+                    if title.trim().is_empty() { format!("第 {order} 话") } else { title.trim().to_string() },
+                    comic.title
+                ),
                 chapters: labels,
                 current: orders.iter().position(|&n| n == order).unwrap_or(0),
                 flip_dir: true,
@@ -3120,7 +3498,8 @@ impl App {
         // and only here: not for `pica shot` or the tests.
         let dir = self.dir.clone();
         std::thread::spawn(move || {
-            let (n, freed) = pica_cli::trim_dir(&dir.join("cache").join("covers"), pica_cli::COVERS_MAX, pica_cli::COVERS_TO);
+            let (n, freed) =
+                pica_cli::trim_dir(&dir.join("cache").join("covers"), pica_cli::COVERS_MAX, pica_cli::COVERS_TO);
             if n > 0 {
                 println!("covers trimmed: {n} files, {}", pica_cli::human_bytes(freed));
             }
@@ -3234,12 +3613,17 @@ impl App {
                     let a = if dx < 0 { Act::Next } else { Act::Prev };
                     self.hits.iter().any(|(_, h)| *h == a).then_some((None, a))
                 } else {
-                    self.hits.iter().find(|(r, _)| r.contains(mx, my) && r.contains(x0, y0)).map(|(r, a)| (Some(*r), a.clone()))
+                    self.hits
+                        .iter()
+                        .find(|(r, _)| r.contains(mx, my) && r.contains(x0, y0))
+                        .map(|(r, a)| (Some(*r), a.clone()))
                 };
                 let Some((rect, a)) = hit else { continue };
                 // A long press on a chapter: download it (a tap reads it).
                 let a = match a {
-                    Act::Read(order) if held && matches!(self.stack.last(), Some(View::Comic(v)) if !v.offline) => Act::DownloadEp(order),
+                    Act::Read(order) if held && matches!(self.stack.last(), Some(View::Comic(v)) if !v.offline) => {
+                        Act::DownloadEp(order)
+                    }
                     a => a,
                 };
                 if !crate::accept_tap(&mut last_input) {
@@ -3290,7 +3674,17 @@ fn comic_tsv(c: &Comic) -> String {
     let clean = |s: &str| s.replace(['\t', '\n'], " ");
     // (Categories last, comma-separated: 屏蔽分类 applies to lists read back offline too.)
     let cats = c.categories.iter().map(|k| clean(k).replace(',', " ")).collect::<Vec<_>>().join(",");
-    format!("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{cats}\n", c.id, clean(&c.title), clean(&c.author), c.thumb, c.eps, c.pages, c.finished as u8, c.likes)
+    format!(
+        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{cats}\n",
+        c.id,
+        clean(&c.title),
+        clean(&c.author),
+        c.thumb,
+        c.eps,
+        c.pages,
+        c.finished as u8,
+        c.likes
+    )
 }
 
 /// The comics of `comic_tsv` lines (older files have only the first four or five fields).
@@ -3308,7 +3702,10 @@ fn comics_from_tsv(text: &str) -> Vec<Comic> {
                 pages: num(5),
                 finished: f.get(6) == Some(&"1"),
                 likes: num(7),
-                categories: f.get(8).map(|c| c.split(',').filter(|k| !k.is_empty()).map(String::from).collect()).unwrap_or_default(),
+                categories: f
+                    .get(8)
+                    .map(|c| c.split(',').filter(|k| !k.is_empty()).map(String::from).collect())
+                    .unwrap_or_default(),
                 ..Comic::default()
             })
         })
@@ -3341,7 +3738,13 @@ pub fn run(dir: &Path, args: &[String]) -> Result<(), String> {
     let t3 = t0.elapsed();
     app.present(true)?;
     let ms = |d: Duration| d.as_secs_f64() * 1000.0;
-    println!("start: devices {:.0} ms, app {:.0} ms, drawn {:.0} ms, on screen {:.0} ms", ms(t1), ms(t2 - t1), ms(t3 - t2), ms(t0.elapsed() - t3));
+    println!(
+        "start: devices {:.0} ms, app {:.0} ms, drawn {:.0} ms, on screen {:.0} ms",
+        ms(t1),
+        ms(t2 - t1),
+        ms(t3 - t2),
+        ms(t0.elapsed() - t3)
+    );
     app.run()
 }
 
@@ -3464,7 +3867,9 @@ mod tests {
         a.act(Act::Login).unwrap();
         a.render();
         check_hits(&a);
-        let typed = |a: &App| a.hits.iter().filter_map(|(_, x)| if let Act::Key(c) = x { Some(*c) } else { None }).collect::<Vec<_>>();
+        let typed = |a: &App| {
+            a.hits.iter().filter_map(|(_, x)| if let Act::Key(c) = x { Some(*c) } else { None }).collect::<Vec<_>>()
+        };
         let mut all: std::collections::HashSet<char> = typed(&a).into_iter().collect();
         all.extend(typed(&a).iter().filter(|c| c.is_ascii_lowercase()).map(|c| c.to_ascii_uppercase()));
         a.act(Act::Symbols).unwrap();
@@ -3527,7 +3932,8 @@ mod tests {
         assert!(a.hits.iter().any(|(_, x)| *x == Act::Login));
         a.act(Act::Back).unwrap();
         // Nothing else was written: the password is in no file.
-        let files: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        let files: Vec<_> =
+            std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
         for name in &files {
             let text = std::fs::read(dir.join(name)).unwrap_or_default();
             assert!(!text.windows(2).any(|w| w == b"pw"), "{name}");
@@ -3585,10 +3991,17 @@ mod tests {
     #[test]
     fn blocked_categories_leave_the_lists() {
         let with = |cats: &[&str]| pica::Comic { categories: cats.iter().map(|c| c.to_string()).collect(), ..comic(1) };
-        let listing = || Listing { comics: vec![with(&["全彩", "長篇"]), with(&["短篇"]), with(&["生肉", "全彩"]), with(&[])], page: 1, pages: 3, total: 50 };
+        let listing = || Listing {
+            comics: vec![with(&["全彩", "長篇"]), with(&["短篇"]), with(&["生肉", "全彩"]), with(&[])],
+            page: 1,
+            pages: 3,
+            total: 50,
+        };
         let blocked: BTreeSet<String> = ["全彩".to_string(), "生肉".to_string()].into();
         let ids = |l: &Listing| l.comics.iter().map(|c| c.categories.join("+")).collect::<Vec<_>>();
-        for src in [Source::All, Source::Rank("H24"), Source::Search("x".into()), Source::Random, Source::By("t", "x".into())] {
+        for src in
+            [Source::All, Source::Rank("H24"), Source::Search("x".into()), Source::Random, Source::By("t", "x".into())]
+        {
             let mut l = listing();
             assert_eq!(hide_blocked(&blocked, &src, &mut l), 2);
             assert_eq!((ids(&l), l.total), (vec!["短篇".to_string(), String::new()], 48));
@@ -3639,9 +4052,26 @@ mod tests {
         for (i, was) in [(1, 7), (2, 4), (3, 2)] {
             a.add_recent(&comic(i), was);
         }
-        a.dl = Some(pica_cli::Download { id: comic(2).id, orders: vec![5, 6], status: Default::default(), stop: Default::default() });
+        a.dl = Some(pica_cli::Download {
+            id: comic(2).id,
+            orders: vec![5, 6],
+            status: Default::default(),
+            stop: Default::default(),
+        });
         let items = vec![with(1, 10), with(2, 6), with(3, 2)];
-        a.stack.push(View::List(ListView { title: "追更".into(), src: Source::Updates, total: 3, items, server_page: 1, server_pages: 1, screen: 0, local: vec![], right: String::new(), confirm: None, sort: "" }));
+        a.stack.push(View::List(ListView {
+            title: "追更".into(),
+            src: Source::Updates,
+            total: 3,
+            items,
+            server_page: 1,
+            server_pages: 1,
+            screen: 0,
+            local: vec![],
+            right: String::new(),
+            confirm: None,
+            sort: "",
+        }));
         a.render();
         check_hits(&a);
         assert!(a.hits.iter().any(|(_, x)| *x == Act::DownloadUpdates));
@@ -3666,14 +4096,33 @@ mod tests {
         assert!(a.hits.iter().any(|(_, x)| *x == Act::Fav) && a.hits.iter().any(|(_, x)| *x == Act::Quit));
         // A list of 20 shown 6 at a time, with a second server page of 5 more.
         let items: Vec<Comic> = (0..20).map(comic).collect();
-        a.stack.push(View::List(ListView { title: "测试".into(), src: Source::Recent, items, total: 25, server_page: 1, server_pages: 1, screen: 0, local: vec![], right: String::new(), confirm: None, sort: "" }));
+        a.stack.push(View::List(ListView {
+            title: "测试".into(),
+            src: Source::Recent,
+            items,
+            total: 25,
+            server_page: 1,
+            server_pages: 1,
+            screen: 0,
+            local: vec![],
+            right: String::new(),
+            confirm: None,
+            sort: "",
+        }));
         a.render();
         check_hits(&a);
         assert_eq!(a.hits.iter().filter(|(_, x)| matches!(x, Act::Open(_))).count(), a.rows_per_screen());
         assert!(a.hits.iter().any(|(_, x)| *x == Act::Next) && !a.hits.iter().any(|(_, x)| *x == Act::Prev));
         // Recent has no server order; a category has four, favourites two.
         assert!(!a.hits.iter().any(|(_, x)| *x == Act::Sort));
-        assert_eq!((App::sorts(&Source::Cat("x".into())).len(), App::sorts(&Source::Fav).len(), App::sorts(&Source::Cached).len()), (4, 2, 0));
+        assert_eq!(
+            (
+                App::sorts(&Source::Cat("x".into())).len(),
+                App::sorts(&Source::Fav).len(),
+                App::sorts(&Source::Cached).len()
+            ),
+            (4, 2, 0)
+        );
         if let Some(View::List(l)) = a.stack.last_mut() {
             (l.src, l.sort) = (Source::Cat("x".into()), "ld");
         }
@@ -3698,7 +4147,10 @@ mod tests {
         a.render();
         check_hits(&a);
         // 随机本子 first; every category is on some screen.
-        assert_eq!(a.hits.iter().find(|(_, x)| matches!(x, Act::Random | Act::Cat(_))).map(|h| h.1.clone()), Some(Act::Random));
+        assert_eq!(
+            a.hits.iter().find(|(_, x)| matches!(x, Act::Random | Act::Cat(_))).map(|h| h.1.clone()),
+            Some(Act::Random)
+        );
         assert_eq!(a.hits.iter().filter(|(_, x)| matches!(x, Act::Cat(_))).count(), a.cats_per_screen() - 1);
         let mut seen = 0;
         for _ in 0..41usize.div_ceil(a.cats_per_screen()) {
@@ -3723,7 +4175,19 @@ mod tests {
         assert!(a.blocked.is_empty());
         let eps: Vec<Ep> = (1..=30).map(|o| Ep { order: o, title: format!("第{o}話") }).collect();
         let done: HashSet<u64> = [1, 3].into_iter().collect();
-        a.stack.push(View::Comic(ComicView { comic: comic(7), desc: "简介 ".repeat(80), eps: eps.clone(), screen: 0, offline: true, fav: Some(true), liked: None, done: done.clone(), comments: 12, rev: false, updated: String::new() }));
+        a.stack.push(View::Comic(ComicView {
+            comic: comic(7),
+            desc: "简介 ".repeat(80),
+            eps: eps.clone(),
+            screen: 0,
+            offline: true,
+            fav: Some(true),
+            liked: None,
+            done: done.clone(),
+            comments: 12,
+            rev: false,
+            updated: String::new(),
+        }));
         a.render();
         check_hits(&a);
         assert!(a.hits.iter().any(|(_, x)| *x == Act::Read(1)));
@@ -3731,7 +4195,19 @@ mod tests {
         assert!(!a.hits.iter().any(|(_, x)| matches!(x, Act::ToggleLike | Act::ToggleFav)), "offline: no 喜欢, 收藏");
         // Online: a 评论 chip, which needs a login here.
         let up = Comic { uploader: ("ab0000000000000000000001".into(), "上传者".into()), ..comic(7) };
-        a.stack.push(View::Comic(ComicView { comic: up, desc: String::new(), eps: eps.clone(), screen: 0, offline: false, fav: Some(true), liked: Some(false), done, comments: 12, rev: false, updated: "12-01 更新".into() }));
+        a.stack.push(View::Comic(ComicView {
+            comic: up,
+            desc: String::new(),
+            eps: eps.clone(),
+            screen: 0,
+            offline: false,
+            fav: Some(true),
+            liked: Some(false),
+            done,
+            comments: 12,
+            rev: false,
+            updated: "12-01 更新".into(),
+        }));
         a.render();
         check_hits(&a);
         assert!(a.hits.iter().any(|(_, x)| *x == Act::Comments));
@@ -3739,7 +4215,8 @@ mod tests {
         assert!(a.hits.iter().any(|(_, x)| *x == Act::ToggleLike) && a.hits.iter().any(|(_, x)| *x == Act::ToggleFav));
         // 30 chapters are more than a screen: 倒序 puts the newest first, and back.
         assert!(30 > a.eps_per_screen() && a.hits.iter().any(|(_, x)| *x == Act::EpsOrder));
-        let first_ep = |a: &App| a.hits.iter().filter_map(|(_, x)| if let Act::Read(o) = x { Some(*o) } else { None }).nth(1);
+        let first_ep =
+            |a: &App| a.hits.iter().filter_map(|(_, x)| if let Act::Read(o) = x { Some(*o) } else { None }).nth(1);
         assert_eq!(first_ep(&a), Some(1));
         a.act(Act::EpsOrder).unwrap();
         a.render();
@@ -3751,7 +4228,12 @@ mod tests {
         assert!(a.act(Act::Comments).err().unwrap().contains("pica login"));
         // A long press on chapters: they wait behind the download running (another comic's), this
         // comic's together and once each; one already in the cache is not asked for again.
-        a.dl = Some(pica_cli::Download { id: comic(1).id, orders: vec![1], status: Default::default(), stop: Default::default() });
+        a.dl = Some(pica_cli::Download {
+            id: comic(1).id,
+            orders: vec![1],
+            status: Default::default(),
+            stop: Default::default(),
+        });
         for o in [2, 5, 2, 1] {
             assert!(matches!(a.act(Act::DownloadEp(o)), Ok(Flow::Redraw(false))));
         }
@@ -3788,11 +4270,32 @@ mod tests {
             (v.done, v.offline) = ([1, 3].into_iter().collect(), true);
         }
         // Comments: as many to a screen as fit, the next screen from where it ended, and back.
-        let says = |k: usize| ["短。".to_string(), "很长的评论，".repeat(20 + k % 7), "两段。\n第二段。".to_string()][k % 3].clone();
+        let says = |k: usize| {
+            ["短。".to_string(), "很长的评论，".repeat(20 + k % 7), "两段。\n第二段。".to_string()][k % 3].clone()
+        };
         let items: Vec<pica::Comment> = (0..30)
-            .map(|k| pica::Comment { id: format!("m{k}"), user: format!("读者{k}"), level: 3, content: says(k), date: "2026-11-03".into(), likes: k as u64, replies: 1, top: k == 0 })
+            .map(|k| pica::Comment {
+                id: format!("m{k}"),
+                user: format!("读者{k}"),
+                level: 3,
+                content: says(k),
+                date: "2026-11-03".into(),
+                likes: k as u64,
+                replies: 1,
+                top: k == 0,
+            })
             .collect();
-        a.stack.push(View::Comments(CommentsView { id: comic(7).id, replies: false, items, page: 1, pages: 1, total: 30, starts: vec![0], screen: 0, end: 0 }));
+        a.stack.push(View::Comments(CommentsView {
+            id: comic(7).id,
+            replies: false,
+            items,
+            page: 1,
+            pages: 1,
+            total: 30,
+            starts: vec![0],
+            screen: 0,
+            end: 0,
+        }));
         let mut seen = 0;
         for k in 0..30 {
             a.render();
@@ -3819,7 +4322,17 @@ mod tests {
         };
         assert!(a.hits.iter().any(|(_, x)| *x == Act::Replies(first)));
         assert!(a.act(Act::Replies(first)).err().unwrap().contains("pica login"));
-        a.stack.push(View::Comments(CommentsView { id: comic(7).id, replies: false, items: vec![pica::Comment { content: "长".repeat(5000), ..pica::Comment::default() }], page: 1, pages: 1, total: 1, starts: vec![0], screen: 0, end: 0 }));
+        a.stack.push(View::Comments(CommentsView {
+            id: comic(7).id,
+            replies: false,
+            items: vec![pica::Comment { content: "长".repeat(5000), ..pica::Comment::default() }],
+            page: 1,
+            pages: 1,
+            total: 1,
+            starts: vec![0],
+            screen: 0,
+            end: 0,
+        }));
         a.render();
         assert!(matches!(a.stack.last(), Some(View::Comments(v)) if v.end == 1));
         a.stack.truncate(a.stack.len() - 3);
@@ -3866,7 +4379,11 @@ mod tests {
         assert_eq!(a.continue_label(&id, 2), "继续阅读 · 第 2 话 · 第 5 页");
         let edir = a.dir.join("cache").join(&id).join("2");
         std::fs::create_dir_all(&edir).unwrap();
-        std::fs::write(edir.join("pages.tsv"), (1..=10).fold("title\t第二话\n".to_string(), |t, k| t + &format!("{k:04}.jpg\thttp://x/{k}\n"))).unwrap();
+        std::fs::write(
+            edir.join("pages.tsv"),
+            (1..=10).fold("title\t第二话\n".to_string(), |t, k| t + &format!("{k:04}.jpg\thttp://x/{k}\n")),
+        )
+        .unwrap();
         assert_eq!(a.continue_label(&id, 2), "继续阅读 · 第 2 话 · 5/10 页");
         std::fs::remove_dir_all(a.dir.join("cache").join(&id)).unwrap();
         // 最近阅读's 清空: the first tap asks; the second forgets the list and where each comic
@@ -3929,7 +4446,8 @@ mod tests {
         assert_eq!(a.view_name(), "calib");
         assert_eq!(a.hits.len(), 1);
         let row = |y: usize| a.canvas.px[y * a.w()..(y + 1) * a.w()].to_vec();
-        let mut levels: Vec<u8> = [HEAD + 80, HEAD + 170].iter().flat_map(|&y| row(y)).filter(|v| v % 17 == 0).collect();
+        let mut levels: Vec<u8> =
+            [HEAD + 80, HEAD + 170].iter().flat_map(|&y| row(y)).filter(|v| v % 17 == 0).collect();
         levels.sort();
         levels.dedup();
         assert_eq!(levels.len(), 16, "{levels:?}");
@@ -3945,7 +4463,8 @@ mod tests {
         std::fs::write(cdir.join("1").join("pages.tsv"), "#\n0001.jpg\tx\n").unwrap();
         std::fs::write(cdir.join("eps.tsv"), "1\t第一话\n2\t第二话\n").unwrap();
         // Offline (this app is not logged in): favourites as last saved, marked, no order chip.
-        let saved = (0..3).map(comic).map(|c| comic_tsv(&Comic { eps: 4, pages: 48, finished: true, ..c })).collect::<String>();
+        let saved =
+            (0..3).map(comic).map(|c| comic_tsv(&Comic { eps: 4, pages: 48, finished: true, ..c })).collect::<String>();
         assert_eq!(comics_from_tsv(&saved)[2].pages, 48);
         // Categories come back, so 屏蔽分类 applies offline too; older lines without them still read.
         assert_eq!(comics_from_tsv(&saved)[2].categories, comic(2).categories);
@@ -3959,7 +4478,19 @@ mod tests {
         let (l, right) = App::saved_list(&a.saved_list_path(&Source::Fav).unwrap(), "我的收藏").unwrap();
         assert!(l.comics.len() == 3 && l.comics[1].finished && right.starts_with("离线 · "), "{right}");
         a.stack.truncate(1);
-        a.stack.push(View::List(ListView { title: "我的收藏".into(), src: Source::Fav, items: l.comics, total: 3, server_page: 1, server_pages: 1, screen: 0, local: vec![], right, confirm: None, sort: "" }));
+        a.stack.push(View::List(ListView {
+            title: "我的收藏".into(),
+            src: Source::Fav,
+            items: l.comics,
+            total: 3,
+            server_page: 1,
+            server_pages: 1,
+            screen: 0,
+            local: vec![],
+            right,
+            confirm: None,
+            sort: "",
+        }));
         a.render();
         check_hits(&a);
         assert!(!a.hits.iter().any(|(_, x)| *x == Act::Sort));
@@ -3979,7 +4510,9 @@ mod tests {
         a.render();
         check_hits(&a);
         match a.stack.last() {
-            Some(View::List(l)) => assert_eq!((l.items.len(), l.items[0].author.as_str()), (1, "排队中 · 完整 1/2 话 · 3 KB")),
+            Some(View::List(l)) => {
+                assert_eq!((l.items.len(), l.items[0].author.as_str()), (1, "排队中 · 完整 1/2 话 · 3 KB"))
+            }
             _ => panic!("not a list"),
         }
         a.act(Act::Delete(0)).unwrap();
@@ -4004,7 +4537,9 @@ mod tests {
         }
         a.render();
         check_hits(&a);
-        assert!(a.hits.iter().any(|(_, x)| *x == Act::Pick(3)) && a.hits.iter().any(|(_, x)| *x == Act::CandPage(true)));
+        assert!(
+            a.hits.iter().any(|(_, x)| *x == Act::Pick(3)) && a.hits.iter().any(|(_, x)| *x == Act::CandPage(true))
+        );
         a.act(Act::Pick(2)).unwrap();
         for c in "hua".chars() {
             a.act(Act::Key(c)).unwrap();
@@ -4016,7 +4551,9 @@ mod tests {
         a.render();
         check_hits(&a);
         assert!(a.hits.iter().any(|(_, x)| *x == Act::CandPage(false)));
-        assert!(matches!(a.stack.last(), Some(View::Search(v)) if v.text == "漫画" && v.py == "zh" && v.cand_page == 1));
+        assert!(
+            matches!(a.stack.last(), Some(View::Search(v)) if v.text == "漫画" && v.py == "zh" && v.cand_page == 1)
+        );
         a.act(Act::Backspace).unwrap();
         a.act(Act::Backspace).unwrap();
         a.act(Act::Backspace).unwrap();
@@ -4032,7 +4569,11 @@ mod tests {
         for c in "ren2".chars() {
             a.act(Act::Key(c)).unwrap();
         }
-        assert!(matches!(a.stack.last(), Some(View::Search(v)) if v.text == "中国人2" && v.py.is_empty()), "{:?}", a.stack.last().map(|_| ()));
+        assert!(
+            matches!(a.stack.last(), Some(View::Search(v)) if v.text == "中国人2" && v.py.is_empty()),
+            "{:?}",
+            a.stack.last().map(|_| ())
+        );
         a.act(Act::ClearText).unwrap();
         // Letters: "拼音" off, then the 搜索 key turns dark with the first one.
         assert!(matches!(a.act(Act::ToggleCn).unwrap(), Flow::Redraw(false)));
@@ -4056,4 +4597,3 @@ mod tests {
         std::fs::remove_dir_all(&a.dir).unwrap();
     }
 }
-
