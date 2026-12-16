@@ -33,7 +33,13 @@ const MAX_PIXELS: u64 = 40 << 20;
 /// fail with an error instead of pushing the swapless Kindle into the OOM killer.
 const JPEG_MAX_MEMORY: usize = 160 << 20;
 
+/// Every format's size check, before anything image-sized is allocated: at most `MAX_DIM` per
+/// side (a few pixels can still declare a huge side, which later size maths must not see) and
+/// `MAX_PIXELS` in all.
 fn check_size(kind: &str, w: u64, h: u64) -> Result<(), String> {
+    if w > MAX_DIM as u64 || h > MAX_DIM as u64 {
+        return Err(format!("{kind}: {w}x{h} exceeds {MAX_DIM} px per side"));
+    }
     if w == 0 || h == 0 || w * h > MAX_PIXELS {
         return Err(format!("{kind}: {w}x{h} is empty or larger than {} Mpx", MAX_PIXELS >> 20));
     }
@@ -206,9 +212,6 @@ fn decode_jpeg_page(
 ) -> Result<(Gray, Vec<u8>), String> {
     let (mut dec, hdr) = turbo::Decoder::new(data, max_memory)?;
     let (w, h) = (hdr.width as usize, hdr.height as usize);
-    if w > MAX_DIM || h > MAX_DIM {
-        return Err(format!("jpeg: {w}x{h} exceeds {MAX_DIM} px per side"));
-    }
     // Before anything image-sized is allocated, here or inside libjpeg.
     check_size("jpeg", w as u64, h as u64)?;
     let m = scale(w, h);
@@ -509,9 +512,6 @@ fn decode_png(data: &[u8], color: bool) -> Result<(Gray, Vec<u8>), String> {
     dec.set_transformations(png::Transformations::normalize_to_color8());
     let mut r = dec.read_info().map_err(|e| format!("png: {e}"))?;
     let (w, h) = (r.info().width as usize, r.info().height as usize);
-    if w > MAX_DIM || h > MAX_DIM {
-        return Err(format!("png: {w}x{h} exceeds {MAX_DIM} px per side"));
-    }
     check_size("png", w as u64, h as u64)?;
     let mut buf = vec![0u8; r.output_buffer_size().ok_or("png: too large")?];
     let fi = r.next_frame(&mut buf).map_err(|e| format!("png decode: {e}"))?;
@@ -1208,6 +1208,48 @@ mod webp_tests {
 
     /// libwebp refuses a cut-short file; it then gets exactly the image-webp treatment (which
     /// may still produce a picture: its bit reader pads the missing tail with zeros).
+    /// An animated WebP whose canvas is `w`x`h`, with one 1x1 lossless frame.
+    fn animated(w: u32, h: u32) -> Vec<u8> {
+        let still = encode(&[0, 0, 0], 1, 1, false, None);
+        let at = still.windows(4).position(|c| c == b"VP8L").unwrap();
+        let vp8l = &still[at..];
+        let chunk = |tag: &[u8], body: &[u8]| {
+            let mut c = tag.to_vec();
+            c.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            c.extend_from_slice(body);
+            if body.len() % 2 == 1 {
+                c.push(0);
+            }
+            c
+        };
+        let u24 = |v: u32| v.to_le_bytes()[..3].to_vec();
+        let mut vp8x = vec![0x02, 0, 0, 0];
+        vp8x.extend(u24(w - 1));
+        vp8x.extend(u24(h - 1));
+        let mut anmf = [u24(0), u24(0), u24(0), u24(0), u24(100), vec![0]].concat();
+        anmf.extend_from_slice(vp8l);
+        let body = [b"WEBP".to_vec(), chunk(b"VP8X", &vp8x), chunk(b"ANIM", &[0; 6]), chunk(b"ANMF", &anmf)].concat();
+        [b"RIFF".to_vec(), (body.len() as u32).to_le_bytes().to_vec(), body].concat()
+    }
+
+    #[test]
+    fn webp_sides_are_capped_like_jpeg_and_png() {
+        // Few pixels, but one side over MAX_DIM: refused by both decoders before decoding.
+        for (w, h) in [(MAX_DIM as u32 + 1, 8), (8, MAX_DIM as u32 + 1), (5_113_058, 8)] {
+            let data = animated(w, h);
+            for dec in [WebpDecoder::Libwebp, WebpDecoder::ImageWebp] {
+                let e = decode_gray_with(&data, dec, false).err().unwrap_or_default();
+                assert!(e.contains("exceeds"), "{w}x{h} {dec:?}: {e}");
+            }
+        }
+        // At the cap it is still a picture.
+        let data = animated(MAX_DIM as u32, 8);
+        for dec in [WebpDecoder::Libwebp, WebpDecoder::ImageWebp] {
+            let g = decode_gray_with(&data, dec, false).unwrap();
+            assert_eq!((g.w, g.h), (MAX_DIM, 8), "{dec:?}");
+        }
+    }
+
     #[test]
     fn truncated_files_fall_back_to_image_webp() {
         let data = encode(&synth(640, 361, false, 7), 640, 361, false, Some(80.0));

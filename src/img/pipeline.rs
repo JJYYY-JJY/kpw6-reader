@@ -45,7 +45,9 @@ pub fn autocrop_in(img: &Gray, r: Rect, white: u8, min_ink_permille: usize, max_
     assert!(r.x + r.w <= img.w && r.y + r.h <= img.h);
     let (w, h) = (r.w, r.h);
     let row = |y: usize| &img.px[(r.y + y) * img.w + r.x..(r.y + y) * img.w + r.x + w];
-    let ink_row = |y: usize| row(y).iter().filter(|&&v| v < white).count() * 1000 > w * min_ink_permille;
+    // Products in u64: a 32-bit usize (the Kindle) overflows on a long side.
+    let over = |count: u64, len: usize| count * 1000 > len as u64 * min_ink_permille as u64;
+    let ink_row = |y: usize| over(row(y).iter().filter(|&&v| v < white).count() as u64, w);
     let max_y = h * max_trim_pct / 100;
     let max_x = w * max_trim_pct / 100;
     let top = (0..max_y).find(|&y| ink_row(y)).unwrap_or(max_y);
@@ -54,7 +56,7 @@ pub fn autocrop_in(img: &Gray, r: Rect, white: u8, min_ink_permille: usize, max_
     // every row thrashes the cache on a 2560-row page), in strips of rows. Counts only grow, so
     // once a column passes the threshold no column beyond it can be the first ink column: those
     // stop being counted. A page with ink at its edges is done after one strip.
-    let ink_col = |c: u32| c as usize * 1000 > h * min_ink_permille;
+    let ink_col = |c: u32| over(c as u64, h);
     let (mut lc, mut rc) = (vec![0u32; max_x], vec![0u32; max_x]);
     let (mut lmax, mut rmax) = (max_x, max_x);
     for y0 in (0..h).step_by(64) {
@@ -159,13 +161,16 @@ pub fn strip_cuts(g: &Gray, r: Rect, slice: usize) -> Vec<(usize, usize)> {
 /// Largest size with the source aspect ratio that fits in (max_w, max_h).
 /// Never returns a zero dimension (extreme aspect ratios round up to 1).
 pub fn fit(src_w: usize, src_h: usize, max_w: usize, max_h: usize) -> (usize, usize) {
-    let (src_w, src_h) = (src_w.max(1), src_h.max(1));
+    // In u128: the products overflow a 32-bit usize (the Kindle) on a long side, and u128 holds
+    // any usize product. Each result is at most max_w or max_h, so it fits back in a usize.
+    let (src_w, src_h) = (src_w.max(1) as u128, src_h.max(1) as u128);
+    let (max_w, max_h) = (max_w as u128, max_h as u128);
     let (w, h) = if src_w * max_h > src_h * max_w {
         (max_w, (src_h * max_w + src_w / 2) / src_w)
     } else {
         ((src_w * max_h + src_h / 2) / src_h, max_h)
     };
-    (w.max(1), h.max(1))
+    (w.max(1) as usize, h.max(1) as usize)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1130,6 +1135,12 @@ mod tests {
         assert_eq!(fit(1800, 2560, 1264, 1680), (1181, 1680));
         assert_eq!(fit(3600, 2560, 1264, 1680), (1264, 899));
         assert_eq!(fit(4, 16384, 1272, 1696), (1, 1696));
+        // Products past usize: wrong (or a panic) before they were done in a wider type. The
+        // first is the issue's case on a 32-bit usize; the others overflow a 64-bit one too.
+        assert_eq!(fit(2_556_529, 8, 1272, 1696), (1272, 1));
+        assert_eq!(fit(8, 2_556_529, 1272, 1696), (1, 1696));
+        assert_eq!(fit(usize::MAX, usize::MAX / 2, 1272, 1696), (1272, 636));
+        assert_eq!(fit(usize::MAX / 2, usize::MAX, 1272, 1696), (848, 1696));
     }
 
     #[test]
