@@ -2234,9 +2234,15 @@ impl App {
         }
     }
 
+    /// 最近阅读 shows the last `RECENT_SHOWN`; recent.tsv keeps `RECENT_KEPT`, as many as 追更 looks
+    /// through (50 pages of 我的收藏), because 追更 and the lists' 更新 N 话 go by the chapter counts
+    /// kept there: reading 100 other comics must not make a favourite read long ago drop off 追更.
+    const RECENT_SHOWN: usize = 100;
+    const RECENT_KEPT: usize = 1000;
+
     fn add_recent(&self, c: &Comic, eps: usize) {
         let mut text = comic_tsv(&Comic { eps: eps as u64, ..c.clone() });
-        for old in self.recent().iter().filter(|o| o.id != c.id).take(99) {
+        for old in self.recent().iter().filter(|o| o.id != c.id).take(Self::RECENT_KEPT - 1) {
             text += &comic_tsv(old);
         }
         if let Err(e) = pica_cli::save(&self.recent_path(), &text) {
@@ -2284,7 +2290,7 @@ impl App {
                 Ok(Listing { comics, page: 1, pages: 1, total })
             }
             Source::Recent => {
-                let comics = self.recent();
+                let comics: Vec<Comic> = self.recent().into_iter().take(Self::RECENT_SHOWN).collect();
                 let total = comics.len() as u64;
                 Ok(Listing { comics, page: 1, pages: 1, total })
             }
@@ -4350,6 +4356,35 @@ mod tests {
         assert_eq!(a.news(), 2);
         a.add_recent(&comic(1), 10);
         assert_eq!(a.news(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 追更 goes by the chapter counts in recent.tsv: a favourite read long ago, then 150 other
+    /// comics, still has its new chapters found; 最近阅读 shows only the last 100.
+    #[test]
+    fn many_comics_read_since_do_not_drop_a_favourite_from_updates() {
+        let dir = std::env::temp_dir().join(format!("kpw6-recent-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
+        a.add_recent(&comic(1), 7);
+        for i in 2..152 {
+            a.add_recent(&comic(i), 3);
+        }
+        let now = vec![Comic { eps: 10, ..comic(1) }];
+        assert_eq!(a.updates_to_download(&now), vec![(comic(1).id, vec![8, 9, 10])]);
+        *a.updates.borrow_mut() = Some([(comic(1).id, 10)].into_iter().collect());
+        assert_eq!(a.news(), 1);
+        let (shown, _) = a.fetch_list(&Source::Recent, 1, "").unwrap();
+        assert_eq!(shown.comics.len(), App::RECENT_SHOWN);
+        assert_eq!(shown.comics[0].id, comic(151).id);
+        // The file stops at RECENT_KEPT: the oldest falls off then.
+        let more: String = (152..152 + App::RECENT_KEPT).rev().map(|i| comic_tsv(&comic(i))).collect();
+        let text = std::fs::read_to_string(a.recent_path()).unwrap();
+        std::fs::write(a.recent_path(), more + &text).unwrap();
+        a.add_recent(&comic(5000), 3);
+        assert_eq!(a.recent().len(), App::RECENT_KEPT);
+        assert!(a.updates_to_download(&now).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
