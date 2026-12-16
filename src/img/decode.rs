@@ -1251,6 +1251,130 @@ mod webp_tests {
         }
     }
 
+    /// The colour route (U/V planes for lossy, RGB(A) chroma otherwise) on files made here, so it
+    /// runs without testdata/generated: isoluminant red and green squares, which plain luma
+    /// flattens, at page size and at the smallest and thinnest sizes.
+    #[test]
+    fn colour_route_on_made_files() {
+        let squares = |w: usize, h: usize, alpha: bool| -> Vec<u8> {
+            (0..w * h)
+                .flat_map(|i| {
+                    let [r, g, b] = if (i % w / 8 + i / w / 8) % 2 == 0 { [230, 40, 40] } else { [0, 150, 60] };
+                    if alpha {
+                        vec![r, g, b, 255]
+                    } else {
+                        vec![r, g, b]
+                    }
+                })
+                .collect()
+        };
+        for (w, h) in [(64, 48), (1, 1), (1, 7), (7, 1), (9, 5)] {
+            for (kind, alpha, q) in
+                [("lossy", false, Some(95.0)), ("lossy+alpha", true, Some(95.0)), ("lossless", false, None)]
+            {
+                let mut px = squares(w, h, alpha);
+                if alpha {
+                    px[3] = 254; // keep an ALPH chunk
+                }
+                let data = encode(&px, w, h, alpha, q);
+                let name = format!("{kind} {w}x{h}");
+                let (g, chroma) = decode_page(&data, WebpDecoder::Libwebp, true).expect(&name);
+                assert_eq!((g.w, g.h), (w, h), "{name}");
+                let luma = decode_gray_with(&data, WebpDecoder::Libwebp, false).expect(&name);
+                let col = decode_gray_with(&data, WebpDecoder::Libwebp, true).expect(&name);
+                // Plain luma is the same on both decoders and on the colour route's luma plane.
+                assert!(g.px == luma.px, "{name}");
+                assert!(decode_gray_with(&data, WebpDecoder::ImageWebp, false).unwrap().px == luma.px, "{name}");
+                if !chroma.is_empty() {
+                    assert_eq!(chroma.len(), w.div_ceil(2) * h.div_ceil(2) * 2, "{name}");
+                }
+                if (w, h) == (64, 48) {
+                    assert!(!chroma.is_empty(), "{name}: no chroma");
+                    let (a, b) = (luma.px[0] as i32, luma.px[8] as i32);
+                    assert!((a - b).abs() <= 6, "{name}: luma {a} {b}");
+                    let (a, b) = (col.px[0] as i32, col.px[8] as i32);
+                    assert!((a - b).abs() >= 40, "{name}: colour {a} {b}");
+                }
+            }
+        }
+    }
+
+    /// An animated WebP: each frame is a still WebP placed at (x, y) on a `w`x`h` canvas.
+    fn animation(w: u32, h: u32, frames: &[(u32, u32, Vec<u8>)]) -> Vec<u8> {
+        let chunk = |tag: &[u8], body: &[u8]| {
+            let mut c = tag.to_vec();
+            c.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            c.extend_from_slice(body);
+            if body.len() % 2 == 1 {
+                c.push(0);
+            }
+            c
+        };
+        let u24 = |v: u32| v.to_le_bytes()[..3].to_vec();
+        let mut body = b"WEBP".to_vec();
+        body.extend(chunk(b"VP8X", &[[0x12, 0, 0, 0].to_vec(), u24(w - 1), u24(h - 1)].concat()));
+        body.extend(chunk(b"ANIM", &[255, 255, 255, 255, 0, 0]));
+        for (x, y, still) in frames {
+            // The frame's own chunks (ALPH, VP8 / VP8L), without its VP8X.
+            let mut at = 12;
+            let mut inner = Vec::new();
+            while at + 8 <= still.len() {
+                let len = u32::from_le_bytes(still[at + 4..at + 8].try_into().unwrap()) as usize;
+                let end = (at + 8 + len + len % 2).min(still.len());
+                if &still[at..at + 4] != b"VP8X" {
+                    inner.extend_from_slice(&still[at..end]);
+                }
+                at = end;
+            }
+            let (fw, fh) = WebPDecoder::new(Cursor::new(still)).unwrap().dimensions();
+            let mut anmf = [u24(x / 2), u24(y / 2), u24(fw - 1), u24(fh - 1), u24(80), vec![0]].concat();
+            anmf.extend(inner);
+            body.extend(chunk(b"ANMF", &anmf));
+        }
+        [b"RIFF".to_vec(), (body.len() as u32).to_le_bytes().to_vec(), body].concat()
+    }
+
+    /// A quick fuzz run that is not ignored, so CI does it (the big one, fuzz_tests.rs, needs
+    /// testdata/generated): mutated animations and still files never make a decoder panic.
+    #[test]
+    fn mutated_webp_never_panics() {
+        let (w, h) = (24, 18);
+        let frames = vec![
+            (0, 0, encode(&synth(w, h, false, 1), w, h, false, Some(70.0))),
+            (8, 6, encode(&synth(w, h, true, 2), w, h, true, Some(70.0))),
+            (16, 0, encode(&synth(w, h, true, 3), w, h, true, None)),
+        ];
+        let anim = animation(48, 32, &frames);
+        let g = decode_gray_with(&anim, WebpDecoder::Libwebp, false).unwrap();
+        assert_eq!((g.w, g.h), (48, 32));
+        let mut files = vec![anim];
+        files.extend(frames.into_iter().map(|f| f.2));
+        let mut st = 0x2545_F491u32;
+        let mut rnd = |n: usize| {
+            st ^= st << 13;
+            st ^= st >> 17;
+            st ^= st << 5;
+            st as usize % n.max(1)
+        };
+        for (fi, orig) in files.iter().enumerate() {
+            for i in 0..1500 {
+                let mut m = orig.clone();
+                if i % 10 == 0 {
+                    m.truncate(rnd(m.len()));
+                } else {
+                    for _ in 0..1 + rnd(4) {
+                        let at = if rnd(2) == 0 { rnd(m.len().min(96)) } else { rnd(m.len()) };
+                        m[at] = rnd(256) as u8;
+                    }
+                }
+                for (dec, color) in [(WebpDecoder::Libwebp, i % 2 == 1), (WebpDecoder::ImageWebp, false)] {
+                    let r = std::panic::catch_unwind(|| decode_gray_with(&m, dec, color));
+                    assert!(r.is_ok(), "file {fi} mutation {i} {dec:?}: panicked");
+                }
+            }
+        }
+    }
+
     /// Extra files: every *.webp in $KPW6_WEBP_DIR (e.g. ones made with PIL), else the generated
     /// test pages if tools/gen_testpages.py has been run in this checkout.
     #[test]
@@ -1453,19 +1577,78 @@ mod png_tests {
         assert!(decode_gray(&d[..30]).is_err());
     }
 
-    /// `data` with its IHDR claiming `w`x`h` (CRC fixed up; the pixel data stays as it was).
-    fn claiming(mut data: Vec<u8>, w: u32, h: u32) -> Vec<u8> {
-        assert_eq!(&data[12..16], b"IHDR");
-        data[16..20].copy_from_slice(&w.to_be_bytes());
-        data[20..24].copy_from_slice(&h.to_be_bytes());
+    /// The CRC of a PNG chunk's type and data.
+    fn crc(bytes: &[u8]) -> u32 {
         let mut crc = !0u32;
-        for &b in &data[12..29] {
+        for &b in bytes {
             crc ^= b as u32;
             for _ in 0..8 {
                 crc = if crc & 1 != 0 { 0xEDB8_8320 ^ (crc >> 1) } else { crc >> 1 };
             }
         }
-        data[29..33].copy_from_slice(&(!crc).to_be_bytes());
+        !crc
+    }
+
+    /// Quick, not ignored, so CI runs it: mutated PNGs whose chunk CRCs are fixed up again (so
+    /// the damage reaches the decoder, not just the CRC check) never make it panic.
+    #[test]
+    fn mutated_png_never_panics() {
+        use png::{BitDepth::*, ColorType::*};
+        let px: Vec<u8> = (0..40 * 30 * 8).map(|i| (i * 37 % 253) as u8).collect();
+        let files = [
+            encode(&px[..40 * 30 * 3], 40, 30, Rgb, Eight),
+            encode(&px[..40 * 30 * 4], 40, 30, Rgba, Eight),
+            encode(&px[..40 * 30 * 2], 40, 30, Grayscale, Sixteen),
+            encode(&px[..40 * 30 * 2], 40, 30, GrayscaleAlpha, Eight),
+            encode(&px[..40 * 30 / 2], 40, 30, Grayscale, Four),
+        ];
+        let mut st = 0x9E37_79B9u32;
+        let mut rnd = |n: usize| {
+            st ^= st << 13;
+            st ^= st >> 17;
+            st ^= st << 5;
+            st as usize % n.max(1)
+        };
+        for (fi, orig) in files.iter().enumerate() {
+            // Chunks: (start of the type, data length).
+            let mut chunks = Vec::new();
+            let mut at = 8;
+            while at + 12 <= orig.len() {
+                let len = u32::from_be_bytes(orig[at..at + 4].try_into().unwrap()) as usize;
+                chunks.push((at + 4, len));
+                at += 12 + len;
+            }
+            for i in 0..3000 {
+                let mut m = orig.clone();
+                if i % 10 == 0 {
+                    m.truncate(rnd(m.len()));
+                } else {
+                    let (t, len) = chunks[rnd(chunks.len())];
+                    for _ in 0..1 + rnd(4) {
+                        // Mostly the data; now and then the type itself.
+                        let k = if rnd(8) == 0 { rnd(4) } else { 4 + rnd(len) };
+                        if len > 0 || k < 4 {
+                            m[t + k] = rnd(256) as u8;
+                        }
+                    }
+                    let c = crc(&m[t..t + 4 + len]);
+                    m[t + 4 + len..t + 8 + len].copy_from_slice(&c.to_be_bytes());
+                }
+                for color in [false, true] {
+                    let r = std::panic::catch_unwind(|| decode_gray_with(&m, WebpDecoder::Libwebp, color));
+                    assert!(r.is_ok(), "file {fi} mutation {i} color={color}: panicked");
+                }
+            }
+        }
+    }
+
+    /// `data` with its IHDR claiming `w`x`h` (CRC fixed up; the pixel data stays as it was).
+    fn claiming(mut data: Vec<u8>, w: u32, h: u32) -> Vec<u8> {
+        assert_eq!(&data[12..16], b"IHDR");
+        data[16..20].copy_from_slice(&w.to_be_bytes());
+        data[20..24].copy_from_slice(&h.to_be_bytes());
+        let c = crc(&data[12..29]);
+        data[29..33].copy_from_slice(&c.to_be_bytes());
         data
     }
 

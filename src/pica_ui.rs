@@ -3858,7 +3858,7 @@ mod tests {
     /// goes back to where 登录 was asked for.
     #[test]
     fn login_on_screen() {
-        if Fonts::load().is_err() {
+        if Fonts::for_test().is_none() {
             return;
         }
         let f = crate::pica_cli::tests::fake();
@@ -4029,7 +4029,7 @@ mod tests {
     }
 
     fn app() -> Option<App> {
-        Fonts::load().ok()?;
+        Fonts::for_test()?;
         let dir = std::env::temp_dir().join(format!("kpw6-pica-ui-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
@@ -4051,7 +4051,7 @@ mod tests {
     /// Deleting the comic being downloaded moves the queue on: the next comic starts.
     #[test]
     fn deleting_the_running_download_starts_the_next_one() {
-        if Fonts::load().is_err() {
+        if Fonts::for_test().is_none() {
             return;
         }
         let f = crate::pica_cli::tests::fake();
@@ -4095,7 +4095,7 @@ mod tests {
 
     #[test]
     fn updates_download_their_new_chapters() {
-        if Fonts::load().is_err() {
+        if Fonts::for_test().is_none() {
             return;
         }
         let dir = std::env::temp_dir().join(format!("kpw6-updates-{}", std::process::id()));

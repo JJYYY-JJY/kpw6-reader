@@ -534,7 +534,7 @@ mod tests {
 
     #[test]
     fn menu_draws_inside_the_page() {
-        let Ok(f) = Fonts::load() else { return };
+        let Some(f) = Fonts::for_test() else { return };
         let page = Gray::new(1272, 1696, 0x88);
         let chapters: Vec<String> = (1..=45).map(|i| format!("第 {i} 话 · 标题")).collect();
         let info = Info {

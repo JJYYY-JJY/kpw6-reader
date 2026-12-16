@@ -40,7 +40,10 @@ jobs:
       # desktop stand-in for the Kindle's STHeiti; without it CJK glyphs have no width.
       - run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends fonts-noto-cjk fonts-dejavu-core
       # Host unit tests; the slow #[ignore] ones (corpus, fuzz, dither/upscale reports) stay out.
+      # KPW6_REQUIRE_FONTS: the text tests fail, not skip, if the CJK font above is missing.
       - run: cargo test --locked
+        env:
+          KPW6_REQUIRE_FONTS: "1"
 
   clippy:
     name: clippy
