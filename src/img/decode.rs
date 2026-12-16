@@ -144,9 +144,16 @@ pub fn jpeg_quality(data: &[u8]) -> Option<u32> {
             } else {
                 seg.get(1..65)?.iter().map(|&v| v as u32).collect()
             };
-            let scale = vals.iter().sum::<u32>() as f64 * 100.0 / STD.iter().sum::<u32>() as f64;
-            let q = if scale <= 100.0 { (200.0 - scale) / 2.0 } else { 5000.0 / scale };
-            return Some(q.round().clamp(1.0, 100.0) as u32);
+            // The quality whose table (built as libjpeg builds it, rounded and clamped to 1..255,
+            // or 1..32767 for 16-bit tables) has the closest sum: exact for IJG/Pillow files,
+            // q100 (all ones) and q1..19 (clamped at 255) included.
+            let sum: i64 = vals.iter().map(|&v| v as i64).sum();
+            let max = if wide { 32767 } else { 255 };
+            let table_sum = |q: i64| -> i64 {
+                let scale = if q < 50 { 5000 / q } else { 200 - 2 * q };
+                STD.iter().map(|&b| ((b as i64 * scale + 50) / 100).clamp(1, max)).sum()
+            };
+            return (1..=100).min_by_key(|&q| ((table_sum(q) - sum).abs(), -q)).map(|q| q as u32);
         }
         i += 2 + len;
     }
@@ -657,6 +664,23 @@ mod tests {
             return f64::INFINITY;
         }
         10.0 * (255.0f64.powi(2) / (se / a.len() as f64)).log10()
+    }
+
+    #[test]
+    fn jpeg_quality_of_ijg_tables() {
+        // The fixtures (Pillow, quality 90 and 95), and hand-made DQT segments.
+        for (name, q) in [("rgb420.jpg", 90), ("gray.jpg", 90), ("smooth.jpg", 95)] {
+            assert_eq!(jpeg_quality(&fixture(name)), Some(q), "{name}");
+        }
+        assert_eq!(jpeg_quality(&[0xFF, 0xD8, 0xFF, 0xD9]), None);
+        let dqt = |vals: &[u8]| {
+            let mut d = vec![0xFF, 0xD8, 0xFF, 0xDB, 0, 67, 0];
+            d.extend_from_slice(vals);
+            d
+        };
+        // All ones is quality 100 (not 99); all 255 is one of the lowest.
+        assert_eq!(jpeg_quality(&dqt(&[1; 64])), Some(100));
+        assert!(jpeg_quality(&dqt(&[255; 64])).unwrap() <= 2);
     }
 
     #[test]

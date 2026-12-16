@@ -896,6 +896,11 @@ impl<'a> Reader<'a> {
         Ok(p)
     }
 
+    /// Showing file `i` has to download it first (an online page not on the Kindle yet).
+    fn needs_download(&self, i: usize) -> bool {
+        !self.cache.contains_key(&i) && matches!(self.o.pages.get(i), Some(book::Page::Remote(r)) if !r.cache.is_file())
+    }
+
     /// The size of the page shown at `p` (it is centred on the screen).
     fn shown_size(&self, p: Pos) -> Option<(usize, usize)> {
         self.cache.get(&p.0)?.get(p.1).map(|g| (g.w, g.h))
@@ -963,7 +968,7 @@ fn cmd_flip(o: &Opts) -> Result<(), String> {
     // Only on the Kindle by default: never drop state files into a host's /mnt/us.
     let bm = Bookmark::new(o, Path::new("/mnt/us/kpw6").is_dir().then_some(DEFAULT_STATE));
     let title = o.files.iter().map(|f| Path::new(f).file_name().map_or(f.clone(), |n| n.to_string_lossy().into_owned())).collect::<Vec<_>>().join(", ");
-    flip_loop(&mut d, &mut t, o, &bm, &ReadCtx { stop_at_end: false, title: &title, chapters: &[], current: 0, busy: &|| false })?;
+    flip_loop(&mut d, &mut t, o, &bm, &ReadCtx { stop_at_end: false, title: &title, chapters: &[], current: 0, busy: &|| false, flip_dir: false })?;
     Ok(())
 }
 
@@ -979,6 +984,8 @@ struct ReadCtx<'a> {
     /// Work going on in the background (a download) that the idle timeout waits for: it counts
     /// from the later of the last tap and the end of that work.
     busy: &'a dyn Fn() -> bool,
+    /// The menu offers to switch the page direction (Outcome::Direction).
+    flip_dir: bool,
 }
 
 /// Why `flip_loop` returned.
@@ -994,6 +1001,9 @@ enum Outcome {
     Chapter(bool),
     /// A chapter picked from the menu's list (index into `ReadCtx::chapters`).
     Goto(usize),
+    /// The page direction switched in the menu (only with `ReadCtx::flip_dir`): the caller
+    /// saves it and opens the chapter again where it was.
+    Direction,
 }
 
 /// The reader on an open screen and touchscreen. A forward turn on the last page returns
@@ -1109,17 +1119,23 @@ fn flip_loop(d: &mut Display, t: &mut TouchDevice, o: &Opts, bm: &Bookmark, ctx:
                     chapters: ctx.chapters,
                     current: ctx.current,
                     rtl: !o.ltr,
+                    flip_dir: ctx.flip_dir,
                 };
                 match menu::run(d, t, f, &info, &mut last_input, idle)? {
                     menu::Out::Quit => return Ok(Outcome::Quit),
                     menu::Out::Chapter(next) => return Ok(Outcome::Chapter(next)),
                     menu::Out::Goto(i) => return Ok(Outcome::Goto(i)),
+                    menu::Out::Direction => return Ok(Outcome::Direction),
                     menu::Out::Close => {
                         failed = None;
                         r.show(d, cur, heading, false)?;
                     }
                     menu::Out::Jump(p) => {
                         let fwd = p > cur.0;
+                        if r.needs_download(p) {
+                            show_loading(d, &mut fonts, p);
+                        }
+                        let t_show = Instant::now();
                         match r.show(d, (p, 0), fwd, true) {
                             Ok(np) => {
                                 (cur, heading, failed) = (np, fwd, None);
@@ -1129,6 +1145,9 @@ fn flip_loop(d: &mut Display, t: &mut TouchDevice, o: &Opts, bm: &Bookmark, ctx:
                                 show_failed(d, &mut fonts, p, &e)?;
                                 failed = Some(((p, 0), fwd));
                             }
+                        }
+                        if t_show.elapsed() > Duration::from_millis(SLOW_PAGE_MS) {
+                            drop_stale_taps(t, &mut down_at)?;
                         }
                     }
                 }
@@ -1161,6 +1180,10 @@ fn flip_loop(d: &mut Display, t: &mut TouchDevice, o: &Opts, bm: &Bookmark, ctx:
                 }
                 continue;
             };
+            let t_show = Instant::now();
+            if r.needs_download(target.0) {
+                show_loading(d, &mut fonts, target.0);
+            }
             match r.show(d, target, fwd, after_error) {
                 Ok(p) => {
                     (cur, heading) = (p, fwd);
@@ -1170,6 +1193,12 @@ fn flip_loop(d: &mut Display, t: &mut TouchDevice, o: &Opts, bm: &Bookmark, ctx:
                     show_failed(d, &mut fonts, target.0, &e)?;
                     failed = Some((target, fwd));
                 }
+            }
+            // Taps made while a slow page was coming were aimed at the page before it: they go
+            // (an impatient double tap would otherwise skip the page just loaded).
+            if t_show.elapsed() > Duration::from_millis(SLOW_PAGE_MS) {
+                drop_stale_taps(t, &mut down_at)?;
+                break;
             }
         }
     }
@@ -1192,6 +1221,43 @@ pub(crate) fn explain(e: String) -> String {
     match wifi_hint(&e, std::fs::read_to_string("/sys/class/net/wlan0/operstate").ok().as_deref()) {
         Some(h) => format!("{h}\n\n{e}"),
         None => e,
+    }
+}
+
+/// A page turn that took longer than this: the taps made meanwhile are dropped.
+const SLOW_PAGE_MS: u64 = 700;
+
+/// After a slow page: the touches waiting to be read (and a press begun meanwhile) were aimed at
+/// the page before it, so they go; an impatient double tap would otherwise skip the new page.
+fn drop_stale_taps(t: &mut TouchDevice, down_at: &mut Option<(usize, usize, Duration)>) -> Result<(), String> {
+    let stale = t.poll(Duration::ZERO).map_err(|e| e.to_string())?;
+    let taps = stale.iter().filter(|e| matches!(e.phase, Phase::Up)).count() + usize::from(down_at.take().is_some());
+    if taps > 0 {
+        println!("slow page: {taps} taps made meanwhile dropped");
+    }
+    Ok(())
+}
+
+/// Page file `file` (0-based) has to be downloaded first: a small box at the bottom says so (DU,
+/// no flash; the page covers it when it comes), so a slow image server does not look like a
+/// tap that did nothing.
+fn show_loading(d: &mut Display, fonts: &mut Option<ui::Fonts>, file: usize) {
+    println!("page {} loading", file + 1);
+    if fonts.is_none() {
+        *fonts = ui::Fonts::load().map_err(|e| elog!("menu: {e}")).ok();
+    }
+    let Some(f) = fonts.as_ref() else { return };
+    let text = format!("正在下载第 {} 页…", file + 1);
+    let size = 34.0;
+    let (bw, bh) = ((f.width(size, &text) + 80).min(d.w()), 100);
+    let mut g = Gray::new(bw, bh, 255);
+    ui::frame(&mut g, ui::Rect::new(0, 0, bw, bh), 3, 0);
+    let lh = (size * 1.3) as usize;
+    f.draw(&mut g, 40, (bh.saturating_sub(lh)) / 2 + 4, size, 0, &text, ui::Rect::new(0, 0, bw, bh));
+    let (x, y) = ((d.w() - bw) / 2, d.h().saturating_sub(bh + 80));
+    d.blit(&g, x, y);
+    if let Err(e) = d.refresh(x, y, bw, bh, wfm_by_name("DU").unwrap(), false, false) {
+        elog!("loading box: {e}");
     }
 }
 
@@ -1302,7 +1368,7 @@ mod tests {
 
     #[test]
     fn wifi_is_named_when_it_is_down() {
-        let net = "网络错误（重试 3 次）：picaapi.picacomic.com: io: failed to lookup address";
+        let net = "网络错误（试了 1 次）：picaapi.picacomic.com: io: failed to lookup address";
         let img = "图片下载失败：s3.picacomic.com: timeout";
         for wlan in ["down\n", "dormant", "lowerlayerdown"] {
             assert!(wifi_hint(net, Some(wlan)).is_some() && wifi_hint(img, Some(wlan)).is_some(), "{wlan}");

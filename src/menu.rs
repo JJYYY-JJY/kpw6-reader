@@ -27,6 +27,8 @@ pub struct Info<'a> {
     pub current: usize,
     /// Manga order: page 1 sits at the right end of the progress bar.
     pub rtl: bool,
+    /// The direction can be switched here (for this comic or folder).
+    pub flip_dir: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,6 +42,8 @@ pub enum Out {
     Chapter(bool),
     /// Chapter i of `Info::chapters`, picked from the list.
     Goto(usize),
+    /// Switch the page direction (of this comic or folder).
+    Direction,
 }
 
 impl Info<'_> {
@@ -60,6 +64,7 @@ enum Hit {
     Close,
     /// The chapter list.
     Toc,
+    Direction,
 }
 
 /// Front light level 0..=max through powerd (None off a Kindle).
@@ -187,8 +192,20 @@ fn draw(f: &Fonts, page: &Gray, info: &Info, shown: usize, light: Option<(i32, i
     let py = h - PANEL;
     ui::fill(&mut g, Rect::new(0, py, w, PANEL), WHITE);
     ui::fill(&mut g, Rect::new(0, py, w, 4), BLACK);
-    let label = format!("第 {} 页，共 {} 页{}", shown + 1, info.pages, if info.rtl { "（从右往左）" } else { "" });
+    let label = format!("第 {} 页，共 {} 页", shown + 1, info.pages);
     f.draw(&mut g, PAD, py + 22, T_SMALL, GRAY, &label, Rect::new(0, py, w, PANEL));
+    // The direction, after it: a button when it can be switched here.
+    let dir = if info.rtl { "从右往左" } else { "从左往右" };
+    let dx = PAD + f.width(T_SMALL, &label) + 24;
+    if info.flip_dir {
+        let text = format!("{dir} · 换");
+        let r = Rect::new(dx, py + 12, f.width(T_SMALL, &text) + 36, 56);
+        ui::frame(&mut g, r, 2, BLACK);
+        f.draw(&mut g, r.x + 18, py + 22, T_SMALL, BLACK, &text, r);
+        hits.push((r, Hit::Direction));
+    } else {
+        f.draw(&mut g, dx, py + 22, T_SMALL, GRAY, &format!("（{dir}）"), Rect::new(0, py, w, PANEL));
+    }
     let status = status_text(clock(), battery());
     let sw = f.width(T_SMALL, &status);
     f.draw(&mut g, w - PAD - sw, py + 22, T_SMALL, GRAY, &status, Rect::new(w / 2, py, w / 2, PANEL));
@@ -407,6 +424,7 @@ pub fn run(d: &mut Display, t: &mut TouchDevice, f: &Fonts, info: &Info, last_in
                         Some(Hit::Quit) if at == first => return Ok(Out::Quit),
                         Some(Hit::Close) if at == first => return Ok(Out::Close),
                         Some(Hit::Chapter(n)) if at == first => return Ok(Out::Chapter(n)),
+                        Some(Hit::Direction) if at == first => return Ok(Out::Direction),
                         Some(Hit::Toc) if at == first => match toc(d, t, f, info, last_input, idle)? {
                             Some(k) if k == info.current => return Ok(Out::Close),
                             Some(k) => return Ok(Out::Goto(k)),
@@ -453,14 +471,14 @@ mod tests {
     fn bar_maps_both_ways_in_both_directions() {
         let bar = bar_rect(1272, 1696);
         for rtl in [false, true] {
-            let info = Info { title: "t", page: 0, pages: 37, chapters: &[], current: 0, rtl };
+            let info = Info { title: "t", page: 0, pages: 37, chapters: &[], current: 0, rtl, flip_dir: false };
             for p in 0..37 {
                 assert_eq!(page_at(x_of(p, bar, &info), bar, &info), p);
             }
             let left = page_at(0, bar, &info);
             assert_eq!(left, if rtl { 36 } else { 0 });
         }
-        let one = Info { title: "t", page: 0, pages: 1, chapters: &[], current: 0, rtl: true };
+        let one = Info { title: "t", page: 0, pages: 1, chapters: &[], current: 0, rtl: true, flip_dir: false };
         assert_eq!(page_at(700, bar, &one), 0);
     }
 
@@ -479,14 +497,20 @@ mod tests {
         let Ok(f) = Fonts::load() else { return };
         let page = Gray::new(1272, 1696, 0x88);
         let chapters: Vec<String> = (1..=45).map(|i| format!("第 {i} 话 · 标题")).collect();
-        let info = Info { title: "第 3 话 · 一个很长很长很长很长很长很长很长很长很长很长的标题", page: 5, pages: 20, chapters: &chapters[..3], current: 2, rtl: true };
+        let info = Info { title: "第 3 话 · 一个很长很长很长很长很长很长很长很长很长很长的标题", page: 5, pages: 20, chapters: &chapters[..3], current: 2, rtl: true, flip_dir: true };
         let (g, hits) = draw(&f, &page, &info, 5, Some((0, 24)));
         assert_eq!((g.w, g.h), (1272, 1696));
         for (r, _) in &hits {
             assert!(r.x + r.w <= 1272 && r.y + r.h <= 1696, "{r:?}");
         }
         let has = |h: Hit| hits.iter().any(|(_, x)| *x == h);
-        assert!(has(Hit::Chapter(false)) && !has(Hit::Chapter(true)) && has(Hit::Light(1)) && !has(Hit::Light(-1)) && has(Hit::Toc));
+        assert!(has(Hit::Chapter(false)) && !has(Hit::Chapter(true)) && has(Hit::Light(1)) && !has(Hit::Light(-1)) && has(Hit::Toc) && has(Hit::Direction));
+        // No two targets overlap.
+        for (i, (a, _)) in hits.iter().enumerate() {
+            for (b, _) in hits.iter().skip(i + 1).filter(|(_, h)| *h != Hit::Close) {
+                assert!(a.x + a.w <= b.x || b.x + b.w <= a.x || a.y + a.h <= b.y || b.y + b.h <= a.y, "{a:?} {b:?}");
+            }
+        }
         // The page shows between the bars.
         assert_eq!(g.px[800 * 1272 + 600], 0x88);
         // The list: every chapter on exactly one screen, inside it, the current one included.

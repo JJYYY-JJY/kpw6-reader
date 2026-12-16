@@ -200,6 +200,39 @@ pub fn open(args: &[String]) -> Result<Vec<Page>, String> {
 /// Archives read as books.
 pub const ARCHIVE_EXT: [&str; 3] = ["cbz", "zip", "epub"];
 
+/// The page order a book says it has: Some(true) left to right, Some(false) right to left
+/// (manga), None when it does not say. EPUB: the spine's page-progression-direction (KCC writes
+/// it); CBZ/ZIP: ComicInfo.xml's <Manga> (YesAndRightToLeft, or No).
+pub fn direction(path: &Path) -> Option<bool> {
+    let a = path.to_string_lossy();
+    if !has_ext(&a, &ARCHIVE_EXT) {
+        return None;
+    }
+    let entries = read_central_directory(path).ok()?;
+    let f = File::open(path).ok()?;
+    let read = |pick: &dyn Fn(&str) -> bool| -> Option<String> {
+        let e = entries.iter().find(|e| pick(&e.name))?;
+        (e.usize <= 4 << 20).then(|| read_entry_from(&f, e).ok()).flatten().map(|b| String::from_utf8_lossy(&b).into_owned())
+    };
+    if has_ext(&a, &["epub"]) {
+        let container = read(&|n| n == "META-INF/container.xml")?;
+        let opf_path = tags(&container, "rootfile").into_iter().find_map(|t| attr(t, "full-path"))?;
+        let opf = read(&|n| n == opf_path)?;
+        return match tags(&opf, "spine").first().and_then(|t| attr(t, "page-progression-direction")).as_deref() {
+            Some("rtl") => Some(false),
+            Some("ltr") => Some(true),
+            _ => None,
+        };
+    }
+    let info = read(&|n| n.rsplit('/').next().is_some_and(|b| b.eq_ignore_ascii_case("ComicInfo.xml")))?;
+    let manga = info.split_once("<Manga>")?.1.split_once("</Manga>")?.0.trim().to_ascii_lowercase();
+    match manga.as_str() {
+        "yesandrighttoleft" => Some(false),
+        "no" => Some(true),
+        _ => None,
+    }
+}
+
 /// The images of an EPUB in reading order: the spine's documents in turn, each one's images in
 /// the order it shows them (an image item in the spine is a page itself). None when the
 /// container or the package cannot be read, or they name no image that is in the archive.
@@ -646,6 +679,28 @@ mod tests {
         assert_eq!(join_href("OEBPS/Text", "../Images/a%20b.jpg#f"), "OEBPS/Images/a b.jpg");
         assert_eq!(join_href("", "/x/./y.png"), "x/y.png");
         assert_eq!(attr(r#" id="a" xlink:href='q&amp;r' href="h""#, "href").as_deref(), Some("h"));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn books_say_which_way_they_read() {
+        let d = tmpdir("direction");
+        let container = br#"<container><rootfiles><rootfile full-path="c.opf"/></rootfiles></container>"#;
+        let cases: [(&str, Vec<(&str, &[u8], bool)>, Option<bool>); 7] = [
+            ("rtl.epub", vec![("META-INF/container.xml", container, false), ("c.opf", br#"<package><spine toc="ncx" page-progression-direction="rtl"></spine></package>"#, true)], Some(false)),
+            ("ltr.epub", vec![("META-INF/container.xml", container, false), ("c.opf", br#"<package><spine page-progression-direction='ltr'/></package>"#, false)], Some(true)),
+            ("none.epub", vec![("META-INF/container.xml", container, false), ("c.opf", b"<package><spine></spine></package>", false)], None),
+            ("manga.cbz", vec![("ComicInfo.xml", b"<ComicInfo><Manga>YesAndRightToLeft</Manga></ComicInfo>", true), ("1.jpg", b"x", false)], Some(false)),
+            ("comic.cbz", vec![("sub/comicinfo.xml", b"<ComicInfo><Manga> No </Manga></ComicInfo>", false)], Some(true)),
+            ("yes.cbz", vec![("ComicInfo.xml", b"<ComicInfo><Manga>Yes</Manga></ComicInfo>", false)], None),
+            ("plain.zip", vec![("1.jpg", b"x", false)], None),
+        ];
+        for (name, entries, want) in cases {
+            let p = d.join(name);
+            std::fs::write(&p, zip(&entries)).unwrap();
+            assert_eq!(direction(&p), want, "{name}");
+        }
+        assert_eq!(direction(&d), None);
         std::fs::remove_dir_all(&d).unwrap();
     }
 

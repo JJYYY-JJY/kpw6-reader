@@ -189,7 +189,9 @@ pub(crate) fn save(path: &Path, text: &str) -> Result<(), String> {
     std::fs::rename(&tmp, path).map_err(err)
 }
 
-pub(crate) fn load_net(dir: &Path) -> Result<Net, String> {
+/// The settings in net.conf alone: what a change is made to and saved from ($KPW6_PICA_API is
+/// for this run only and never goes into the file).
+fn load_net_file(dir: &Path) -> Result<Net, String> {
     let mut net = Net::default();
     if let Ok(text) = std::fs::read_to_string(dir.join("net.conf")) {
         for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
@@ -197,6 +199,12 @@ pub(crate) fn load_net(dir: &Path) -> Result<Net, String> {
             set_net(&mut net, k.trim(), v.trim())?;
         }
     }
+    Ok(net)
+}
+
+/// The network settings in effect: net.conf, with $KPW6_PICA_API over its api.
+pub(crate) fn load_net(dir: &Path) -> Result<Net, String> {
+    let mut net = load_net_file(dir)?;
     if let Some(api) = std::env::var_os("KPW6_PICA_API") {
         net.api = api.to_string_lossy().into_owned();
     }
@@ -224,7 +232,7 @@ pub(crate) fn net_value(net: &Net, key: &str) -> String {
 /// Network setting `key` set to the next of its choices, saved; returns the net.conf text.
 pub(crate) fn cycle_net(dir: &Path, key: &str) -> Result<Net, String> {
     let (_, _, choices) = NET_ITEMS.iter().find(|i| i.0 == key).ok_or("没有这个网络设置")?;
-    let mut n = load_net(dir)?;
+    let mut n = load_net_file(dir)?;
     if key == "ip" && n.proxy.is_some() {
         return Err("已经设置了代理（proxy），线路用不上；要改请在命令行：kpw6 pica net proxy=off".into());
     }
@@ -232,7 +240,7 @@ pub(crate) fn cycle_net(dir: &Path, key: &str) -> Result<Net, String> {
     let k = choices.iter().position(|c| c.0 == now).map_or(0, |k| (k + 1) % choices.len());
     set_net(&mut n, key, choices[k].0)?;
     save(&dir.join("net.conf"), &net_text(&n))?;
-    Ok(n)
+    load_net(dir)
 }
 
 fn set_net(net: &mut Net, k: &str, v: &str) -> Result<(), String> {
@@ -264,14 +272,24 @@ fn set_net(net: &mut Net, k: &str, v: &str) -> Result<(), String> {
             }
             net.quality = v.to_string();
         }
-        _ => return Err(format!("没有 {k} 这个设置（可用：ip、proxy、quality）")),
+        _ => return Err(format!("没有 {k} 这个设置（可用：ip、proxy、quality、api）")),
     }
     Ok(())
 }
 
+/// net.conf's text for `net` (api= only when it is not the usual server).
+/// Keep a new login's token. The favourites saved for offline (cache/lists/fav.tsv) may be
+/// another account's: they go, and the next online 我的收藏 saves this one's.
+pub(crate) fn save_token(dir: &Path, token: &str) -> Result<(), String> {
+    save(&dir.join("token"), token)?;
+    let _ = std::fs::remove_file(dir.join("cache").join("lists").join("fav.tsv"));
+    Ok(())
+}
+
 pub(crate) fn net_text(net: &Net) -> String {
+    let api = if net.api == pica::API { String::new() } else { format!("api={}\n", net.api) };
     format!(
-        "ip={}\nproxy={}\nquality={}\n",
+        "ip={}\nproxy={}\nquality={}\n{api}",
         net.ip.map(|i| i.to_string()).unwrap_or_else(|| "off".into()),
         net.proxy.as_deref().unwrap_or("off"),
         net.quality
@@ -336,7 +354,7 @@ fn login(dir: &Path, rest: &[String]) -> Result<(), String> {
     let c = Client::new(load_net(dir)?, None)?;
     let token = c.login(&email, &password)?;
     drop(password);
-    save(&dir.join("token"), &token)?;
+    save_token(dir, &token)?;
     println!("登录成功，令牌已保存到 {}", dir.join("token").display());
     if let Some(s) = pica::token_expires_in(&token) {
         println!("令牌约 {} 天后过期，过期后重新 login 即可", s / 86_400);
@@ -676,6 +694,98 @@ pub(crate) fn trim_dir(dir: &Path, max: u64, to: u64) -> (usize, u64) {
     (n, freed)
 }
 
+/// In a comic's cache folder: it was downloaded on purpose (下载全部 or one chapter), so the
+/// reading-cache limit leaves it alone.
+pub(crate) const KEEP: &str = "keep";
+
+/// The limits for pages read online (cache-limit.txt): stored value, label, bytes (0: none).
+pub(crate) const CACHE_LIMITS: [(&str, &str, u64); 4] = [("1g", "1 GB", 1 << 30), ("2g", "2 GB", 2 << 30), ("500m", "500 MB", 500 << 20), ("off", "不限", 0)];
+
+/// The reading-cache limit chosen (index into CACHE_LIMITS; 1 GB unless set).
+pub(crate) fn cache_limit(dir: &Path) -> usize {
+    let v = std::fs::read_to_string(dir.join("cache-limit.txt")).unwrap_or_default();
+    CACHE_LIMITS.iter().position(|l| l.0 == v.trim()).unwrap_or(0)
+}
+
+pub(crate) fn set_cache_limit(dir: &Path, i: usize) -> Result<(), String> {
+    save(&dir.join("cache-limit.txt"), &format!("{}\n", CACHE_LIMITS[i % CACHE_LIMITS.len()].0))
+}
+
+/// Comic `id` was downloaded on purpose (see KEEP).
+pub(crate) fn mark_kept(dir: &Path, id: &str) {
+    let cdir = dir.join("cache").join(id);
+    if let Err(e) = std::fs::create_dir_all(&cdir).and_then(|_| std::fs::write(cdir.join(KEEP), b"")) {
+        elog!("{}: {e}", cdir.display());
+    }
+}
+
+/// Chapter `order` of comic `id` was just opened: the reading-cache limit deletes the chapters
+/// opened longest ago first (the folder's time says when).
+pub(crate) fn touch_chapter(dir: &Path, id: &str, order: u64) {
+    let p = dir.join("cache").join(id).join(order.to_string());
+    if let Ok(f) = std::fs::File::open(&p) {
+        let _ = f.set_modified(std::time::SystemTime::now());
+    }
+}
+
+/// Keep the chapters read online (comics not downloaded on purpose) under `max` bytes: past
+/// it, delete whole chapters, opened longest ago first, until 3/4 of it is left. The chapter
+/// each comic was left at stays. The first time (cache/.kept-v1 missing), everything already
+/// in the cache counts as downloaded: what was there before this limit existed is not touched.
+/// Chapters deleted and bytes freed.
+pub(crate) fn trim_reading_cache(dir: &Path, max: u64) -> (usize, u64) {
+    let root = dir.join("cache");
+    let Ok(rd) = std::fs::read_dir(&root) else { return (0, 0) };
+    let comics: Vec<(String, PathBuf)> = rd
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter_map(|e| Some((e.file_name().to_str()?.to_string(), e.path())))
+        .filter(|(id, _)| id != "covers" && id != "lists")
+        .collect();
+    let flag = root.join(".kept-v1");
+    if !flag.exists() {
+        for (id, _) in &comics {
+            mark_kept(dir, id);
+        }
+        let _ = std::fs::write(&flag, b"");
+        return (0, 0);
+    }
+    if max == 0 {
+        return (0, 0);
+    }
+    let left_at = last_eps(dir);
+    let mut chapters: Vec<(std::time::SystemTime, u64, PathBuf)> = Vec::new();
+    for (id, cdir) in &comics {
+        if cdir.join(KEEP).exists() {
+            continue;
+        }
+        let Ok(rd) = std::fs::read_dir(cdir) else { continue };
+        for e in rd.flatten() {
+            let Some(order) = e.file_name().to_str().and_then(|n| n.parse::<u64>().ok()) else { continue };
+            if left_at.get(id) == Some(&order) {
+                continue;
+            }
+            let Some(at) = e.metadata().ok().filter(|m| m.is_dir()).and_then(|m| m.modified().ok()) else { continue };
+            chapters.push((at, dir_bytes(&e.path()), e.path()));
+        }
+    }
+    let mut total: u64 = chapters.iter().map(|c| c.1).sum();
+    if total <= max {
+        return (0, 0);
+    }
+    chapters.sort();
+    let (mut n, mut freed) = (0, 0);
+    for (_, len, path) in chapters {
+        if total <= max / 4 * 3 {
+            break;
+        }
+        if std::fs::remove_dir_all(&path).is_ok() {
+            (total, n, freed) = (total - len, n + 1, freed + len);
+        }
+    }
+    (n, freed)
+}
+
 /// The cover thumbnails kept on disk: at most 48 MB (about 1500 covers), trimmed to 32 MB.
 pub(crate) const COVERS_MAX: u64 = 48 << 20;
 pub(crate) const COVERS_TO: u64 = 32 << 20;
@@ -690,6 +800,8 @@ pub(crate) struct Cached {
     pub bytes: u64,
     /// Last change: a chapter or page added.
     pub at: std::time::SystemTime,
+    /// Downloaded on purpose (not only pages read online, which the cache limit may delete).
+    pub kept: bool,
 }
 
 /// The comics in the cache, most recently changed first.
@@ -721,7 +833,7 @@ pub(crate) fn cached(dir: &Path) -> Vec<Cached> {
             let listed = std::fs::read_to_string(cdir.join("eps.tsv")).map(|t| t.lines().count()).unwrap_or(0);
             let mtime = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
             let at = chapters.iter().filter_map(|p| mtime(p)).chain(mtime(&cdir)).max()?;
-            Some(Cached { comic: Comic { id: id.clone(), ..comic }, eps: listed.max(chapters.len()), done: complete_eps(dir, &id).len(), bytes: dir_bytes(&cdir), at })
+            Some(Cached { comic: Comic { id: id.clone(), ..comic }, eps: listed.max(chapters.len()), done: complete_eps(dir, &id).len(), bytes: dir_bytes(&cdir), at, kept: cdir.join(KEEP).exists() })
         })
         .collect();
     out.sort_by(|a, b| b.at.cmp(&a.at));
@@ -750,12 +862,14 @@ fn cache_cmd(dir: &Path, rest: &[String]) -> Result<(), String> {
     }
     let all = cached(dir);
     for c in &all {
-        println!("{}  {:>8}  完整 {}/{} 话  {}", c.comic.id, human_bytes(c.bytes), c.done, c.eps, c.comic.title);
+        println!("{}  {:>8}  完整 {}/{} 话  {}  {}", c.comic.id, human_bytes(c.bytes), c.done, c.eps, if c.kept { "下载的" } else { "读过的" }, c.comic.title);
     }
     let total: u64 = all.iter().map(|c| c.bytes).sum();
     let free = free_bytes(dir).map(human_bytes).unwrap_or_else(|| "?".into());
     let covers = dir_bytes(&dir.join("cache").join("covers"));
     println!("共 {} 本，{}（另有封面缓存 {}，上限 {}）；剩余空间 {free}", all.len(), human_bytes(total), human_bytes(covers), human_bytes(COVERS_MAX));
+    let read: u64 = all.iter().filter(|c| !c.kept).map(|c| c.bytes).sum();
+    println!("读过的（不是下载的）{}，上限 {}", human_bytes(read), CACHE_LIMITS[cache_limit(dir)].1);
     Ok(())
 }
 
@@ -785,6 +899,7 @@ pub(crate) struct Download {
 impl Download {
     pub fn start(dir: &Path, id: &str, orders: Vec<u64>) -> Result<Download, String> {
         let c = client(dir, true)?;
+        mark_kept(dir, id);
         let fetch: Arc<dyn Fetch> = Arc::new(Images(client(dir, true)?));
         let status = Arc::new(Mutex::new(DlStatus { eps_total: orders.len(), ..Default::default() }));
         let stop = Arc::new(AtomicBool::new(false));
@@ -949,8 +1064,8 @@ fn get(dir: &Path, rest: &[String]) -> Result<(), String> {
 }
 
 fn net(dir: &Path, rest: &[String]) -> Result<(), String> {
-    let mut n = load_net(dir)?;
     if !rest.is_empty() {
+        let mut n = load_net_file(dir)?;
         for kv in rest {
             let (k, v) = kv.split_once('=').ok_or(format!("要写成 键=值，不是 {kv}"))?;
             set_net(&mut n, k, v)?;
@@ -962,7 +1077,7 @@ fn net(dir: &Path, rest: &[String]) -> Result<(), String> {
         print!("已保存：\n{}", net_text(&n));
         return Ok(());
     }
-    print!("当前设置：\n{}", net_text(&n));
+    print!("当前设置：\n{}", net_text(&load_net(dir)?));
     let c = client(dir, false)?;
     match c.probe() {
         Ok(m) => println!("API：{m}"),
@@ -1213,6 +1328,55 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn reading_cache_limit_spares_downloads() {
+        let dir = std::env::temp_dir().join(format!("kpw6-readcache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let chapter = |id: &str, order: u64, age: u64| {
+            let e = dir.join("cache").join(id).join(order.to_string());
+            std::fs::create_dir_all(&e).unwrap();
+            std::fs::write(e.join("0001.jpg"), vec![0u8; 1000]).unwrap();
+            let f = std::fs::File::open(&e).unwrap();
+            f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(age * 100)).unwrap();
+        };
+        // There before the limit existed: counted as downloaded the first time, never trimmed.
+        chapter("old", 1, 50);
+        assert_eq!(trim_reading_cache(&dir, 1), (0, 0));
+        assert!(dir.join("cache/old/keep").exists() && dir.join("cache/.kept-v1").exists());
+        // Read online since: "aaa" chapters 1–4 (1 opened longest ago); 3 is where it was left.
+        for (order, age) in [(1, 40), (2, 30), (3, 35), (4, 10)] {
+            chapter("aaa", order, age);
+        }
+        chapter("dl", 1, 60);
+        mark_kept(&dir, "dl");
+        last_ep_store(&dir, "aaa").save(3, 0, "").unwrap();
+        assert_eq!(trim_reading_cache(&dir, 0), (0, 0), "no limit");
+        assert_eq!(trim_reading_cache(&dir, 3000), (0, 0), "within it");
+        // Over 2000: down to 1500, oldest first, sparing chapter 3 and the downloads.
+        assert_eq!(trim_reading_cache(&dir, 2000), (2, 2000));
+        let left = |id: &str| {
+            let mut v: Vec<String> = std::fs::read_dir(dir.join("cache").join(id)).unwrap().flatten().map(|e| e.file_name().into_string().unwrap()).collect();
+            v.sort();
+            v
+        };
+        assert_eq!(left("aaa"), ["3", "4"]);
+        assert_eq!(left("dl"), ["1", "keep"]);
+        assert_eq!(left("old"), ["1", "keep"]);
+        let c = cached(&dir);
+        assert_eq!(c.iter().filter(|c| c.kept).count(), 2);
+        // Opening a chapter makes it the newest.
+        chapter("aaa", 5, 1);
+        touch_chapter(&dir, "aaa", 4);
+        last_ep_store(&dir, "aaa").save(5, 0, "").unwrap();
+        assert_eq!(trim_reading_cache(&dir, 1500), (1, 1000));
+        assert_eq!(left("aaa"), ["4", "5"]);
+        // The choice in 设置.
+        assert_eq!(CACHE_LIMITS[cache_limit(&dir)].0, "1g");
+        set_cache_limit(&dir, 3).unwrap();
+        assert_eq!(CACHE_LIMITS[cache_limit(&dir)].2, 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn settings_and_aliases() {
         let mut n = Net::default();
         set_net(&mut n, "ip", "2").unwrap();
@@ -1226,8 +1390,15 @@ pub(crate) mod tests {
         let dir = std::env::temp_dir().join(format!("kpw6-pica-net-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         save(&dir.join("net.conf"), &net_text(&n)).unwrap();
-        let back = load_net(&dir).unwrap();
-        assert_eq!((back.proxy, back.quality, back.ip), (n.proxy.clone(), n.quality.clone(), None));
+        let back = load_net_file(&dir).unwrap();
+        assert_eq!((back.proxy, back.quality, back.ip, back.api.as_str()), (n.proxy.clone(), n.quality.clone(), None, pica::API));
+        assert!(!net_text(&n).contains("api="));
+        // Another server stays in net.conf when a setting is changed from the settings screen.
+        set_net(&mut n, "api", "http://127.0.0.1:8765").unwrap();
+        save(&dir.join("net.conf"), &net_text(&n)).unwrap();
+        cycle_net(&dir, "quality").unwrap();
+        let back = load_net_file(&dir).unwrap();
+        assert_eq!((back.api.as_str(), back.quality.as_str()), ("http://127.0.0.1:8765/", "medium"));
         save(&dir.join("list.txt"), "aaaaaaaaaaaaaaaaaaaaaaaa\tA\nbbbbbbbbbbbbbbbbbbbbbbbb\tB\n").unwrap();
         assert_eq!(resolve_comic(&dir, "2").unwrap(), "bbbbbbbbbbbbbbbbbbbbbbbb");
         assert!(resolve_comic(&dir, "3").is_err());

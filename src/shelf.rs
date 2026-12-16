@@ -104,6 +104,14 @@ pub fn scan(dir: &Path) -> Result<Vec<Item>, String> {
     Ok(items)
 }
 
+/// The books among `items` in reading order (by name, as `scan` lists them), whatever order the
+/// shelf shows: reading on goes to the next volume, never to the one read before.
+pub fn reading_order(items: &[Item]) -> Vec<Item> {
+    let mut books: Vec<Item> = items.iter().filter(|b| matches!(b.kind, Kind::Book(_))).cloned().collect();
+    books.sort_by(|a, b| natural_cmp(&a.name, &b.name));
+    books
+}
+
 /// Order `items` by when they were read, the last first (a folder: its book read last); those
 /// never read keep their order after them. `state` is the progress file.
 pub fn sort_recent(items: &mut [Item], state: &Path) {
@@ -163,6 +171,8 @@ mod tests {
         let mut by_recent = items.clone();
         sort_recent(&mut by_recent, &state);
         assert_eq!(by_recent.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["Vol 10", "Series", "Vol 2", "bad", "Book"]);
+        // Reading on still goes by name: Vol 2, then Vol 10 (the folder is not a book).
+        assert_eq!(reading_order(&by_recent).iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["bad", "Book", "Vol 2", "Vol 10"]);
         // Nothing read (no progress file): the order stays as it is.
         sort_recent(&mut by_recent, &d.join("none.txt"));
         assert_eq!(by_recent.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["Vol 10", "Series", "Vol 2", "bad", "Book"]);

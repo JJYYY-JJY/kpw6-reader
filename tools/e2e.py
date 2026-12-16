@@ -198,7 +198,7 @@ def main():
     ap.add_argument("--host", default="192.168.15.201")
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--out", default=os.path.join(ROOT, "target", "e2e"))
-    ap.add_argument("--only", choices=["idle", "start"], help="idle: with --secs 60, a slow download keeps the app up past it (about 4 min); start: start and quit (startup timing)")
+    ap.add_argument("--only", choices=["idle", "start", "queue"], help="idle: with --secs 60, a slow download keeps the app up past it (about 4 min); start: start and quit (startup timing); queue: queued downloads move on while reading")
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
     for f in os.listdir(a.out):
@@ -249,11 +249,23 @@ def main():
             print(f"      cover refreshes: {ups}", flush=True)
             if not ups or len(ups) > 2 or sum(ups) < 6:
                 raise Fail(f"cover refreshes for 6 rows: {ups}")
+            # The next screen's 3 covers are fetched while this one is up (the fake's are large:
+            # wait for them), so turning shows them with the rows, no second refresh.
+            deadline = time.time() + 30
+            while sum(int(n) for n in re.findall(r"^covers ahead: (\d+)$", app.log()[at:], re.M)) < 3:
+                if time.time() > deadline:
+                    raise Fail("the next screen's covers were not fetched ahead")
+                time.sleep(0.3)
             at = app.mark()
             app.send(f"swipe {W - 200} 900 200 900")
             app.wait(r"^screen list$", after=at)
             if "Open(6)" not in app.hits():
                 raise Fail("swipe did not turn to the second screen")
+            time.sleep(1.5)
+            late = re.findall(r"^covers: (\d+) in one refresh", app.log()[at:], re.M)
+            print(f"      second screen covers after the turn: {late}", flush=True)
+            if late:
+                raise Fail(f"the second screen's covers came after the turn: {late}")
             app.shot("rank-2")
 
         def comic_page():
@@ -291,6 +303,13 @@ def main():
                 app.tap_act("ToggleFav")
                 _, pos = app.wait(rf"^favourite c0\S+ {want}$", after=at)
                 app.wait(r"^screen comic$", after=pos)
+                # Only the button changed: only it goes up, without a flash.
+                text, end = app.wait(r"^present \d+ \d+ \d+ \d+ flash=\w+$", after=pos)
+                x, y, w, h, flash = re.match(r"present (\d+) (\d+) (\d+) (\d+) flash=(\w+)", text[text.rfind("\n", 0, end) + 1 : end]).groups()
+                if flash != "false" or int(w) * int(h) * 10 > W * H:
+                    raise Fail(f"收藏 redrew {w}x{h} at {x},{y}, flash={flash}")
+                if want == "true":
+                    print(f"      收藏 toggle: {w}x{h} at {x},{y}", flush=True)
             # 喜欢, the same way.
             for want in ("true", "false"):
                 at = app.mark()
@@ -348,12 +367,31 @@ def main():
         def read():
             h = app.hits()
             first = next(k for k in h if k.startswith("Read("))
-            at = app.mark()
-            start = at
-            app.tap_act(first)
-            app.wait(r"^page 1/12 ", after=at)
-            app.shot("page1")
-            for k in range(3):
+            server = f"http://{a.host}:{a.port}"
+            # Page 2 (page_big.jpg; the download step fetched it, so it goes first) comes 6 s
+            # late: turning to it says it is downloading, and of two quick taps the second (made
+            # while it came) is dropped, not a skipped page.
+            out(f"rm -f {DEV_DIR}/cache/c00000000000000000000007/1/0002.*")
+            urllib.request.urlopen(f"{server}/__hold?path=/page_big.jpg&ms=6000", timeout=5).read()
+            try:
+                at = app.mark()
+                start = at
+                app.tap_act(first)
+                app.wait(r"^page 1/12 ", after=at)
+                at = app.mark()
+                app.tap(150, 900)
+                time.sleep(0.3)
+                app.tap(150, 900)
+                app.wait(r"^page 2 loading$", after=at)
+                app.wait(r"^page 2/12 ", after=at)
+                app.wait(r"^slow page: 1 taps made meanwhile dropped$", after=at)
+                time.sleep(1.5)
+                if re.search(r"^page 3(\.\d)?/12 ", app.log()[at:], re.M):
+                    raise Fail("a tap made while page 2 was coming turned on to page 3")
+                app.shot("page2")
+            finally:
+                urllib.request.urlopen(f"{server}/__hold?path=&ms=0", timeout=5).read()
+            for k in range(2):
                 at = app.mark()
                 app.tap(150, 900)  # left = next page (manga order)
                 app.wait(r"^page \d+(\.\d)?/12 ", after=at)
@@ -386,6 +424,20 @@ def main():
             app.wait(r"^page 10/12 ", after=at)
             # With this chapter in, the next one is fetched ahead: its list and first 3 pages.
             app.wait(r"^prefetched \S+ chapter 2 \(3 pages\)$", after=start, timeout=60)
+            # 换 in the menu: this comic reads left to right, from the same page; then back.
+            for want in ("ltr", "rtl"):
+                app.open_menu()
+                x, y, w, h = app.menu_hits()["Direction"]
+                at = app.mark()
+                app.tap(x + w // 2, y + h // 2)
+                app.wait(rf"^direction {want} for pica:c0+7$", after=at)
+                app.wait(r"^page 10/12 ", after=at)
+                if want == "ltr":
+                    app.open_menu()
+                    app.shot("menu-ltr")
+                    at = app.mark()
+                    app.tap(W // 2, H // 2)
+                    app.wait(r"^page 10/12 ", after=at)
             # A tap between the bars just closes it.
             app.open_menu()
             at = app.mark()
@@ -572,6 +624,15 @@ def main():
             # the list says 5 are new.
             app.tap_act("Back", "home")
             out(f"""cd {DEV_DIR} && awk -F'\\t' -v OFS='\\t' '$1 == "c00000000000000000000001" {{ $5 = 40 }} 1' recent.tsv > recent.tmp && mv recent.tmp recent.tsv""")
+            # 追更 (all of 我的收藏: the fake's 25 are comics 1–12): only comic 1 has new ones.
+            at = app.mark()
+            app.tap_act("Updates", "list")
+            app.wait(r"^updates: 1 of 12 favourites$", after=at)
+            app.wait(r"^new chapters c00000000000000000000001 \+5$", after=at)
+            if sorted(k for k in app.hits() if k.startswith("Open(")) != ["Open(0)"]:
+                raise Fail(f"追更: {sorted(app.hits())}")
+            app.shot("updates")
+            app.tap_act("Back", "home")
             at = app.mark()
             app.tap_act('Rank("H24")', "list")
             app.wait(r"^new chapters c00000000000000000000001 \+5$", after=at)
@@ -907,13 +968,17 @@ def main():
                 for c in "kpw6@example.com":
                     app.tap_act(f"Key('{c}')")
                 app.wait(r"^login email 16 chars, password 0 chars$")
-                app.tap_act("LoginField(true)")
-                app.tap_act("Shift")
+                # Each change of layout is waited for (a fresh "screen login" with its keys),
+                # and each count after a mark, so no wait passes on an earlier line.
+                app.tap_act("LoginField(true)", "login")
+                app.tap_act("Shift", "login")
+                at2 = app.mark()
                 app.tap_act("Key('a')")
-                app.tap_act("Symbols")
-                app.wait(r"^login email 16 chars, password 1 chars$")
+                app.wait(r"^login email 16 chars, password 1 chars$", after=at2)
+                app.tap_act("Symbols", "login")
+                at2 = app.mark()
                 app.tap_act("Key('#')")
-                app.wait(r"^login email 16 chars, password 2 chars$")
+                app.wait(r"^login email 16 chars, password 2 chars$", after=at2)
                 app.shot("login")
                 if "kpw6@example" in app.log()[at:] or re.search(r"^tap Key\(", app.log()[at:], re.M):
                     raise Fail("the sign-in screen's typing shows in the log")
@@ -977,6 +1042,41 @@ def main():
                 time.sleep(0.5)
             raise Fail("kpw6-run.sh did not finish after the idle timeout")
 
+        def queue_while_reading():
+            # Comic 3 downloads (slowly), comic 4 waits behind it; then a chapter of comic 5 is
+            # read. The queue moves on inside the reader: comic 4 starts with no screen between.
+            server = f"http://{a.host}:{a.port}"
+            app.tap_act('Rank("H24")', "list")
+            app.tap_act("Open(2)", "comic")
+            urllib.request.urlopen(f"{server}/__rate?bps=300000", timeout=5).read()
+            try:
+                app.tap_act("Download", "comic")
+                app.wait(r"^download c0+3 started")
+                app.tap_act("Back", "list")
+                app.tap_act("Open(3)", "comic")
+                at = app.mark()
+                app.tap_act("Download", "comic")
+                app.wait(r"^download c0+4 queued \(1 ahead\)$", after=at)
+                app.tap_act("Back", "list")
+                app.tap_act("Open(4)", "comic")
+                first = next(k for k in app.hits() if k.startswith("Read("))
+                at = app.mark()
+                app.tap_act(first)
+                _, pos = app.wait(r"^page 1/\d+ ", after=at, timeout=60)
+            finally:
+                urllib.request.urlopen(f"{server}/__rate?bps=4000000", timeout=5).read()
+            text, end = app.wait(r"^download c0+4 started", after=pos, timeout=120)
+            if re.search(r"^screen ", text[pos:end], re.M):
+                raise Fail("comic 4 started only after the reader was left")
+            print("      comic 4 started while reading", flush=True)
+            at = app.mark()
+            app.tap(W // 2, 40)  # top middle = back
+            app.wait(r"^screen comic$", after=at)
+            app.tap_act("Back", "list")
+            app.tap_act("Back", "home")
+            app.wait(r"^download c0+4 \d+/\d+ chapters, 0 failed, \d+ pages,? ?(done)?", after=end, timeout=120)
+            app.wait(r"^download c0+4 .*done$", after=end, timeout=120)
+
         def just_quit():
             app.tap_act("Quit")
             end = time.time() + 20
@@ -987,6 +1087,8 @@ def main():
 
         if a.only == "start":
             steps = [("start", start), ("quit", just_quit)]
+        elif a.only == "queue":
+            steps = [("start", start), ("queue moves on while reading", queue_while_reading), ("quit", just_quit)]
         elif a.only == "idle":
             steps = [("start", start), ("idle waits for a download", idle_download)]
         else:

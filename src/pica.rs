@@ -88,7 +88,7 @@ impl From<Error> for String {
 
 type Result<T> = std::result::Result<T, Error>;
 
-fn other(m: impl Into<String>) -> Error {
+pub fn other(m: impl Into<String>) -> Error {
     Error::Other(m.into())
 }
 
@@ -255,6 +255,14 @@ pub fn iso_secs(t: &str) -> Option<i64> {
     let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     Some((era * 146097 + doe - 719468) * 86400 + hh * 3600 + mm * 60 + ss)
+}
+
+/// Chapter-list pages fetched at once (a comic with 300 chapters has 8).
+const EPS_THREADS: usize = 4;
+
+/// The Kindle's Wi-Fi is down: wlan0 is there and not "up" (false without a wlan0, as on a PC).
+pub fn wifi_down() -> bool {
+    std::fs::read_to_string("/sys/class/net/wlan0/operstate").is_ok_and(|s| s.trim() != "up")
 }
 
 /// Percent-encode a query value (UTF-8; unreserved characters stay).
@@ -462,10 +470,16 @@ impl Client {
     pub fn call(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
         let url = format!("{}{path}", self.net.api);
         let mut last = String::new();
+        let mut tries = 0;
         for attempt in 0..3 {
+            // Wi-Fi off: no retries (they only add 6 s before the offline copy or the hint).
+            if attempt > 0 && wifi_down() {
+                break;
+            }
             if attempt > 0 {
                 std::thread::sleep(Duration::from_secs(attempt * 2));
             }
+            tries += 1;
             let time = now().to_string();
             let nonce = self.nonce();
             let sig = sign(path, &time, &nonce, method);
@@ -514,7 +528,7 @@ impl Client {
             };
             return parse_reply(status, &text);
         }
-        Err(other(format!("网络错误（重试 3 次）：{last}")))
+        Err(other(format!("网络错误（试了 {tries} 次）：{last}")))
     }
 
     pub fn login(&self, email: &str, password: &str) -> Result<String> {
@@ -625,17 +639,21 @@ impl Client {
         comments_from(&self.call("GET", &format!("comments/{id}/childrens?page={page}"), None)?)
     }
 
+    /// All chapters, oldest first. The first page says how many pages there are; the rest
+    /// (40 chapters each) are fetched EPS_THREADS at a time.
     pub fn eps(&self, id: &str) -> Result<Vec<Ep>> {
         check_id(id)?;
-        let mut all = Vec::new();
-        let mut page = 1;
-        loop {
-            let (eps, pages) = eps_from(&self.call("GET", &format!("comics/{id}/eps?page={page}"), None)?)?;
-            all.extend(eps);
-            if page >= pages || page >= 200 {
-                break;
+        let get = |page: u64| eps_from(&self.call("GET", &format!("comics/{id}/eps?page={page}"), None)?);
+        let (mut all, pages) = get(1)?;
+        let rest: Vec<u64> = (2..=pages.min(200)).collect();
+        for batch in rest.chunks(EPS_THREADS) {
+            let got: Vec<Result<(Vec<Ep>, u64)>> = std::thread::scope(|s| {
+                let hs: Vec<_> = batch.iter().map(|&p| s.spawn(move || get(p))).collect();
+                hs.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(other("线程崩了")))).collect()
+            });
+            for r in got {
+                all.extend(r?.0);
             }
-            page += 1;
         }
         all.sort_by_key(|e| e.order);
         all.dedup_by_key(|e| e.order);
@@ -675,6 +693,9 @@ impl Client {
         let mut errs = Vec::new();
         for (i, u) in urls.iter().enumerate() {
             for attempt in 0..2 {
+                if attempt > 0 && wifi_down() {
+                    break;
+                }
                 if attempt > 0 {
                     std::thread::sleep(Duration::from_secs(1));
                 }

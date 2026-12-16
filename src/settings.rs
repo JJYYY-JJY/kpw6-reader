@@ -42,6 +42,27 @@ pub fn choices(key: &str) -> &'static [(&'static str, &'static str)] {
     ITEMS.iter().find(|it| it.key == key).expect("known setting").choices
 }
 
+/// The page direction picked for one comic or folder (book-dirs.tsv, "key TAB ltr|rtl"), over
+/// the 翻页 setting: Some(true) left to right.
+pub fn book_dir(dir: &Path, key: &str) -> Option<bool> {
+    let text = std::fs::read_to_string(dir.join("book-dirs.tsv")).ok()?;
+    let v = text.lines().rev().find_map(|l| l.split_once('\t').filter(|(k, _)| *k == key).map(|(_, v)| v.trim().to_string()))?;
+    match v.as_str() {
+        "ltr" => Some(true),
+        "rtl" => Some(false),
+        _ => None,
+    }
+}
+
+pub fn set_book_dir(dir: &Path, key: &str, ltr: bool) -> Result<(), String> {
+    let key = key.replace(['\t', '\n'], " ");
+    let path = dir.join("book-dirs.tsv");
+    let mut lines: Vec<String> = std::fs::read_to_string(&path).unwrap_or_default().lines().filter(|l| l.split_once('\t').is_none_or(|(k, _)| k != key)).map(String::from).collect();
+    lines.push(format!("{key}\t{}", if ltr { "ltr" } else { "rtl" }));
+    let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+    std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
 pub struct Settings {
     path: PathBuf,
     /// Index into ITEMS[i].choices.
@@ -108,6 +129,20 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_comic_keeps_its_own_direction() {
+        let dir = std::env::temp_dir().join(format!("kpw6-bookdirs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(book_dir(&dir, "pica:a"), None);
+        set_book_dir(&dir, "pica:a", true).unwrap();
+        set_book_dir(&dir, "local:/mnt/us/comics/系列 A", false).unwrap();
+        set_book_dir(&dir, "pica:a", false).unwrap();
+        assert_eq!((book_dir(&dir, "pica:a"), book_dir(&dir, "local:/mnt/us/comics/系列 A"), book_dir(&dir, "pica:b")), (Some(false), Some(false), None));
+        assert_eq!(std::fs::read_to_string(dir.join("book-dirs.tsv")).unwrap().lines().count(), 2, "one line per key");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn defaults_match_the_reader_and_choices_round_trip() {

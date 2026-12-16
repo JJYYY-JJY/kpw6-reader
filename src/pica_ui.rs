@@ -6,10 +6,11 @@
 //! `kpw6 pica shot VIEW OUT.png [--no-covers]` renders one screen into a PNG instead (no screen,
 //! no touch): VIEW is home, fav, rank, cats, cat:NAME, recent, comic:ID, settings or msg.
 
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use crate::book::{self, Fetch, Remote};
@@ -88,6 +89,10 @@ enum Act {
     Uploader,
     /// 屏蔽分类: choose; hide or show one.
     BlockCats,
+    /// 设置: the next limit for pages read online.
+    CacheLimit,
+    /// Home: 追更 (favourites with new chapters).
+    Updates,
     Block(String),
     Shift,
     Symbols,
@@ -148,6 +153,8 @@ enum Source {
     Random,
     /// 骑士榜: users, not comics (a row opens their uploads).
     Knights,
+    /// 追更: favourites read before that have more chapters now than then.
+    Updates,
 }
 
 struct ListView {
@@ -328,7 +335,109 @@ fn err(e: pica::Error) -> String {
     }
 }
 
+/// A chapter that could not be opened: the reason, and the login hint when logging in would
+/// help (not logged in, or the server turned the token down: pica::Error::Auth as text).
+fn chapter_error(e: String, logged_in: bool) -> String {
+    if e.contains("未登录或登录已过期") {
+        LOGIN_HINT.into()
+    } else if logged_in {
+        e
+    } else {
+        format!("{e}\n\n{LOGIN_HINT}")
+    }
+}
+
 /// Copy rectangle `r` of the canvas to the screen and refresh just that.
+/// Which local books share a page direction picked in the menu: those of one folder.
+fn local_dir_key(book: &Path) -> String {
+    format!("local:{}", book.parent().unwrap_or(book).display())
+}
+
+/// Start the next queued comic while no download runs (one that cannot start is skipped).
+/// Whether one was started.
+fn start_next(dir: &Path, dl: &mut Option<Download>, queue: &mut VecDeque<(String, Vec<u64>)>) -> bool {
+    while dl.is_none() {
+        let Some((id, todo)) = queue.pop_front() else { return false };
+        match Download::start(dir, &id, todo.clone()) {
+            Ok(d) => {
+                println!("download {id} started ({} chapters)", todo.len());
+                *dl = Some(d);
+                return true;
+            }
+            Err(e) => elog!("download {id}: {e}"),
+        }
+    }
+    false
+}
+
+/// The downloads while the reader is open: the reader asks `busy` (on each tap, and at least
+/// every 30 s while it is true), which also starts the next queued comic when one is done, so
+/// a queue keeps going through a long read and the reader stays awake until it is through.
+struct ReaderDownloads {
+    dir: PathBuf,
+    cell: RefCell<(Option<Download>, VecDeque<(String, Vec<u64>)>)>,
+}
+
+impl ReaderDownloads {
+    fn busy(&self) -> bool {
+        let mut g = self.cell.borrow_mut();
+        let (dl, queue) = &mut *g;
+        if let Some(d) = dl.as_ref() {
+            let st = d.status();
+            if !st.finished {
+                return true;
+            }
+            println!("download {} {}/{} chapters, {} failed, {} pages, done", d.id, st.eps_done, st.eps_total, st.eps_failed, st.pages);
+            *dl = None;
+            if st.low_space {
+                if !queue.is_empty() {
+                    println!("download queue dropped ({} comics): low space", queue.len());
+                    queue.clear();
+                }
+                return false;
+            }
+        }
+        start_next(&self.dir, dl, queue)
+    }
+}
+
+/// Large UI updates per flash (the reader has its own setting).
+const UI_FLASH_EVERY: u32 = 3;
+
+/// The smallest rectangle holding every pixel where `a` and `b` (same size) differ.
+fn changed_box(a: &Gray, b: &Gray) -> Option<Rect> {
+    if (a.w, a.h) != (b.w, b.h) {
+        return Some(Rect::new(0, 0, b.w, b.h));
+    }
+    let w = a.w;
+    let rows = |y: usize| (&a.px[y * w..(y + 1) * w], &b.px[y * w..(y + 1) * w]);
+    let top = (0..a.h).find(|&y| rows(y).0 != rows(y).1)?;
+    let bottom = (top..a.h).rev().find(|&y| rows(y).0 != rows(y).1)?;
+    let (mut left, mut right) = (w, 0);
+    for y in top..=bottom {
+        let (ra, rb) = rows(y);
+        if let Some(l) = (0..left).find(|&x| ra[x] != rb[x]) {
+            left = l;
+        }
+        if let Some(r) = (right..w).rev().find(|&x| ra[x] != rb[x]) {
+            right = r;
+        }
+    }
+    Some(Rect::new(left, top, right + 1 - left, bottom + 1 - top))
+}
+
+/// Copy rectangle `r` of `src` into `dst` (same size).
+fn copy_rect(src: &Gray, dst: &mut Gray, r: Rect) {
+    let x1 = (r.x + r.w).min(src.w).min(dst.w);
+    let y1 = (r.y + r.h).min(src.h).min(dst.h);
+    if r.x >= x1 || src.w != dst.w {
+        return;
+    }
+    for y in r.y..y1 {
+        dst.px[y * dst.w + r.x..y * dst.w + x1].copy_from_slice(&src.px[y * src.w + r.x..y * src.w + x1]);
+    }
+}
+
 fn push_rect(d: &mut Display, canvas: &Gray, r: Rect, wfm: &str, flash: bool) -> Result<(), String> {
     let r = Rect::new(r.x.min(canvas.w), r.y.min(canvas.h), r.w.min(canvas.w - r.x.min(canvas.w)), r.h.min(canvas.h - r.y.min(canvas.h)));
     if r.w < 2 || r.h < 2 {
@@ -463,7 +572,13 @@ struct App {
     profile_rx: Option<mpsc::Receiver<(String, Option<bool>)>>,
     d: Option<Display>,
     t: Option<TouchDevice>,
+    /// Large updates since the last flash.
     since_flash: u32,
+    /// What the screen shows (None: not known, e.g. after the reader): each update sends only
+    /// the part that changed.
+    shown: Option<Gray>,
+    /// Dark share of the screen shown (‰): leaving a dark screen for a light one flashes.
+    prev_dark: u32,
     settings: Settings,
     /// The whole-comic download running in the background, if any.
     dl: Option<Download>,
@@ -490,10 +605,16 @@ impl App {
         let fetch: Arc<dyn Fetch> = Arc::new(Images(pica_cli::client(dir, false)?));
         // The cover thumbnails on disk kept within bounds (in the background: it reads them all).
         let covers_dir = dir.join("cache").join("covers");
+        let pica_dir = dir.to_path_buf();
         std::thread::spawn(move || {
             let (n, freed) = pica_cli::trim_dir(&covers_dir, pica_cli::COVERS_MAX, pica_cli::COVERS_TO);
             if n > 0 {
                 println!("covers trimmed: {n} files, {}", pica_cli::human_bytes(freed));
+            }
+            // Pages read online (not downloaded) within the limit chosen in 设置.
+            let (n, freed) = pica_cli::trim_reading_cache(&pica_dir, pica_cli::CACHE_LIMITS[pica_cli::cache_limit(&pica_dir)].2);
+            if n > 0 {
+                println!("reading cache trimmed: {n} chapters, {}", pica_cli::human_bytes(freed));
             }
         });
         // Account name for the home screen, fetched while the first screen is up.
@@ -536,6 +657,8 @@ impl App {
             d,
             t,
             since_flash: 0,
+            shown: None,
+            prev_dark: 0,
             settings,
             dl: None,
             dl_queue: VecDeque::new(),
@@ -727,7 +850,8 @@ impl App {
                 self.header("提示", Some("返回"), "");
                 let w = self.w();
                 let y = HEAD + 80 + self.para(PAD + 20, HEAD + 80, T_BTN, BLACK, m, w - 2 * PAD - 40, 20);
-                if m == LOGIN_HINT {
+                // (Also under another reason: "没有缓存的页面列表…" then the hint.)
+                if m.ends_with(LOGIN_HINT) {
                     self.button(Rect::new(PAD + 20, y + 40, 300, 120), "登录", T_BTN, Some(Act::Login), true);
                 }
             }
@@ -748,12 +872,23 @@ impl App {
         EPS_COLS * ((self.h() - FOOT - 20).saturating_sub(top) / EPS_ROW).max(1)
     }
 
+    /// The home header's right: the account, then " · 打卡" when not checked in today (a long
+    /// name is shortened, never the 打卡: the header keeps w/3 for it).
+    fn home_right(&self) -> String {
+        let user = self.user.clone().unwrap_or_default();
+        if self.punched != Some(false) {
+            return user;
+        }
+        let tail = " · 打卡";
+        let room = (self.w() / 3).saturating_sub(self.fonts.width(T_META, tail));
+        format!("{}{tail}", self.fonts.fit(T_META, &user, room))
+    }
+
     fn render_home(&mut self) {
         let (w, h) = (self.w(), self.h());
-        let user = self.user.clone().unwrap_or_default();
         // Not checked in today: the account name says so, and a tap does it.
         let punch = self.punched == Some(false);
-        let right = if punch { format!("{user} · 打卡") } else { user };
+        let right = self.home_right();
         self.header("哔咔漫画", None, &right);
         if punch {
             self.header_chip(&right, Act::Punch);
@@ -800,13 +935,13 @@ impl App {
             self.hits.push((r, Act::Continue));
             y += 200 + 40;
         }
-        let half = (bw - 30) / 2;
-        self.button(Rect::new(PAD, y, half, 150), "我的收藏", T_BTN, Some(Act::Fav), false);
-        self.button(Rect::new(PAD + half + 30, y, half, 150), "搜索", T_BTN, Some(Act::Search), false);
+        let third = (bw - 2 * 30) / 3;
+        for (i, (label, act)) in [("我的收藏", Act::Fav), ("追更", Act::Updates), ("搜索", Act::Search)].into_iter().enumerate() {
+            self.button(Rect::new(PAD + i * (third + 30), y, third, 150), label, T_BTN, Some(act), false);
+        }
         y += 150 + 40;
         self.text(PAD, y, T_META, GRAY, "排行榜", bw);
         y += self.line_h(T_META) + 12;
-        let third = (bw - 2 * 30) / 3;
         let quarter = (bw - 3 * 30) / 4;
         for (i, (label, act)) in [("24 小时", Act::Rank("H24")), ("7 天", Act::Rank("D7")), ("30 天", Act::Rank("D30")), ("骑士榜", Act::Knights)].into_iter().enumerate() {
             self.button(Rect::new(PAD + i * (quarter + 30), y, quarter, 150), label, T_BTN, Some(act), false);
@@ -833,7 +968,7 @@ impl App {
     }
 
     fn settings_row_h(&self) -> usize {
-        ((self.h() - HEAD - FOOT - 20) / (ITEMS.len() + pica_cli::NET_ITEMS.len() + 2)).min(130)
+        ((self.h() - HEAD - FOOT - 20) / (ITEMS.len() + pica_cli::NET_ITEMS.len() + 3)).min(130)
     }
 
     /// One row per setting: name on the left, current choice on the right; a tap moves on to
@@ -881,6 +1016,19 @@ impl App {
         self.text(r.x + r.w - 8 - vw, ty, T_BTN, GRAY, &v, vw);
         ui::fill(&mut self.canvas, Rect::new(r.x, r.y + rh - 2, r.w, 2), LIGHT);
         self.hits.push((r, Act::BlockCats));
+        y += rh;
+        // How much of what was read online (not downloaded) stays on the Kindle.
+        let r = Rect::new(PAD, y, w - 2 * PAD, rh);
+        let ty = r.y + (rh - self.line_h(T_BTN)) / 2 + 4;
+        self.text(r.x + 8, ty, T_BTN, BLACK, "读过的缓存", 330);
+        let v = match pica_cli::CACHE_LIMITS[pica_cli::cache_limit(&self.dir)] {
+            (_, _, 0) => "不限".to_string(),
+            (_, l, _) => format!("最多 {l}（下载的不算）"),
+        };
+        let vw = self.fonts.width(T_BTN, &v).min(r.w - 360);
+        self.text(r.x + r.w - 8 - vw, ty, T_BTN, GRAY, &v, vw);
+        ui::fill(&mut self.canvas, Rect::new(r.x, r.y + rh - 2, r.w, 2), LIGHT);
+        self.hits.push((r, Act::CacheLimit));
         y += rh;
         // The account: log in again, or as someone else.
         let r = Rect::new(PAD, y, w - 2 * PAD, rh);
@@ -1285,11 +1433,20 @@ impl App {
             ui::fill(&mut self.canvas, Rect::new(PAD, r.y + ROW - 1, w - 2 * PAD, 1), LIGHT);
             self.hits.push((r, Act::Open(i)));
         }
+        // The next screen's covers, queued after this one's: turning to it shows them at once.
+        // (Not a local book's: that is a whole first page to decode.)
+        if !self.no_covers {
+            for c in l.items.iter().skip((l.screen + 1) * n).take(n).filter(|c| !c.thumb.starts_with("local:")) {
+                self.covers.want(&c.id, &c.thumb);
+            }
+        }
         if l.items.is_empty() {
             let h = self.h();
             if matches!(l.src, Source::Shelf(_)) {
                 let text = format!("这里还没有漫画。\n\n用 USB 连上电脑，在 Kindle 盘的根目录建一个 comics 文件夹，把 CBZ / ZIP / EPUB 或者一话一个的图片文件夹拷进去；一个系列可以放在一个文件夹里。\n\n（{}）", shelf::root().display());
                 self.para(PAD, HEAD + 60, T_META, GRAY, &text, w - 2 * PAD, 12);
+            } else if matches!(l.src, Source::Updates) {
+                self.para(PAD, HEAD + 60, T_META, GRAY, "收藏里读过的漫画都没有新的话。\n\n这里只看读过的：比上次读的时候多出来几话就列在这里（多的在前），点开接着读。", w - 2 * PAD, 8);
             } else if matches!(l.src, Source::Cached) {
                 self.para(PAD, HEAD + 60, T_META, GRAY, "还没有缓存。\n\n读过的页面和“下载全部”下好的漫画会出现在这里，可以看每本占多大，不要的删掉。", w - 2 * PAD, 8);
             } else {
@@ -1434,8 +1591,9 @@ impl App {
             let lh = self.line_h(T_META);
             let lw = self.text(tx, y, T_META, BLACK, &format!("作者：{}", c.author), tw);
             ui::fill(&mut self.canvas, Rect::new(tx, y + lh - 2, lw, 2), GRAY);
+            // (The 上传 line follows 14 px below: the two tap areas meet half way, 7 px each.)
             if !v.offline {
-                self.hits.push((Rect::new(tx, y.saturating_sub(12), lw.max(160), lh + 24), Act::Author));
+                self.hits.push((Rect::new(tx, y.saturating_sub(12), lw.max(160), lh + 19), Act::Author));
             }
             y += lh + 14;
         }
@@ -1444,7 +1602,7 @@ impl App {
             let lh = self.line_h(T_META);
             let lw = self.text(tx, y, T_META, BLACK, &format!("上传：{}", c.uploader.1), tw);
             ui::fill(&mut self.canvas, Rect::new(tx, y + lh - 2, lw, 2), GRAY);
-            self.hits.push((Rect::new(tx, y.saturating_sub(12), lw.max(160), lh + 24), Act::Uploader));
+            self.hits.push((Rect::new(tx, y.saturating_sub(7), lw.max(160), lh + 19), Act::Uploader));
             y += lh + 14;
         }
         let mut meta = vec![format!("{} 话", v.eps.len().max(c.eps as usize))];
@@ -1455,10 +1613,14 @@ impl App {
         if c.likes > 0 {
             meta.push(format!("♥ {}", c.likes));
         }
+        // The date after the rest, or on a line of its own when it does not fit there (the
+        // chips below stop at the cover's end).
+        let mut line = meta.join(" · ");
         if !v.updated.is_empty() {
-            meta.push(v.updated.clone());
+            let one = format!("{line} · {}", v.updated);
+            line = if self.fonts.width(T_META, &one) <= tw { one } else { format!("{line}\n{}", v.updated) };
         }
-        y += self.para(tx, y, T_META, GRAY, &meta.join(" · "), tw, 1) + 16;
+        y += self.para(tx, y, T_META, GRAY, &line, tw, 2) + 16;
         // Categories, then tags, as chips that open their listings (as many as fit).
         let chips: Vec<(String, Option<Act>)> = c
             .categories
@@ -1484,7 +1646,9 @@ impl App {
         };
         let (fw, dw) = (180, 280);
         let rw = w - 2 * PAD - 2 * fw - dw - 60;
-        self.button(Rect::new(PAD, y, rw, 130), &label, T_BTN, (order > 0).then_some(Act::Read(order)), order > 0);
+        // A long chapter title: the smaller type (as on 下载) rather than cut.
+        let size = if self.fonts.width(T_BTN, &label) + 24 > rw { T_META } else { T_BTN };
+        self.button(Rect::new(PAD, y, rw, 130), &label, size, (order > 0).then_some(Act::Read(order)), order > 0);
         let fav = if v.fav == Some(true) { "已收藏" } else { "收藏" };
         self.button(Rect::new(PAD + rw + 20, y, fw, 130), fav, T_BTN, (!v.offline).then_some(Act::ToggleFav), false);
         let like = if v.liked == Some(true) { "已喜欢" } else { "喜欢" };
@@ -1574,22 +1738,55 @@ impl App {
         }
     }
 
-    fn present(&mut self, flash: bool) -> Result<(), String> {
+    /// Put the canvas on the screen: only the part that differs from what is shown. A large
+    /// change (`new_screen` or not) flashes every UI_FLASH_EVERY-th time, and always when the
+    /// screen is not known or a dark screen gives way to a light one (ghosting); a small one is
+    /// a GC16 update of that part alone.
+    fn present(&mut self, new_screen: bool) -> Result<(), String> {
         self.announce();
-        let flash = flash || self.since_flash >= 5;
-        self.since_flash = if flash { 0 } else { self.since_flash + 1 };
         let Some(d) = self.d.as_mut() else { return Ok(()) };
-        d.blit(&self.canvas, 0, 0);
-        d.refresh(0, 0, 0, 0, wfm_by_name("GC16").unwrap(), flash, false).map(|_| ())
+        let full = Rect::new(0, 0, self.canvas.w, self.canvas.h);
+        let changed = match &self.shown {
+            Some(s) => changed_box(s, &self.canvas),
+            None => Some(full),
+        };
+        let Some(r) = changed else {
+            println!("present: nothing changed");
+            return Ok(());
+        };
+        let dark = pipeline::dark_permille(&self.canvas);
+        let big = new_screen || r.w * r.h * 3 >= full.w * full.h;
+        let flash = self.shown.is_none() || (big && (self.since_flash + 1 >= UI_FLASH_EVERY || (self.prev_dark > 200 && dark + 150 < self.prev_dark)));
+        if big {
+            d.blit(&self.canvas, 0, 0);
+            d.refresh(0, 0, 0, 0, wfm_by_name("GC16").unwrap(), flash, false)?;
+            self.since_flash = if flash { 0 } else { self.since_flash + 1 };
+        } else {
+            push_rect(d, &self.canvas, r, "GC16", false)?;
+        }
+        println!("present {} {} {} {} flash={flash}", r.x, r.y, r.w, r.h);
+        self.prev_dark = dark;
+        match self.shown.as_mut() {
+            Some(s) => s.px.copy_from_slice(&self.canvas.px),
+            None => self.shown = Some(self.canvas.clone()),
+        }
+        Ok(())
+    }
+
+    /// Push part of the canvas (the rest of the screen stays as it is).
+    fn push(&mut self, r: Rect, wfm: &str) -> Result<(), String> {
+        let Some(d) = self.d.as_mut() else { return Ok(()) };
+        push_rect(d, &self.canvas, r, wfm, false)?;
+        if let Some(s) = self.shown.as_mut() {
+            copy_rect(&self.canvas, s, r);
+        }
+        Ok(())
     }
 
     /// Feedback for a tap: the button turns black at once (DU is the fastest waveform).
     fn highlight(&mut self, r: Rect) -> Result<(), String> {
         ui::invert(&mut self.canvas, r);
-        match self.d.as_mut() {
-            Some(d) => push_rect(d, &self.canvas, r, "DU", false),
-            None => Ok(()),
-        }
+        self.push(r, "DU")
     }
 
     /// A "loading" box in the middle of the screen (left there until the next full redraw).
@@ -1662,7 +1859,7 @@ impl App {
                 return Ok(Flow::Redraw(false));
             }
         };
-        pica_cli::save(&self.dir.join("token"), &token)?;
+        pica_cli::save_token(&self.dir, &token)?;
         self.api = pica_cli::client(&self.dir, false)?;
         self.fetch = Arc::new(Images(pica_cli::client(&self.dir, false)?));
         self.profile_rx = None;
@@ -1671,7 +1868,7 @@ impl App {
         self.punched = u.and_then(|u| u.get("isPunched").and_then(|p| p.as_bool()));
         println!("login ok, token for {} days", pica::token_expires_in(&token).unwrap_or(0) / 86_400);
         self.stack.pop();
-        if matches!(self.stack.last(), Some(View::Message(m)) if m == LOGIN_HINT) {
+        if matches!(self.stack.last(), Some(View::Message(m)) if m.ends_with(LOGIN_HINT)) {
             self.stack.pop();
         }
         Ok(Flow::Redraw(true))
@@ -1679,14 +1876,16 @@ impl App {
 
     fn busy(&mut self, text: &str) {
         let r = self.draw_busy(text);
-        if let Some(d) = self.d.as_mut() {
-            let _ = push_rect(d, &self.canvas, r, "DU", false);
-        }
+        let _ = self.push(r, "DU");
     }
 
     /// Draw covers that have arrived into their places on the current screen.
     fn update_covers(&mut self) -> Result<(), String> {
         let fresh = self.covers.poll();
+        let ahead = fresh.iter().filter(|id| !self.slots.iter().any(|s| &s.0 == *id)).count();
+        if ahead > 0 {
+            println!("covers ahead: {ahead}");
+        }
         for (id, url, r) in self.slots.clone() {
             if fresh.contains(&id) {
                 self.cover(&id, &url, r);
@@ -1704,10 +1903,7 @@ impl App {
         }
         self.cover_dirty = None;
         println!("covers: {n} in one refresh ({} ms after the first)", since.elapsed().as_millis());
-        match self.d.as_mut() {
-            Some(d) => push_rect(d, &self.canvas, dirty, "GC16", false),
-            None => Ok(()),
-        }
+        self.push(dirty, "GC16")
     }
 
     // ------------------------------------------------------------------ data
@@ -1797,12 +1993,50 @@ impl App {
             Source::All => self.api()?.comics_by("", "", page, sort).map_err(err),
             Source::Random => self.api()?.random().map_err(err),
             Source::Knights => self.api()?.knights().map_err(err),
+            Source::Updates => {
+                let comics = self.fav_updates()?;
+                let total = comics.len() as u64;
+                Ok(Listing { comics, page: 1, pages: 1, total })
+            }
             Source::Recent => {
                 let comics = self.recent();
                 let total = comics.len() as u64;
                 Ok(Listing { comics, page: 1, pages: 1, total })
             }
         }
+    }
+
+    /// 追更: every page of 我的收藏 (4 at a time, at most 50 pages = 1000 comics) and, of the
+    /// ones read before, those with more chapters now than when last read (最近阅读 keeps the
+    /// count); most new chapters first.
+    fn fav_updates(&self) -> Result<Vec<Comic>, String> {
+        let c = self.api()?;
+        let first = c.favourites(1, "dd").map_err(err)?;
+        let mut all = first.comics;
+        let rest: Vec<u64> = (2..=first.pages.min(50)).collect();
+        for batch in rest.chunks(4) {
+            let got: Vec<_> = std::thread::scope(|s| {
+                let hs: Vec<_> = batch.iter().map(|&p| s.spawn(move || c.favourites(p, "dd"))).collect();
+                hs.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(pica::other("线程崩了")))).collect()
+            });
+            for r in got {
+                all.extend(r.map_err(err)?.comics);
+            }
+        }
+        let mut ids = HashSet::new();
+        all.retain(|c| ids.insert(c.id.clone()));
+        let n = all.len();
+        let seen: HashMap<String, u64> = self.recent().into_iter().map(|c| (c.id, c.eps)).collect();
+        let mut up: Vec<(u64, Comic)> = all
+            .into_iter()
+            .filter_map(|c| {
+                let was = *seen.get(&c.id)?;
+                (was > 0 && c.eps > was).then(|| (c.eps - was, c))
+            })
+            .collect();
+        up.sort_by(|a, b| b.0.cmp(&a.0));
+        println!("updates: {} of {n} favourites", up.len());
+        Ok(up.into_iter().map(|u| u.1).collect())
     }
 
     /// Where the first page of a list is kept for reading it offline (favourites, rankings,
@@ -1827,7 +2061,7 @@ impl App {
     }
 
     fn open_list(&mut self, title: &str, src: Source) -> Result<Flow, String> {
-        if !matches!(src, Source::Recent) {
+        if !matches!(src, Source::Recent | Source::Updates) {
             self.busy("正在加载…");
         }
         let sort = Self::sorts(&src).first().map_or("", |s| s.0);
@@ -1843,7 +2077,11 @@ impl App {
             (Ok(l), None) => (l, String::new()),
             // No network (not a login problem: that needs saying): the list as last seen.
             (Err(e), Some(path)) if e != LOGIN_HINT => match Self::saved_list(&path, title) {
-                Some(l) => l,
+                // Saved before a category was blocked: it goes now.
+                Some((mut l, right)) => {
+                    hide_blocked(&self.blocked, &src, &mut l);
+                    (l, right)
+                }
                 None => return Err(e),
             },
             (Err(e), _) => return Err(e),
@@ -1924,7 +2162,8 @@ impl App {
                 } else {
                     ""
                 };
-                let meta = format!("{state}完整 {}/{} 话 · {}", c.done, c.eps, pica_cli::human_bytes(c.bytes));
+                let how = if c.kept || !state.is_empty() { "" } else { " · 读过的" };
+                let meta = format!("{state}完整 {}/{} 话 · {}{how}", c.done, c.eps, pica_cli::human_bytes(c.bytes));
                 Comic { id: c.comic.id, title: c.comic.title, thumb: c.comic.thumb, author: meta, ..Comic::default() }
             })
             .collect();
@@ -1944,13 +2183,14 @@ impl App {
             Some(View::List(l)) => (l.local.clone(), l.src.clone(), l.title.clone(), l.screen),
             _ => return Err("没有打开书架".into()),
         };
-        let only: Vec<shelf::Item> = books.iter().filter(|b| matches!(b.kind, shelf::Kind::Book(_))).cloned().collect();
-        let k = only.iter().position(|b| b.path == books[i].path).ok_or("书架已经变了")?;
+        // By name, even when the shelf shows 最近读: the next book is the next volume.
+        let only = shelf::reading_order(&books);
+        let k = only.iter().position(|b| Some(&b.path) == books.get(i).map(|x| &x.path)).ok_or("书架已经变了")?;
         let (Some(mut d), Some(mut t)) = (self.d.take(), self.t.take()) else { return Err("没有屏幕（shot 模式不能阅读）".into()) };
         let r = self.local_loop(&mut d, &mut t, &only, k);
         self.d = Some(d);
         self.t = Some(t);
-        self.since_flash = 99;
+        self.shown = None;
         // Progress changed: list the folder again, on the same screen.
         if let (Source::Shelf(dir), Some(View::List(_))) = (dir, self.stack.last()) {
             if let Ok(mut v) = self.shelf_view(&dir, &title) {
@@ -1964,13 +2204,18 @@ impl App {
 
     fn local_loop(&mut self, d: &mut Display, t: &mut TouchDevice, books: &[shelf::Item], mut i: usize) -> Result<Flow, String> {
         let mut from_start = false;
-        let gen = crate::warm_reset();
+        let mut gen = crate::warm_reset();
         loop {
             let b = &books[i];
             let mut o = self.o.clone();
             o.files = vec![b.arg()];
             o.pages = book::open(&o.files)?;
             o.from_start = from_start;
+            // Its folder's direction when one was picked, else what the book says it is.
+            let key = local_dir_key(&b.path);
+            if let Some(ltr) = settings::book_dir(&self.dir, &key).or_else(|| book::direction(&b.path)) {
+                o.ltr = ltr;
+            }
             // The next book's first page made ahead, so reading on into it needs no decoding;
             // after this book's first pages are up, not competing with them.
             if let Some(next) = books.get(i + 1) {
@@ -1987,10 +2232,19 @@ impl App {
             let bm = crate::Bookmark::new(&o, Some(self.state.as_str()));
             println!("reading local {} ({} files)", b.name, o.pages.len());
             let names: Vec<String> = books.iter().map(|b| b.name.clone()).collect();
-            let dl = self.dl_status();
-            let busy = || dl.as_ref().is_some_and(|s| !s.lock().unwrap().finished);
-            let ctx = crate::ReadCtx { stop_at_end: i + 1 < books.len(), title: &b.name, chapters: &names, current: i, busy: &busy };
-            match crate::flip_loop(d, t, &o, &bm, &ctx)? {
+            let dls = self.take_downloads();
+            let busy = || dls.busy();
+            let ctx = crate::ReadCtx { stop_at_end: i + 1 < books.len(), title: &b.name, chapters: &names, current: i, busy: &busy, flip_dir: true };
+            let out = crate::flip_loop(d, t, &o, &bm, &ctx);
+            self.put_downloads(dls);
+            match out? {
+                // The other way round, for this folder; the same book again where it was.
+                Outcome::Direction => {
+                    settings::set_book_dir(&self.dir, &key, !o.ltr)?;
+                    println!("direction {} for {key}", if o.ltr { "rtl" } else { "ltr" });
+                    gen = crate::warm_reset();
+                    from_start = false;
+                }
                 Outcome::Quit => return Ok(Flow::Redraw(true)),
                 Outcome::Idle => return Ok(Flow::Exit),
                 Outcome::End | Outcome::Chapter(true) if i + 1 < books.len() => (i, from_start) = (i + 1, true),
@@ -2021,10 +2275,14 @@ impl App {
     fn open_comic(&mut self, id: &str) -> Result<(), String> {
         self.busy("正在加载漫画…");
         let cdir = self.dir.join("cache").join(id);
+        // The details and the chapters at the same time (two round trips become one).
         let online = self.api().and_then(|c| {
-            let (comic, raw) = c.comic(id).map_err(err)?;
-            let eps = c.eps(id).map_err(err)?;
-            Ok((comic, raw, eps))
+            let (info, eps) = std::thread::scope(|s| {
+                let eps = s.spawn(|| c.eps(id));
+                (c.comic(id), eps.join().unwrap_or_else(|_| Err(pica::other("线程崩了"))))
+            });
+            let (comic, raw) = info.map_err(err)?;
+            Ok((comic, raw, eps.map_err(err)?))
         });
         let (comic, raw, eps, offline) = match online {
             Ok((comic, raw, eps)) => {
@@ -2107,6 +2365,10 @@ impl App {
                 }
             }
             Act::Fav => self.open_list("我的收藏", Source::Fav),
+            Act::Updates => {
+                self.busy("正在查收藏里的更新…");
+                self.open_list("追更", Source::Updates)
+            }
             Act::Rank(tt) => self.open_list(rank_title(tt), Source::Rank(tt)),
             Act::Cat(name) => self.open_list(&format!("分类 · {name}"), Source::Cat(name)),
             Act::Recent => self.open_list("最近阅读", Source::Recent),
@@ -2273,6 +2535,12 @@ impl App {
             Act::Shelf => self.open_shelf(&shelf::root(), "本地漫画"),
             Act::Random => self.open_list("随机本子", Source::Random),
             Act::Knights => self.open_list("骑士榜", Source::Knights),
+            Act::CacheLimit => {
+                let i = (pica_cli::cache_limit(&self.dir) + 1) % pica_cli::CACHE_LIMITS.len();
+                pica_cli::set_cache_limit(&self.dir, i)?;
+                println!("cache limit {}", pica_cli::CACHE_LIMITS[i].0);
+                Ok(Flow::Redraw(false))
+            }
             Act::BlockCats => {
                 self.busy("正在加载分类…");
                 // Hidden ones the server no longer lists stay, so they can be shown again.
@@ -2482,22 +2750,23 @@ impl App {
     /// seconds, the whole screen (chapter marks) when it ends.
     /// Start the first queued download that starts (none while one runs).
     fn start_queued(&mut self) {
-        while self.dl.is_none() {
-            let Some((id, todo)) = self.dl_queue.pop_front() else { return };
-            match Download::start(&self.dir, &id, todo.clone()) {
-                Ok(dl) => {
-                    println!("download {id} started ({} chapters)", todo.len());
-                    self.dl = Some(dl);
-                    (self.dl_seen, self.dl_at) = (None, Instant::now());
-                }
-                Err(e) => elog!("download {id}: {e}"),
-            }
+        if start_next(&self.dir, &mut self.dl, &mut self.dl_queue) {
+            (self.dl_seen, self.dl_at) = (None, Instant::now());
         }
     }
 
-    /// How the running download is going, to look at from the reader.
-    fn dl_status(&self) -> Option<Arc<Mutex<pica_cli::DlStatus>>> {
-        self.dl.as_ref().map(|d| d.status.clone())
+    /// The downloads, handed to the reader (which moves the queue on while it is open: see
+    /// ReaderDownloads); given back with `put_downloads`.
+    fn take_downloads(&mut self) -> ReaderDownloads {
+        ReaderDownloads { dir: self.dir.clone(), cell: RefCell::new((self.dl.take(), std::mem::take(&mut self.dl_queue))) }
+    }
+
+    fn put_downloads(&mut self, r: ReaderDownloads) {
+        let (dl, q) = r.cell.into_inner();
+        if dl.as_ref().map(|d| &d.id) != self.dl.as_ref().map(|d| &d.id) {
+            (self.dl_seen, self.dl_at) = (None, Instant::now());
+        }
+        (self.dl, self.dl_queue) = (dl, q);
     }
 
     fn update_download(&mut self) -> Result<(), String> {
@@ -2548,9 +2817,9 @@ impl App {
             return self.present(false);
         }
         self.render();
-        match (self.d.as_mut(), self.dl_rect) {
-            (Some(d), Some(r)) => push_rect(d, &self.canvas, r, "GC16", false),
-            _ => Ok(()),
+        match self.dl_rect {
+            Some(r) => self.push(r, "GC16"),
+            None => Ok(()),
         }
     }
 
@@ -2590,13 +2859,17 @@ impl App {
             }
             return Ok(());
         }
-        // A server-paged list may need its next page first.
-        let more = match self.stack.last() {
-            Some(View::List(l)) if fwd && (l.screen + 2) * rows > l.items.len() && l.server_page < l.server_pages => Some((l.src.clone(), l.server_page + 1, l.sort)),
-            _ => None,
-        };
-        if let Some((src, page, sort)) = more {
-            self.busy("正在加载…");
+        // A server-paged list may need its next page first; or the one after, when 屏蔽分类 hid
+        // a whole page (up to 5 pages a tap, so the tap always shows something new if it can).
+        for k in 0..5 {
+            let more = match self.stack.last() {
+                Some(View::List(l)) if fwd && (l.screen + 2) * rows > l.items.len() && l.server_page < l.server_pages => Some((l.src.clone(), l.server_page + 1, l.sort)),
+                _ => None,
+            };
+            let Some((src, page, sort)) = more else { break };
+            if k == 0 {
+                self.busy("正在加载…");
+            }
             let (got, hidden) = self.fetch_list(&src, page, sort)?;
             if let Some(View::List(l)) = self.stack.last_mut() {
                 l.total = l.total.saturating_sub(hidden);
@@ -2627,7 +2900,7 @@ impl App {
         let r = self.read_loop(&mut d, &mut t, &comic, &orders, &labels, order);
         self.d = Some(d);
         self.t = Some(t);
-        self.since_flash = 99;
+        self.shown = None;
         if let Some(View::Comic(mut v)) = self.stack.pop() {
             self.focus_last(&mut v);
             self.stack.push(View::Comic(v));
@@ -2639,15 +2912,20 @@ impl App {
         let id = &comic.id;
         let mut from_start = false;
         // Pages made ahead before (with settings that may have changed since) are dropped.
-        let gen = crate::warm_reset();
+        let mut gen = crate::warm_reset();
         loop {
             let r = self.draw_busy(&format!("正在打开第 {order} 话…"));
             let _ = push_rect(d, &self.canvas, r, "DU", false);
-            let (title, list) = pica_cli::chapter(self.api().ok(), &self.dir, id, order).map_err(|e| if self.api.logged_in() { e } else { format!("{e}\n\n{LOGIN_HINT}") })?;
+            let (title, list) = pica_cli::chapter(self.api().ok(), &self.dir, id, order).map_err(|e| chapter_error(e, self.api.logged_in()))?;
+            pica_cli::touch_chapter(&self.dir, id, order);
             let mut o = self.o.clone();
             o.files = vec![format!("pica:{id}:{order}")];
             o.pages = pica_cli::remote_pages(&self.dir, id, order, &list, self.fetch.clone());
             o.from_start = from_start;
+            let key = format!("pica:{id}");
+            if let Some(ltr) = settings::book_dir(&self.dir, &key) {
+                o.ltr = ltr;
+            }
             let bm = crate::Bookmark::new(&o, Some(self.state.as_str()));
             // Once this chapter is in, the next one's list and first pages.
             let next = orders.iter().filter(|&&n| n > order).min().copied();
@@ -2666,20 +2944,29 @@ impl App {
             pica_cli::last_ep_store(&self.dir, id).save(order as usize, 0, &title)?;
             self.add_recent(comic, orders.len());
             println!("reading {id} chapter {order} ({} pages)", o.pages.len());
-            let dl = self.dl_status();
-            let busy = || dl.as_ref().is_some_and(|s| !s.lock().unwrap().finished);
+            let dls = self.take_downloads();
+            let busy = || dls.busy();
             let ctx = crate::ReadCtx {
                 busy: &busy,
                 stop_at_end: true,
                 title: &format!("{} · {}", if title.trim().is_empty() { format!("第 {order} 话") } else { title.trim().to_string() }, comic.title),
                 chapters: labels,
                 current: orders.iter().position(|&n| n == order).unwrap_or(0),
+                flip_dir: true,
             };
             let out = crate::flip_loop(d, t, &o, &bm, &ctx);
+            self.put_downloads(dls);
             stop.store(true, Ordering::Relaxed);
             match out? {
                 Outcome::Quit => return Ok(Flow::Redraw(true)),
                 Outcome::Idle => return Ok(Flow::Exit),
+                // The other way round, for this comic; the same chapter again where it was.
+                Outcome::Direction => {
+                    settings::set_book_dir(&self.dir, &key, !o.ltr)?;
+                    println!("direction {} for {key}", if o.ltr { "rtl" } else { "ltr" });
+                    gen = crate::warm_reset();
+                    from_start = false;
+                }
                 Outcome::End | Outcome::Chapter(true) => match orders.iter().filter(|&&n| n > order).min() {
                     Some(&n) => {
                         order = n;
@@ -2739,6 +3026,7 @@ impl App {
             if crate::REDRAW.swap(false, Ordering::Relaxed) {
                 println!("redraw (SIGUSR1)");
                 self.render();
+                self.shown = None;
                 self.present(true)?;
             }
             let profile = match self.profile_rx.as_ref().map(|rx| rx.try_recv()) {
@@ -2814,13 +3102,11 @@ impl App {
                     Flow::Partial(r) => {
                         self.render();
                         self.announce();
-                        if let Some(d) = self.d.as_mut() {
-                            // The tapped key (inverted by highlight), then the changed part.
-                            if let Some(k) = rect {
-                                push_rect(d, &self.canvas, k, "DU", false)?;
-                            }
-                            push_rect(d, &self.canvas, r, "GC16", false)?;
+                        // The tapped key (inverted by highlight), then the changed part.
+                        if let Some(k) = rect {
+                            self.push(k, "DU")?;
                         }
+                        self.push(r, "GC16")?;
                     }
                 }
                 last_input = Instant::now();
@@ -2835,7 +3121,9 @@ impl App {
 /// chapters, pages, finished (0/1), likes.
 fn comic_tsv(c: &Comic) -> String {
     let clean = |s: &str| s.replace(['\t', '\n'], " ");
-    format!("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n", c.id, clean(&c.title), clean(&c.author), c.thumb, c.eps, c.pages, c.finished as u8, c.likes)
+    // (Categories last, comma-separated: 屏蔽分类 applies to lists read back offline too.)
+    let cats = c.categories.iter().map(|k| clean(k).replace(',', " ")).collect::<Vec<_>>().join(",");
+    format!("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{cats}\n", c.id, clean(&c.title), clean(&c.author), c.thumb, c.eps, c.pages, c.finished as u8, c.likes)
 }
 
 /// The comics of `comic_tsv` lines (older files have only the first four or five fields).
@@ -2853,6 +3141,7 @@ fn comics_from_tsv(text: &str) -> Vec<Comic> {
                 pages: num(5),
                 finished: f.get(6) == Some(&"1"),
                 likes: num(7),
+                categories: f.get(8).map(|c| c.split(',').filter(|k| !k.is_empty()).map(String::from).collect()).unwrap_or_default(),
                 ..Comic::default()
             })
         })
@@ -2906,6 +3195,7 @@ pub fn shot(dir: &Path, args: &[String]) -> Result<(), String> {
         "fav" => Some(Act::Fav),
         "rank" => Some(Act::Rank("H24")),
         "knights" => Some(Act::Knights),
+        "updates" => Some(Act::Updates),
         "cats" => Some(Act::Cats),
         "recent" => Some(Act::Recent),
         "all" => Some(Act::All),
@@ -3039,15 +3329,25 @@ mod tests {
         check_hits(&a);
         a.act(Act::Key('p')).unwrap();
         a.act(Act::Key('w')).unwrap();
+        // Favourites saved for offline (perhaps another account's) go with the new login.
+        let saved = dir.join("cache").join("lists").join("fav.tsv");
+        std::fs::create_dir_all(saved.parent().unwrap()).unwrap();
+        std::fs::write(&saved, "x\n").unwrap();
         a.act(Act::DoLogin).unwrap();
+        assert!(!saved.exists());
         assert_eq!(std::fs::read_to_string(dir.join("token")).unwrap(), "TOKEN123");
         assert_eq!((a.stack.len(), a.user.as_deref()), (1, Some("tester  Lv.3")));
         assert!(a.api.logged_in());
         a.render();
         check_hits(&a);
         assert!(!a.hits.iter().any(|(_, x)| *x == Act::Login));
-        // Not checked in today: 打卡 is in the header until it is done.
+        // Not checked in today: 打卡 is in the header until it is done (after a long name too).
         assert_eq!(a.punched, Some(false));
+        let name = a.user.replace("一个很长很长很长很长的账号名字  Lv.12".into());
+        let right = a.home_right();
+        assert!(right.ends_with("…  · 打卡") || right.ends_with("… · 打卡"), "{right}");
+        assert!(a.fonts.width(T_META, &right) <= a.w() / 3);
+        a.user = name;
         assert!(a.hits.iter().any(|(_, x)| *x == Act::Punch));
         a.act(Act::Punch).unwrap();
         a.render();
@@ -3066,6 +3366,34 @@ mod tests {
             assert!(!text.windows(2).any(|w| w == b"pw"), "{name}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_the_changed_part_goes_up() {
+        let a = Gray::new(40, 30, WHITE);
+        let mut b = a.clone();
+        assert_eq!(changed_box(&a, &b), None);
+        b.px[5 * 40 + 7] = 0;
+        assert_eq!(changed_box(&a, &b), Some(Rect::new(7, 5, 1, 1)));
+        b.px[20 * 40 + 3] = 0;
+        b.px[12 * 40 + 39] = 0;
+        assert_eq!(changed_box(&a, &b), Some(Rect::new(3, 5, 37, 16)));
+        assert_eq!(changed_box(&a, &Gray::new(40, 31, WHITE)), Some(Rect::new(0, 0, 40, 31)));
+        // What is copied over is the box, nothing around it.
+        let mut c = a.clone();
+        copy_rect(&b, &mut c, Rect::new(3, 5, 5, 16));
+        assert_eq!(changed_box(&c, &b), Some(Rect::new(39, 12, 1, 1)));
+        copy_rect(&b, &mut c, Rect::new(30, 10, 50, 50));
+        assert_eq!(changed_box(&c, &b), None);
+    }
+
+    #[test]
+    fn chapter_errors_offer_login() {
+        let auth = pica::Error::Auth("服务器：unauthorized".into()).to_string();
+        assert_eq!(chapter_error(auth, true), LOGIN_HINT);
+        let off = chapter_error("没有缓存的页面列表，需要联网".into(), false);
+        assert!(off.starts_with("没有缓存的页面列表") && off.ends_with(LOGIN_HINT));
+        assert_eq!(chapter_error("网络错误".into(), true), "网络错误");
     }
 
     #[test]
@@ -3201,10 +3529,12 @@ mod tests {
         assert!(!a.hits.iter().any(|(_, x)| *x == Act::Comments), "offline: no comments");
         assert!(!a.hits.iter().any(|(_, x)| matches!(x, Act::ToggleLike | Act::ToggleFav)), "offline: no 喜欢, 收藏");
         // Online: a 评论 chip, which needs a login here.
-        a.stack.push(View::Comic(ComicView { comic: comic(7), desc: String::new(), eps: eps.clone(), screen: 0, offline: false, fav: Some(true), liked: Some(false), done, comments: 12, rev: false, updated: "12-01 更新".into() }));
+        let up = Comic { uploader: ("ab0000000000000000000001".into(), "上传者".into()), ..comic(7) };
+        a.stack.push(View::Comic(ComicView { comic: up, desc: String::new(), eps: eps.clone(), screen: 0, offline: false, fav: Some(true), liked: Some(false), done, comments: 12, rev: false, updated: "12-01 更新".into() }));
         a.render();
         check_hits(&a);
         assert!(a.hits.iter().any(|(_, x)| *x == Act::Comments));
+        assert!(a.hits.iter().any(|(_, x)| *x == Act::Author) && a.hits.iter().any(|(_, x)| *x == Act::Uploader));
         assert!(a.hits.iter().any(|(_, x)| *x == Act::ToggleLike) && a.hits.iter().any(|(_, x)| *x == Act::ToggleFav));
         // 30 chapters are more than a screen: 倒序 puts the newest first, and back.
         assert!(30 > a.eps_per_screen() && a.hits.iter().any(|(_, x)| *x == Act::EpsOrder));
@@ -3397,6 +3727,12 @@ mod tests {
         // Offline (this app is not logged in): favourites as last saved, marked, no order chip.
         let saved = (0..3).map(comic).map(|c| comic_tsv(&Comic { eps: 4, pages: 48, finished: true, ..c })).collect::<String>();
         assert_eq!(comics_from_tsv(&saved)[2].pages, 48);
+        // Categories come back, so 屏蔽分类 applies offline too; older lines without them still read.
+        assert_eq!(comics_from_tsv(&saved)[2].categories, comic(2).categories);
+        let mut back = Listing { comics: comics_from_tsv(&saved), page: 1, pages: 1, total: 3 };
+        assert_eq!(hide_blocked(&["全彩".to_string()].into(), &Source::Rank("H24"), &mut back), 3);
+        let old = comics_from_tsv("aaaaaaaaaaaaaaaaaaaaaaaa\tT\tA\t\t3\n");
+        assert!(old.len() == 1 && old[0].categories.is_empty());
         let lists = a.dir.join("cache").join("lists");
         std::fs::create_dir_all(&lists).unwrap();
         std::fs::write(lists.join("fav.tsv"), &saved).unwrap();

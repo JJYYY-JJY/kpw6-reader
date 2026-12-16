@@ -121,6 +121,9 @@ class Handler(BaseHTTPRequestHandler):
     down = False
     # GET /__auth?ok=0 refuses the token (401) until /__auth?ok=1: the login has expired.
     auth_ok = True
+    # GET /__hold?path=P&ms=N: an image whose path ends in P waits N ms first (ms=0: none). A
+    # page that is still downloading when it is turned to, on purpose.
+    hold = ("", 0)
 
     def log_message(self, *a):
         pass
@@ -204,9 +207,14 @@ class Handler(BaseHTTPRequestHandler):
             # GET /__rate?bps=N: image bytes per second from now on.
             Handler.rate = max(1000, int(q.get("bps", ["4000000"])[0]))
             return self.send(200, str(Handler.rate).encode(), "text/plain")
+        if p.path == "__hold":
+            Handler.hold = (q.get("path", [""])[0], int(q.get("ms", ["0"])[0]))
+            return self.send(200, b"ok", "text/plain")
         if Handler.down:
             return self.send(503, b"down", "text/plain")
         if p.path.startswith("static/"):
+            if Handler.hold[0] and Handler.hold[1] > 0 and p.path.endswith(Handler.hold[0]):
+                time.sleep(Handler.hold[1] / 1000)
             name = p.path.rsplit("/", 1)[-1]
             if name not in IMAGES:
                 return self.send(404, b"no such image", "text/plain")
