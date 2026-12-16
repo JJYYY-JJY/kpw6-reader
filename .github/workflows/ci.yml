@@ -93,6 +93,10 @@ jobs:
       - run: sudo apt-get install -y -q --no-install-recommends busybox
       - run: sh tools/test-kpw6-run.sh
       - run: sh tools/test-kpw6-run.sh "busybox sh"
+      # deploy.sh with ssh stubbed: a failed copy stops it and keeps the old file; a running
+      # script is not rewritten under it.
+      - run: sh tools/test-deploy.sh
+      - run: sh tools/test-deploy.sh "busybox sh"
 
   clippy:
     name: clippy
