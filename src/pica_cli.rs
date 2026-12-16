@@ -33,6 +33,7 @@ kpw6 pica search 关键词... [--page N] [--sort dd|da|ld|vd]（最新/最旧/�
 kpw6 pica fav [--page N] [--sort dd|da]  我的收藏
 kpw6 pica rank [24h|7d|30d]       排行榜
 kpw6 pica random                  随机本子
+kpw6 pica knights                 骑士榜（最近上传最多的人）
 kpw6 pica shape 路径              某个 GET 接口返回的结构（只有键名、类型和数组长度，没有内容）
 kpw6 pica cats                    分类列表
 kpw6 pica cat 分类名 [--page N] [--sort …]   某个分类的漫画
@@ -90,6 +91,12 @@ pub fn main(args: &[String]) -> Result<(), String> {
             show_listing(&dir, &client(&dir, true)?.ranking(tt)?)
         }
         "random" => show_listing(&dir, &client(&dir, true)?.random()?),
+        "knights" => {
+            for (i, u) in client(&dir, true)?.knights()?.comics.iter().enumerate() {
+                println!("{:3}. {} — {}  {}", i + 1, u.title, u.author, u.id);
+            }
+            Ok(())
+        }
         // The shape of any GET reply, without its values (to check what a server sends).
         "shape" => {
             let path = rest.first().ok_or("用法：kpw6 pica shape 路径（比如 comics/random）")?;

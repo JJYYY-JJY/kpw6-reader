@@ -115,6 +115,14 @@ pub fn day_time(t: std::time::SystemTime) -> String {
     format!("{:02}-{:02} {:02}:{:02}", tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min)
 }
 
+/// Local (year, month, day) of a Unix time; and of now with `None`.
+pub fn local_ymd(secs: Option<i64>) -> Option<(i32, u32, u32)> {
+    // SAFETY: time(NULL) only returns; localtime_r writes the tm we pass and nothing else.
+    let t = secs.map_or_else(|| unsafe { libc::time(std::ptr::null_mut()) }, |s| s as _);
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    (!unsafe { libc::localtime_r(&t, &mut tm) }.is_null()).then_some((tm.tm_year + 1900, tm.tm_mon as u32 + 1, tm.tm_mday as u32))
+}
+
 /// Battery level in percent, and whether it is charging (from /sys/class/power_supply).
 fn battery() -> Option<(u32, bool)> {
     let dirs = std::fs::read_dir("/sys/class/power_supply").ok()?;

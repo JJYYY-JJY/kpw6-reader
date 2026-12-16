@@ -82,6 +82,8 @@ enum Act {
     EpsOrder,
     /// 随机本子.
     Random,
+    /// 骑士榜: who uploaded most.
+    Knights,
     /// The comics of whoever uploaded the comic on screen.
     Uploader,
     /// 屏蔽分类: choose; hide or show one.
@@ -144,6 +146,8 @@ enum Source {
     All,
     /// 随机本子: a batch the server picks (换一批 asks for another).
     Random,
+    /// 骑士榜: users, not comics (a row opens their uploads).
+    Knights,
 }
 
 struct ListView {
@@ -179,6 +183,8 @@ struct ComicView {
     comments: u64,
     /// The chapters newest first (倒序).
     rev: bool,
+    /// When it was last updated, as shown ("12-01 更新"; "" if not known).
+    updated: String,
 }
 
 /// A comic's comments, or the replies to a comment, a screen at a time (as many as fit: they
@@ -269,6 +275,15 @@ fn hide_blocked(blocked: &BTreeSet<String>, src: &Source, l: &mut Listing) -> us
     let hidden = before - l.comics.len();
     l.total = l.total.saturating_sub(hidden as u64);
     hidden
+}
+
+/// "12-01 更新" (this year) or "2025-03-04 更新"; "" when the date is not known.
+fn updated_label(when: Option<(i32, u32, u32)>, now: Option<(i32, u32, u32)>) -> String {
+    match (when, now) {
+        (Some((y, m, d)), Some((ny, _, _))) if y == ny => format!("{m:02}-{d:02} 更新"),
+        (Some((y, m, d)), _) => format!("{y}-{m:02}-{d:02} 更新"),
+        _ => String::new(),
+    }
 }
 
 /// A list row's second line: author · how far it was read (or how many chapters) · new chapters
@@ -792,8 +807,9 @@ impl App {
         self.text(PAD, y, T_META, GRAY, "排行榜", bw);
         y += self.line_h(T_META) + 12;
         let third = (bw - 2 * 30) / 3;
-        for (i, (label, tt)) in [("24 小时", "H24"), ("7 天", "D7"), ("30 天", "D30")].into_iter().enumerate() {
-            self.button(Rect::new(PAD + i * (third + 30), y, third, 150), label, T_BTN, Some(Act::Rank(tt)), false);
+        let quarter = (bw - 3 * 30) / 4;
+        for (i, (label, act)) in [("24 小时", Act::Rank("H24")), ("7 天", Act::Rank("D7")), ("30 天", Act::Rank("D30")), ("骑士榜", Act::Knights)].into_iter().enumerate() {
+            self.button(Rect::new(PAD + i * (quarter + 30), y, quarter, 150), label, T_BTN, Some(act), false);
         }
         y += 150 + 40;
         for (i, (label, act)) in [("最新", Act::All), ("分类", Act::Cats), ("最近阅读", Act::Recent)].into_iter().enumerate() {
@@ -1439,6 +1455,9 @@ impl App {
         if c.likes > 0 {
             meta.push(format!("♥ {}", c.likes));
         }
+        if !v.updated.is_empty() {
+            meta.push(v.updated.clone());
+        }
         y += self.para(tx, y, T_META, GRAY, &meta.join(" · "), tw, 1) + 16;
         // Categories, then tags, as chips that open their listings (as many as fit).
         let chips: Vec<(String, Option<Act>)> = c
@@ -1777,6 +1796,7 @@ impl App {
             Source::Search(kw) => self.api()?.search(kw, page, sort).map_err(err),
             Source::All => self.api()?.comics_by("", "", page, sort).map_err(err),
             Source::Random => self.api()?.random().map_err(err),
+            Source::Knights => self.api()?.knights().map_err(err),
             Source::Recent => {
                 let comics = self.recent();
                 let total = comics.len() as u64;
@@ -2031,7 +2051,8 @@ impl App {
         let done = pica_cli::complete_eps(&self.dir, id);
         let comments = ["totalComments", "commentsCount"].iter().find_map(|k| raw.get(*k).and_then(|n| n.as_u64())).unwrap_or(0);
         let liked = if offline { None } else { raw.get("isLiked").and_then(|l| l.as_bool()) };
-        let mut v = ComicView { comic, desc, eps, screen: 0, offline, fav, liked, done, comments, rev: false };
+        let updated = raw.get("updated_at").and_then(|t| t.as_str()).and_then(pica::iso_secs).map(|s| updated_label(crate::menu::local_ymd(Some(s)), crate::menu::local_ymd(None))).unwrap_or_default();
+        let mut v = ComicView { comic, desc, eps, screen: 0, offline, fav, liked, done, comments, rev: false, updated };
         self.focus_last(&mut v);
         self.stack.push(View::Comic(v));
         Ok(())
@@ -2106,6 +2127,11 @@ impl App {
                         shelf::Kind::Folder(_) => self.open_shelf(&it.path, &it.name),
                         shelf::Kind::Book(_) => self.read_local(i),
                     };
+                }
+                // 骑士榜: a row is a user; their uploads.
+                if let Some(View::List(l)) = self.stack.last().filter(|v| matches!(v, View::List(l) if matches!(l.src, Source::Knights))) {
+                    let u = l.items.get(i).cloned().ok_or("列表已经变了")?;
+                    return self.open_list(&format!("上传者 · {}", u.title), Source::By("ca", u.id));
                 }
                 let id = match self.stack.last() {
                     Some(View::List(l)) => l.items.get(i).map(|c| c.id.clone()),
@@ -2246,6 +2272,7 @@ impl App {
             }
             Act::Shelf => self.open_shelf(&shelf::root(), "本地漫画"),
             Act::Random => self.open_list("随机本子", Source::Random),
+            Act::Knights => self.open_list("骑士榜", Source::Knights),
             Act::BlockCats => {
                 self.busy("正在加载分类…");
                 // Hidden ones the server no longer lists stay, so they can be shown again.
@@ -2878,6 +2905,7 @@ pub fn shot(dir: &Path, args: &[String]) -> Result<(), String> {
         "home" => None,
         "fav" => Some(Act::Fav),
         "rank" => Some(Act::Rank("H24")),
+        "knights" => Some(Act::Knights),
         "cats" => Some(Act::Cats),
         "recent" => Some(Act::Recent),
         "all" => Some(Act::All),
@@ -3041,6 +3069,14 @@ mod tests {
     }
 
     #[test]
+    fn updated_dates() {
+        assert_eq!(updated_label(Some((2026, 12, 1)), Some((2026, 12, 15))), "12-01 更新");
+        assert_eq!(updated_label(Some((2025, 3, 4)), Some((2026, 12, 15))), "2025-03-04 更新");
+        assert_eq!(updated_label(Some((2025, 3, 4)), None), "2025-03-04 更新");
+        assert_eq!(updated_label(None, Some((2026, 12, 15))), "");
+    }
+
+    #[test]
     fn rows_say_how_far_and_what_is_new() {
         let c = pica::Comic { author: "作者".into(), eps: 12, pages: 240, likes: 7, ..comic(1) };
         assert_eq!(row_meta(&c, None, None), "作者 · 12 话 · 240 页 · ♥7");
@@ -3158,14 +3194,14 @@ mod tests {
         assert!(a.blocked.is_empty());
         let eps: Vec<Ep> = (1..=30).map(|o| Ep { order: o, title: format!("第{o}話") }).collect();
         let done: HashSet<u64> = [1, 3].into_iter().collect();
-        a.stack.push(View::Comic(ComicView { comic: comic(7), desc: "简介 ".repeat(80), eps: eps.clone(), screen: 0, offline: true, fav: Some(true), liked: None, done: done.clone(), comments: 12, rev: false }));
+        a.stack.push(View::Comic(ComicView { comic: comic(7), desc: "简介 ".repeat(80), eps: eps.clone(), screen: 0, offline: true, fav: Some(true), liked: None, done: done.clone(), comments: 12, rev: false, updated: String::new() }));
         a.render();
         check_hits(&a);
         assert!(a.hits.iter().any(|(_, x)| *x == Act::Read(1)));
         assert!(!a.hits.iter().any(|(_, x)| *x == Act::Comments), "offline: no comments");
         assert!(!a.hits.iter().any(|(_, x)| matches!(x, Act::ToggleLike | Act::ToggleFav)), "offline: no 喜欢, 收藏");
         // Online: a 评论 chip, which needs a login here.
-        a.stack.push(View::Comic(ComicView { comic: comic(7), desc: String::new(), eps: eps.clone(), screen: 0, offline: false, fav: Some(true), liked: Some(false), done, comments: 12, rev: false }));
+        a.stack.push(View::Comic(ComicView { comic: comic(7), desc: String::new(), eps: eps.clone(), screen: 0, offline: false, fav: Some(true), liked: Some(false), done, comments: 12, rev: false, updated: "12-01 更新".into() }));
         a.render();
         check_hits(&a);
         assert!(a.hits.iter().any(|(_, x)| *x == Act::Comments));

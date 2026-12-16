@@ -602,6 +602,18 @@ def main():
             app.shot("random")
             app.tap_act("Back", "cats")
             app.tap_act("Back", "home")
+            # 骑士榜: the three uploaders; the second one's four comics.
+            app.tap_act("Knights", "list")
+            rows = sorted(k for k in app.hits() if k.startswith("Open("))
+            if rows != ["Open(0)", "Open(1)", "Open(2)"]:
+                raise Fail(f"骑士榜 rows: {rows}")
+            app.shot("knights")
+            app.tap_act("Open(1)", "list")
+            rows = sorted(k for k in app.hits() if k.startswith("Open("))
+            if rows != ["Open(0)", "Open(1)", "Open(2)", "Open(3)"]:
+                raise Fail(f"an uploader from 骑士榜: {rows}")
+            app.tap_act("Back", "list")
+            app.tap_act("Back", "home")
 
         def local_shelf():
             app.tap_act("Shelf", "list")

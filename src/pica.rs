@@ -227,6 +227,36 @@ pub fn comic_from(v: &Value) -> Comic {
     }
 }
 
+/// A 骑士榜 user as a list row: their user id, name, "Lv.N · 上传 N 本" in the author's place, the
+/// avatar as the cover. None if the id does not look like one.
+pub fn knight_from(v: &Value) -> Option<Comic> {
+    let id = s(v, "_id");
+    check_id(&id).ok()?;
+    let avatar = v.get("avatar").map(|t| (s(t, "fileServer"), s(t, "path"))).filter(|(f, p)| !f.is_empty() && !p.is_empty()).map(|(f, p)| image_url(&f, &p));
+    Some(Comic { id, title: s(v, "name"), author: format!("Lv.{} · 上传 {} 本", n(v, "level"), n(v, "comicsUploaded")), thumb: avatar.unwrap_or_default(), ..Comic::default() })
+}
+
+/// The Unix time of a server time such as "2026-12-01T09:30:00.123Z" (UTC; the fraction is
+/// dropped). None if it is not one.
+pub fn iso_secs(t: &str) -> Option<i64> {
+    let b = t.as_bytes();
+    if b.len() < 19 || b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+    let num = |r: std::ops::Range<usize>| t.get(r)?.parse::<i64>().ok();
+    let (y, m, d, hh, mm, ss) = (num(0..4)?, num(5..7)?, num(8..10)?, num(11..13)?, num(14..16)?, num(17..19)?);
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) || hh > 23 || mm > 59 || ss > 60 {
+        return None;
+    }
+    // Days from 1970-01-01 (Howard Hinnant's days_from_civil).
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some((era * 146097 + doe - 719468) * 86400 + hh * 3600 + mm * 60 + ss)
+}
+
 /// Percent-encode a query value (UTF-8; unreserved characters stay).
 pub fn url_encode(v: &str) -> String {
     v.bytes()
@@ -564,6 +594,15 @@ impl Client {
         listing_from(&self.call("GET", &format!("comics/leaderboard?tt={tt}&ct=VC"), None)?)
     }
 
+    /// 骑士榜: the users who uploaded most lately, most first, as list rows (see `knight_from`).
+    pub fn knights(&self) -> Result<Listing> {
+        let d = self.call("GET", "comics/knight-leaderboard", None)?;
+        let users = d.get("users").and_then(Value::as_array).ok_or_else(|| other("响应里没有 users"))?;
+        let comics: Vec<Comic> = users.iter().filter_map(knight_from).collect();
+        let total = comics.len() as u64;
+        Ok(Listing { comics, page: 1, pages: 1, total })
+    }
+
     /// 随机本子: a batch of comics the server picks at random (not paged; ask again for more).
     pub fn random(&self) -> Result<Listing> {
         listing_from(&self.call("GET", "comics/random", None)?)
@@ -795,6 +834,17 @@ mod tests {
         let r = listing_from(&json!({ "comics": [{ "_id": "x", "title": "R", "totalLikes": 5 }] })).unwrap();
         assert_eq!((r.comics.len(), r.comics[0].likes), (1, 5));
         assert!(check_id("5822a6e3ad7ede654696e482").is_ok());
+        assert_eq!(iso_secs("1970-01-01T00:00:00.000Z"), Some(0));
+        assert_eq!(iso_secs("2026-12-01T09:30:05.123Z"), Some(1_796_117_405));
+        assert_eq!(iso_secs("2000-02-29T23:59:59Z"), Some(951_868_799));
+        for bad in ["", "2026-12-01", "2026-13-01T00:00:00Z", "2026/12/01T00:00:00Z", "２０２６-12-01T00:00:00Z"] {
+            assert_eq!(iso_secs(bad), None, "{bad}");
+        }
+        // 骑士榜 users as rows; one without a proper id is left out.
+        let k = knight_from(&json!({ "_id": "58b2a8b04f5b2a1bd5fbd8b0", "name": "U", "level": 7, "comicsUploaded": 1234, "avatar": { "fileServer": "https://s.example", "path": "a.jpg" } })).unwrap();
+        assert_eq!((k.title.as_str(), k.author.as_str(), k.eps), ("U", "Lv.7 · 上传 1234 本", 0));
+        assert!(k.thumb.ends_with("a.jpg"), "{}", k.thumb);
+        assert!(knight_from(&json!({ "_id": "x", "name": "V" })).is_none());
         // Details name the uploader (a user id that looks like one, or nothing).
         let c = comic_from(&json!({ "_id": "x", "_creator": { "_id": "58b2a8b04f5b2a1bd5fbd8b0", "name": "U" } }));
         assert_eq!(c.uploader, ("58b2a8b04f5b2a1bd5fbd8b0".to_string(), "U".to_string()));

@@ -60,6 +60,7 @@ def comic(n, base):
         "likesCount": 100 * n,
         "totalLikes": 100 * n,
         "totalComments": comments_total(n),
+        "updated_at": f"2026-12-{n:02d}T09:00:00.000Z" if n % 4 else f"2025-0{n // 4}-15T09:00:00.000Z",
         "description": f"这是第 {n} 号测试漫画的简介。页面是程序生成的测试图，用来在 Kindle 上测试阅读器。" * 2,
     }
 
@@ -236,6 +237,10 @@ class Handler(BaseHTTPRequestHandler):
             Handler.stats["random"] = Handler.stats.get("random", 0) + 1
             off = Handler.stats["random"] * 5
             return self.ok({"comics": [comic((i + off) % 12 + 1, self.base) for i in range(12)]})
+        if p.path == "comics/knight-leaderboard":
+            # The three uploaders (4 comics each), their avatars a comic's cover.
+            users = [dict(creator(k), comicsUploaded=4, avatar=comic(k + 3, self.base)["thumb"]) for k in range(3)]
+            return self.ok({"users": users})
         if p.path == "comics/leaderboard":
             off = {"H24": 0, "D7": 3, "D30": 6}.get(q.get("tt", ["H24"])[0], 0)
             return self.ok({"comics": [comic((i + off) % 12 + 1, self.base) for i in range(9)]})
