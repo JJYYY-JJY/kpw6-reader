@@ -33,6 +33,7 @@ kpw6 pica search 关键词... [--page N] [--sort dd|da|ld|vd]（最新/最旧/�
 kpw6 pica fav [--page N] [--sort dd|da]  我的收藏
 kpw6 pica rank [24h|7d|30d]       排行榜
 kpw6 pica random                  随机本子
+kpw6 pica shape 路径              某个 GET 接口返回的结构（只有键名、类型和数组长度，没有内容）
 kpw6 pica cats                    分类列表
 kpw6 pica cat 分类名 [--page N] [--sort …]   某个分类的漫画
 kpw6 pica tag 标签 [--page N] [--sort …]     某个标签的漫画
@@ -88,6 +89,12 @@ pub fn main(args: &[String]) -> Result<(), String> {
             show_listing(&dir, &client(&dir, true)?.ranking(tt)?)
         }
         "random" => show_listing(&dir, &client(&dir, true)?.random()?),
+        // The shape of any GET reply, without its values (to check what a server sends).
+        "shape" => {
+            let path = rest.first().ok_or("用法：kpw6 pica shape 路径（比如 comics/random）")?;
+            println!("{}", shape(&client(&dir, true)?.call("GET", path, None)?, 0));
+            Ok(())
+        }
         "ui" => crate::pica_ui::run(&dir, rest),
         "shot" => crate::pica_ui::shot(&dir, rest),
         "info" => info(&dir, rest),
@@ -338,6 +345,22 @@ fn page_opt(rest: &[String]) -> Result<(u64, String, Vec<String>), String> {
         }
     }
     Ok((page, sort, words))
+}
+
+/// A JSON value's keys, types and array lengths, but none of its strings or numbers: what a
+/// reply looks like without what it says. Arrays show their first item.
+pub(crate) fn shape(v: &serde_json::Value, depth: usize) -> String {
+    use serde_json::Value as V;
+    match v {
+        V::Null => "null".into(),
+        V::Bool(_) => "bool".into(),
+        V::Number(_) => "num".into(),
+        V::String(_) => "str".into(),
+        V::Array(a) if depth >= 6 => format!("[{}×…]", a.len()),
+        V::Array(a) => format!("[{}×{}]", a.len(), a.first().map_or("-".into(), |x| shape(x, depth + 1))),
+        V::Object(_) if depth >= 6 => "{…}".into(),
+        V::Object(o) => format!("{{{}}}", o.iter().map(|(k, x)| format!("{k}: {}", shape(x, depth + 1))).collect::<Vec<_>>().join(", ")),
+    }
 }
 
 fn show_listing(dir: &Path, l: &Listing) -> Result<(), String> {
@@ -948,6 +971,14 @@ pub(crate) mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::Mutex;
+
+    #[test]
+    fn shape_has_no_values() {
+        let v = serde_json::json!({"comics": [{"title": "秘密", "n": 3, "ok": true, "t": {"p": "x"}}, {}], "empty": [], "none": null});
+        let s = shape(&v, 0);
+        assert_eq!(s, "{comics: [2×{n: num, ok: bool, t: {p: str}, title: str}], empty: [0×-], none: null}");
+        assert!(!s.contains("秘密"));
+    }
 
     /// A tiny fake PicACG on 127.0.0.1: checks every API signature like the real server would
     /// (answering a bad one with an empty "success"), serves one comic with 2 chapters of 3
