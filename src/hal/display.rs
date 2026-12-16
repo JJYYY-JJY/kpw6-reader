@@ -33,7 +33,9 @@ pub struct RefreshTiming {
 }
 
 fn cstr(buf: &[core::ffi::c_char]) -> String {
-    let bytes: Vec<u8> = buf.iter().map(|&c| c as u8).take_while(|&c| c != 0).collect();
+    // to_ne_bytes is the same byte whether c_char is i8 (x86_64) or u8 (ARM), with no cast to
+    // be wrong or redundant on one of them.
+    let bytes: Vec<u8> = buf.iter().map(|c| c.to_ne_bytes()[0]).take_while(|&c| c != 0).collect();
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
@@ -257,5 +259,26 @@ impl Drop for Display {
             fbink_close(self.fd);
         }
         OPEN.store(false, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::ffi::c_char;
+
+    fn chars(bytes: &[u8]) -> Vec<c_char> {
+        bytes.iter().map(|&b| c_char::from_ne_bytes([b])).collect()
+    }
+
+    #[test]
+    fn cstr_stops_at_nul_and_keeps_high_bytes() {
+        // c_char is signed on x86_64 and unsigned on ARM; a byte >= 0x80 must come through as
+        // the same byte on both.
+        assert_eq!(cstr(&chars(b"mxc_epdc_fb\0junk")), "mxc_epdc_fb");
+        assert_eq!(cstr(&chars("Kindle \u{e9}\0".as_bytes())), "Kindle \u{e9}");
+        assert_eq!(cstr(&chars(b"\xff\0")), "\u{fffd}");
+        assert_eq!(cstr(&chars(b"no nul")), "no nul");
+        assert_eq!(cstr(&[]), "");
     }
 }
