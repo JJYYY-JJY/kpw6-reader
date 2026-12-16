@@ -89,6 +89,25 @@ pub fn set_book_dir(dir: &Path, key: &str, ltr: bool) -> Result<(), String> {
     crate::atomic::write(&path, text.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// The page directions picked while reading, over book-dirs.tsv: a pick holds for the rest of
+/// the session even when the file cannot be saved (a full Kindle), instead of ending the read.
+#[derive(Default)]
+pub struct BookDirs(Vec<(String, bool)>);
+
+impl BookDirs {
+    pub fn get(&self, dir: &Path, key: &str) -> Option<bool> {
+        self.0.iter().find(|(k, _)| k == key).map(|&(_, ltr)| ltr).or_else(|| book_dir(dir, key))
+    }
+
+    pub fn set(&mut self, dir: &Path, key: &str, ltr: bool) {
+        self.0.retain(|(k, _)| k != key);
+        self.0.push((key.to_string(), ltr));
+        if let Err(e) = set_book_dir(dir, key, ltr) {
+            elog!("page direction not saved: {e}");
+        }
+    }
+}
+
 pub struct Settings {
     path: PathBuf,
     /// Index into ITEMS[i].choices.
@@ -192,6 +211,26 @@ mod tests {
         raw.splice(0..0, b"\xff\xfe=1\n".iter().copied());
         std::fs::write(dir.join("settings.txt"), raw).unwrap();
         assert_eq!(Settings::load(&dir).sel[last], 1, "the other settings still load");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_direction_picked_on_a_full_disk_still_holds() {
+        let dir = std::env::temp_dir().join(format!("kpw6-bookdirs-full-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut dirs = BookDirs::default();
+        dirs.set(&dir, "pica:a", true);
+        assert_eq!((dirs.get(&dir, "pica:a"), book_dir(&dir, "pica:a")), (Some(true), Some(true)), "saved");
+        // book-dirs.tsv can no longer be replaced: the pick holds for this session anyway.
+        std::fs::remove_file(dir.join("book-dirs.tsv")).unwrap();
+        std::fs::create_dir(dir.join("book-dirs.tsv")).unwrap();
+        dirs.set(&dir, "pica:a", false);
+        dirs.set(&dir, "pica:b", true);
+        assert_eq!(
+            (dirs.get(&dir, "pica:a"), dirs.get(&dir, "pica:b"), dirs.get(&dir, "pica:c")),
+            (Some(false), Some(true), None)
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
