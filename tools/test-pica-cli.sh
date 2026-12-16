@@ -54,6 +54,22 @@ for f in "$ep"/0*; do
 done
 { pica cache && has "完整 1/"; } || fail "cache lists the chapter as complete"
 
+# The disk filling up mid-chapter: writes over 200 KB fail (EFBIG, through the same write path
+# as ENOSPC). The pages that fit are whole, nothing half-written or temporary is left, and the
+# next run fetches the rest.
+ep2=$T/data/cache/c00000000000000000000001/2
+if sh -c 'trap "" XFSZ; ulimit -f 400; exec "$@"' sh "$BIN" pica get 1 2 >"$T/out" 2>&1; then fail "get with a full disk reports failure"; fi
+{ has "页失败" && ! has "panicked"; } || fail "get with a full disk says pages failed"
+[ -z "$(find "$T/data" -name '*.tmp')" ] || fail "temporary files left after a full disk: $(find "$T/data" -name '*.tmp')"
+for f in "$ep2"/0*; do
+    [ -e "$f" ] || continue
+    sum=$(cksum <"$f")
+    found=""; for g in "$GEN"/*; do [ "$(cksum <"$g")" = "$sum" ] && found=1 && break; done
+    [ -n "$found" ] || fail "page $(basename "$f") was left half-written by a full disk"
+done
+{ [ "$(find "$ep2" -name '0*' | wc -l)" -lt 12 ] && [ -f "$ep2/pages.tsv" ]; } || fail "a full disk stops some pages, keeps pages.tsv"
+{ pica get 1 2 && has "12/12 页"; } || fail "get after a full disk completes the chapter"
+
 # The fake server, like the real one, answers a badly signed request with an empty success.
 { pica api "comics/c00000000000000000000001" && has "测试漫画 1 号"; } || fail "api with a good signature"
 
