@@ -154,7 +154,7 @@ write_rescue || { rm -rf "$ST/lock"; exit 1; }
 # ---------------------------------------------------------------- traps + sentinel BEFORE touching anything [OWN]
 # From here on every exit path runs rescue.sh (idempotent; also releases the lock).
 CLEANED=""
-# shellcheck disable=SC2317  # called from the traps below
+# shellcheck disable=SC2317,SC2329  # called from the traps below
 cleanup() {
     [ -n "$CLEANED" ] && return; CLEANED=1
     trap '' INT TERM HUP                      # do not get interrupted half-way through restoring
