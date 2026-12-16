@@ -1039,7 +1039,7 @@ pub(crate) fn save_downloads(dir: &Path, text: &str) {
 /// The downloads left under way last time, with the chapters already complete taken out
 /// (comics with none left are dropped).
 pub(crate) fn load_downloads(dir: &Path) -> Vec<(String, Vec<u64>)> {
-    let text = std::fs::read_to_string(dir.join(DOWNLOADS)).unwrap_or_default();
+    let text = crate::atomic::read_text(&dir.join(DOWNLOADS)).unwrap_or_default();
     let mut out: Vec<(String, Vec<u64>)> = Vec::new();
     for line in text.lines() {
         let Some((id, orders)) = line.split_once('\t') else { continue };

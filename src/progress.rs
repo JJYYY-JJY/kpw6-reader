@@ -30,7 +30,7 @@ impl Progress {
     }
 
     fn lines(&self) -> Vec<String> {
-        fs::read_to_string(&self.path).map(|s| s.lines().map(str::to_owned).collect()).unwrap_or_default()
+        crate::atomic::read_text(&self.path).map(|s| s.lines().map(str::to_owned).collect()).unwrap_or_default()
     }
 
     pub fn load(&self) -> Option<Saved> {
@@ -55,14 +55,14 @@ impl Progress {
 
 /// Every book's key, the one read last first.
 pub fn keys(path: &Path) -> Vec<String> {
-    fs::read_to_string(path)
+    crate::atomic::read_text(path)
         .map(|s| s.lines().filter_map(|l| l.split('\t').next().filter(|k| !k.is_empty()).map(str::to_owned)).collect())
         .unwrap_or_default()
 }
 
 /// The key of the book saved last (the file keeps the most recent first).
 pub fn latest(path: &Path) -> Option<String> {
-    fs::read_to_string(path).ok()?.lines().next()?.split('\t').next().filter(|k| !k.is_empty()).map(str::to_owned)
+    crate::atomic::read_text(path).ok()?.lines().next()?.split('\t').next().filter(|k| !k.is_empty()).map(str::to_owned)
 }
 
 /// Where a saved position lands in the current list of page names: the same index if the name
@@ -116,6 +116,29 @@ mod tests {
         assert_eq!(resolve(&(1, 1, "p2".into()), &names), Some((1, 1)));
         assert_eq!(resolve(&(0, 0, "p3".into()), &names), Some((2, 0)));
         assert_eq!(resolve(&(9, 0, "gone".into()), &names), None);
+    }
+
+    /// A damaged byte in one line (flash or FAT error, a bad copy) costs that line only: saving
+    /// another book keeps every other position.
+    #[test]
+    fn a_damaged_line_loses_only_itself() {
+        let d = std::env::temp_dir().join(format!("kpw6-progress-bad-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let path = d.join("progress.txt");
+        let a = Progress::new(&path, &["/books/a.cbz".into()]);
+        let b = Progress::new(&path, &["/books/b.cbz".into()]);
+        a.save(3, 1, "p4").unwrap();
+        b.save(7, 0, "p8").unwrap();
+        let mut raw = fs::read(&path).unwrap();
+        raw.extend_from_slice(b"/books/c\xff.cbz\t1\t0\tp\xfe\n");
+        fs::write(&path, raw).unwrap();
+        assert_eq!(a.load(), Some((3, 1, "p4".into())));
+        assert_eq!(latest(&path).as_deref(), Some("/books/b.cbz"));
+        Progress::new(&path, &["/books/d.cbz".into()]).save(0, 0, "p1").unwrap();
+        assert_eq!((a.load(), b.load()), (Some((3, 1, "p4".into())), Some((7, 0, "p8".into()))));
+        assert_eq!(keys(&path).len(), 4);
+        fs::remove_dir_all(&d).unwrap();
     }
 
     /// Two books saving at once (a background chapter and the one read): both saves work.
