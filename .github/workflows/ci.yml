@@ -44,6 +44,11 @@ jobs:
       - run: cargo test --locked
         env:
           KPW6_REQUIRE_FONTS: "1"
+      # `kpw6 pica` against tools/fake_pica.py, the fake server of the on-device test (e2e.py):
+      # login, listings, details and a chapter download must still agree. After the unit tests,
+      # so the generated pages do not change what those test.
+      - run: sudo apt-get install -y -q --no-install-recommends python3-pil && python3 tools/gen_testpages.py >/dev/null
+      - run: cargo build --locked && sh tools/test-pica-cli.sh
 
   # The test suite on the Kindle's architecture: 32-bit armv7 (usize is 4 bytes, the 16-byte
   # input_event, the NEON kernels of simd.c, libjpeg-turbo and libwebp), built with the same
