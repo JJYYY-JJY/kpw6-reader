@@ -1,0 +1,77 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true # vendor/FBInk, vendor/libjpeg-turbo (their own submodules are not needed)
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # Host unit tests; the slow #[ignore] ones (corpus, fuzz, dither/upscale reports) stay out.
+      - run: cargo test --locked
+
+  clippy:
+    name: clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      # Warnings are reported but do not fail the job yet (the code has a few style lints);
+      # clippy errors (deny-by-default lints, e.g. likely bugs) do fail it.
+      - run: cargo clippy --locked --all-targets
+
+  kindle-build:
+    name: kindle-build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: armv7-unknown-linux-musleabihf
+      - uses: Swatinem/rust-cache@v2
+      # Same tools as docs/device-results.md: zig 0.17.1 (from PyPI) and cargo-zigbuild 0.25.0.
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install ziglang==0.17.1
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild@0.25.0
+      # `cargo kbuild` = zigbuild --release --locked --target armv7-unknown-linux-musleabihf
+      - run: cargo kbuild
+      - name: Check the binary
+        run: |
+          bin=target/armv7-unknown-linux-musleabihf/release/kpw6
+          file "$bin"
+          ls -l "$bin"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kpw6-armv7
+          path: target/armv7-unknown-linux-musleabihf/release/kpw6
+          retention-days: 14
