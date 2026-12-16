@@ -668,6 +668,8 @@ struct App {
     /// What downloads.tsv holds (written when the downloads change).
     dl_saved: String,
     settings: Settings,
+    /// Whether a failed save of settings.txt was already reported (once per run).
+    settings_unsaved_said: bool,
     /// The whole-comic download running in the background, if any.
     dl: Option<Download>,
     /// Whole-comic downloads asked for while another ran: started in turn (id, chapters).
@@ -752,6 +754,7 @@ impl App {
             updates: RefCell::new(None),
             updates_rx: None,
             settings,
+            settings_unsaved_said: false,
             dl: None,
             dl_queue: VecDeque::new(),
             dl_seen: None,
@@ -3169,9 +3172,19 @@ impl App {
                 Ok(Flow::Redraw(false))
             }
             Act::Toggle(i) => {
-                self.settings.cycle(i)?;
+                // Applied whether or not it is saved (a full Kindle): the page and the reader
+                // agree, and the choice lasts until the app quits.
+                let saved = self.settings.cycle(i);
                 self.settings.apply(&mut self.o);
                 outln!("setting {}={}", ITEMS[i].key, self.settings.value(ITEMS[i].key));
+                if let Err(e) = saved {
+                    elog!("settings not saved: {e}");
+                    if !std::mem::replace(&mut self.settings_unsaved_said, true) {
+                        return Err(format!(
+                            "设置已生效，但没能保存（Kindle 空间满了？），下次打开会恢复原样。\n\n{e}"
+                        ));
+                    }
+                }
                 Ok(Flow::Redraw(false))
             }
         }
@@ -4007,6 +4020,26 @@ mod tests {
         for seen in [Some(12), Some(20), Some(0), None] {
             assert_eq!(row_meta(&c, Some(12), seen), "作者 · 读到第 12/12 话 · 240 页 · ♥7");
         }
+    }
+
+    /// A full Kindle: settings.txt cannot be saved. A tap still applies the choice; the first
+    /// says it was not saved, the next ones just work.
+    #[test]
+    fn settings_apply_when_they_cannot_be_saved() {
+        if Fonts::for_test().is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("kpw6-pica-settings-full-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("settings.txt")).unwrap();
+        let mut a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
+        let dir_i = ITEMS.iter().position(|it| it.key == "direction").unwrap();
+        assert!(!a.o.ltr);
+        let e = a.act(Act::Toggle(dir_i)).err().unwrap_or_default();
+        assert!(a.o.ltr && e.contains("没能保存"), "applied and said: {e:?}");
+        assert!(a.act(Act::Toggle(dir_i)).is_ok(), "said once");
+        assert!(!a.o.ltr && a.settings.value("direction") == ITEMS[dir_i].choices[0].0);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
