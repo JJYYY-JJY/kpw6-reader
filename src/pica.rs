@@ -437,7 +437,14 @@ pub fn pages_from(data: &Value) -> Result<(Vec<Media>, u64, String)> {
             n if n.is_empty() => path.rsplit('/').next().unwrap_or_default().to_string(),
             n => n,
         };
-        out.push(Media { url: image_url(&server, &path), name });
+        let url = image_url(&server, &path);
+        // A line break or tab would forge entries in the chapter's pages.tsv, whose file names
+        // become cache paths: such a page is left out.
+        if url.chars().any(char::is_control) {
+            eprintln!("pica: page with control characters in its URL left out");
+            continue;
+        }
+        out.push(Media { url, name });
     }
     let ep_title = data.get("ep").map(|e| s(e, "title")).unwrap_or_default();
     Ok((out, n(p, "pages").max(1), ep_title))

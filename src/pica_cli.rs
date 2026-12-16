@@ -539,6 +539,20 @@ fn ext_of(name: &str) -> &'static str {
     }
 }
 
+/// A page's file name in the cache as `chapter` writes it: at least four digits, then a known
+/// image extension (`0001.jpg`). Anything else in a pages.tsv, such as a path, is not trusted.
+fn page_file_ok(f: &str) -> bool {
+    let Some((stem, ext)) = f.split_once('.') else { return false };
+    stem.len() >= 4 && stem.bytes().all(|b| b.is_ascii_digit()) && matches!(ext, "jpg" | "png" | "webp" | "gif")
+}
+
+/// One page line of a pages.tsv: (file name, URL), if both look like what `chapter` writes.
+fn page_entry(line: &str) -> Option<(String, String)> {
+    let (f, u) = line.split_once('\t')?;
+    let url_ok = (u.starts_with("https://") || u.starts_with("http://")) && !u.chars().any(char::is_control);
+    (page_file_ok(f) && url_ok).then(|| (f.to_string(), u.to_string()))
+}
+
 /// The chapter's page list: from its pages.tsv if it was fetched before (works offline), else
 /// from the API (then saved). Returns the chapter title and (file name, URL) per page.
 pub(crate) fn chapter(
@@ -552,10 +566,12 @@ pub(crate) fn chapter(
     if let Ok(text) = std::fs::read_to_string(&manifest) {
         let mut lines = text.lines();
         let title = lines.next().and_then(|l| l.strip_prefix("title\t")).unwrap_or_default().to_string();
-        let pages: Vec<(String, String)> =
-            lines.filter_map(|l| l.split_once('\t')).map(|(f, u)| (f.to_string(), u.to_string())).collect();
-        if !pages.is_empty() {
-            return Ok((title, pages));
+        // A list with any line that is not a page entry is not used (it is fetched again).
+        let pages: Option<Vec<(String, String)>> = lines.map(page_entry).collect();
+        match pages {
+            Some(pages) if !pages.is_empty() => return Ok((title, pages)),
+            Some(_) => {}
+            None => eprintln!("pica: {} has a bad line, fetching the page list again", manifest.display()),
         }
     }
     let c = c.ok_or("没有缓存的页面列表，需要联网")?;
@@ -696,8 +712,8 @@ pub(crate) fn complete_eps(dir: &Path, id: &str) -> HashSet<u64> {
         .filter(|order| {
             let edir = cdir.join(order.to_string());
             let Ok(text) = std::fs::read_to_string(edir.join("pages.tsv")) else { return false };
-            let files: Vec<&str> = text.lines().skip(1).filter_map(|l| l.split('\t').next()).collect();
-            !files.is_empty() && files.iter().all(|f| edir.join(f).is_file())
+            let Some(files) = text.lines().skip(1).map(page_entry).collect::<Option<Vec<_>>>() else { return false };
+            !files.is_empty() && files.iter().all(|(f, _)| edir.join(f).is_file())
         })
         .collect()
 }
@@ -1484,6 +1500,17 @@ pub(crate) mod tests {
                             j(
                                 serde_json::json!({ "code": 200, "message": "success", "data": { "pages": { "docs": docs, "total": 3, "limit": 2, "page": page, "pages": 2 }, "ep": { "title": format!("Chapter {order}") } } }),
                             )
+                        } else if path.starts_with("comics/dddddddddddddddddddddddd/order/") {
+                            // A hostile page list: a path with a line break and a tab in it,
+                            // which would forge a pages.tsv line pointing outside the cache.
+                            let evil = format!("x.jpg\n../../../escaped.jpg\t{server}/static/evil");
+                            let docs = serde_json::json!([
+                                { "media": { "originalName": "d1.jpg", "path": "d1.jpg", "fileServer": server } },
+                                { "media": { "originalName": "x.jpg", "path": evil, "fileServer": server } },
+                            ]);
+                            j(
+                                serde_json::json!({ "code": 200, "message": "success", "data": { "pages": { "docs": docs, "total": 2, "limit": 40, "page": 1, "pages": 1 }, "ep": { "title": "D" } } }),
+                            )
                         } else if let Some(rest) = path.strip_prefix("comics/bbbbbbbbbbbbbbbbbbbbbbbb/order/") {
                             // 2 images a chapter; chapter 1's second one fails the first time.
                             let order: u64 = rest.split('/').next().unwrap().parse().unwrap();
@@ -1649,6 +1676,48 @@ pub(crate) mod tests {
         remove_cached(&dir, "aaa").unwrap();
         assert_eq!(cached(&dir).len(), 1);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn page_lists_cannot_point_outside_the_cache() {
+        let f = fake();
+        let dir = std::env::temp_dir().join(format!("kpw6-escape-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let c = Client::new(net_for(&f), Some("TOKEN123".into())).unwrap();
+        let fetch: Arc<dyn Fetch> = Arc::new(Images(Client::new(net_for(&f), None).unwrap()));
+        // From the server: the page whose path has a line break in it is left out.
+        let id = "dddddddddddddddddddddddd";
+        let (_, first) = chapter(Some(&c), &dir, id, 1).unwrap();
+        assert_eq!(first.iter().map(|p| p.0.as_str()).collect::<Vec<_>>(), ["0001.jpg"]);
+        // Read back from pages.tsv (offline), nothing new appears, and reading writes only there.
+        let (_, again) = chapter(None, &dir, id, 1).unwrap();
+        assert_eq!(again, first);
+        for p in remote_pages(&dir, id, 1, &again, fetch.clone()) {
+            p.read().unwrap();
+        }
+        assert!(!dir.join("escaped.jpg").exists());
+        // A pages.tsv with a path in it (an older version's, or edited) is not used: offline
+        // that is an error, online the list is fetched again; and the chapter is not complete.
+        let edir = dir.join("cache").join(id).join("2");
+        std::fs::create_dir_all(&edir).unwrap();
+        let outside = dir.join("outside.jpg");
+        for bad in ["../../../outside.jpg", "/tmp/outside.jpg", "0001.jpg/../../x.jpg", "1.jpg", "0001.exe", ""] {
+            let text = format!("title\tT\n0001.jpg\thttp://a/static/1.jpg\n{bad}\thttp://a/static/2.jpg\n");
+            save(&edir.join("pages.tsv"), &text).unwrap();
+            std::fs::write(edir.join("0001.jpg"), b"x").unwrap();
+            assert!(chapter(None, &dir, id, 2).is_err(), "{bad:?} was trusted");
+            assert!(!complete_eps(&dir, id).contains(&2), "{bad:?} counted as complete");
+        }
+        save(&edir.join("pages.tsv"), "title\tT\n0001.jpg\tfile:///etc/passwd\n").unwrap();
+        assert!(chapter(None, &dir, id, 2).is_err(), "a non-http URL was trusted");
+        let (_, fetched) = chapter(Some(&c), &dir, id, 2).unwrap();
+        assert_eq!(fetched.len(), 1);
+        assert!(!outside.exists());
+        // What `chapter` itself writes passes.
+        for ok in ["0001.jpg", "0042.png", "0007.webp", "0100.gif", "12345.jpg"] {
+            assert!(page_file_ok(ok), "{ok}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
