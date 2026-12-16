@@ -18,11 +18,29 @@ pub const ITEMS: &[Item] = &[
     Item { key: "color", label: "彩色页", choices: &[("on", "保留颜色差别"), ("off", "只按亮度转灰")] },
     Item { key: "levels", label: "自动色阶", choices: &[("on", "开：纸变白、墨变黑"), ("off", "关")] },
     Item { key: "sharpen", label: "锐化", choices: &[("0.5", "中"), ("1.0", "强"), ("0", "关"), ("0.25", "弱")] },
-    Item { key: "gamma", label: "灰度", choices: &[("1.0", "标准"), ("1.25", "深一点"), ("1.5", "更深"), ("0.85", "浅一点")] },
-    Item { key: "dither", label: "抖动", choices: &[("fs", "误差扩散"), ("bn", "蓝噪声"), ("bayer", "网格"), ("none", "不抖动")] },
-    Item { key: "direction", label: "翻页", choices: &[("rtl", "点左侧下一页（日漫）"), ("ltr", "点右侧下一页")] },
-    Item { key: "flash", label: "全屏刷新", choices: &[("8", "每 8 页"), ("4", "每 4 页"), ("16", "每 16 页"), ("never", "只在黑页之后")] },
-    Item { key: "split", label: "横向跨页", choices: &[("on", "拆成两页"), ("off", "整张缩小"), ("rotate", "转 90° 整张看（Kindle 向右转）")] },
+    Item {
+        key: "gamma",
+        label: "灰度",
+        choices: &[("1.0", "标准"), ("1.25", "深一点"), ("1.5", "更深"), ("0.85", "浅一点")],
+    },
+    Item {
+        key: "dither",
+        label: "抖动",
+        choices: &[("fs", "误差扩散"), ("bn", "蓝噪声"), ("bayer", "网格"), ("none", "不抖动")],
+    },
+    Item {
+        key: "direction", label: "翻页", choices: &[("rtl", "点左侧下一页（日漫）"), ("ltr", "点右侧下一页")]
+    },
+    Item {
+        key: "flash",
+        label: "全屏刷新",
+        choices: &[("8", "每 8 页"), ("4", "每 4 页"), ("16", "每 16 页"), ("never", "只在黑页之后")],
+    },
+    Item {
+        key: "split",
+        label: "横向跨页",
+        choices: &[("on", "拆成两页"), ("off", "整张缩小"), ("rotate", "转 90° 整张看（Kindle 向右转）")],
+    },
     Item { key: "strip", label: "长条漫", choices: &[("on", "按屏切开"), ("off", "整张缩小")] },
     Item { key: "crop", label: "白边", choices: &[("on", "裁掉"), ("off", "保留")] },
 ];
@@ -46,7 +64,10 @@ pub fn choices(key: &str) -> &'static [(&'static str, &'static str)] {
 /// the 翻页 setting: Some(true) left to right.
 pub fn book_dir(dir: &Path, key: &str) -> Option<bool> {
     let text = std::fs::read_to_string(dir.join("book-dirs.tsv")).ok()?;
-    let v = text.lines().rev().find_map(|l| l.split_once('\t').filter(|(k, _)| *k == key).map(|(_, v)| v.trim().to_string()))?;
+    let v = text
+        .lines()
+        .rev()
+        .find_map(|l| l.split_once('\t').filter(|(k, _)| *k == key).map(|(_, v)| v.trim().to_string()))?;
     match v.as_str() {
         "ltr" => Some(true),
         "rtl" => Some(false),
@@ -57,7 +78,12 @@ pub fn book_dir(dir: &Path, key: &str) -> Option<bool> {
 pub fn set_book_dir(dir: &Path, key: &str, ltr: bool) -> Result<(), String> {
     let key = key.replace(['\t', '\n'], " ");
     let path = dir.join("book-dirs.tsv");
-    let mut lines: Vec<String> = std::fs::read_to_string(&path).unwrap_or_default().lines().filter(|l| l.split_once('\t').is_none_or(|(k, _)| k != key)).map(String::from).collect();
+    let mut lines: Vec<String> = std::fs::read_to_string(&path)
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| l.split_once('\t').is_none_or(|(k, _)| k != key))
+        .map(String::from)
+        .collect();
     lines.push(format!("{key}\t{}", if ltr { "ltr" } else { "rtl" }));
     let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
     std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))
@@ -97,9 +123,12 @@ impl Settings {
     /// Next choice of item `i`, saved at once (write to a temporary file, then rename).
     pub fn cycle(&mut self, i: usize) -> Result<(), String> {
         self.sel[i] = (self.sel[i] + 1) % ITEMS[i].choices.len();
-        let body: String = ITEMS.iter().zip(&self.sel).map(|(it, &j)| format!("{}={}\n", it.key, it.choices[j].0)).collect();
+        let body: String =
+            ITEMS.iter().zip(&self.sel).map(|(it, &j)| format!("{}={}\n", it.key, it.choices[j].0)).collect();
         let tmp = self.path.with_extension("tmp");
-        std::fs::write(&tmp, body).and_then(|_| std::fs::rename(&tmp, &self.path)).map_err(|e| format!("{}: {e}", self.path.display()))
+        std::fs::write(&tmp, body)
+            .and_then(|_| std::fs::rename(&tmp, &self.path))
+            .map_err(|e| format!("{}: {e}", self.path.display()))
     }
 
     pub fn apply(&self, o: &mut Opts) {
@@ -139,7 +168,10 @@ mod tests {
         set_book_dir(&dir, "pica:a", true).unwrap();
         set_book_dir(&dir, "local:/mnt/us/comics/系列 A", false).unwrap();
         set_book_dir(&dir, "pica:a", false).unwrap();
-        assert_eq!((book_dir(&dir, "pica:a"), book_dir(&dir, "local:/mnt/us/comics/系列 A"), book_dir(&dir, "pica:b")), (Some(false), Some(false), None));
+        assert_eq!(
+            (book_dir(&dir, "pica:a"), book_dir(&dir, "local:/mnt/us/comics/系列 A"), book_dir(&dir, "pica:b")),
+            (Some(false), Some(false), None)
+        );
         assert_eq!(std::fs::read_to_string(dir.join("book-dirs.tsv")).unwrap().lines().count(), 2, "one line per key");
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -153,8 +185,22 @@ mod tests {
         let def = crate::parse(&[]).unwrap();
         let mut o = def.clone();
         Settings::load(&dir).apply(&mut o);
-        assert_eq!((o.color, o.levels, o.sharpen, o.gamma, o.dither, o.ltr, o.flash_every, o.split, o.rotate, o.crop, o.strip),
-            (def.color, def.levels, def.sharpen, def.gamma, def.dither, def.ltr, def.flash_every, def.split, def.rotate, def.crop, def.strip));
+        assert_eq!(
+            (o.color, o.levels, o.sharpen, o.gamma, o.dither, o.ltr, o.flash_every, o.split, o.rotate, o.crop, o.strip),
+            (
+                def.color,
+                def.levels,
+                def.sharpen,
+                def.gamma,
+                def.dither,
+                def.ltr,
+                def.flash_every,
+                def.split,
+                def.rotate,
+                def.crop,
+                def.strip
+            )
+        );
         // Every choice of every item parses, survives a reload, and the cycle wraps.
         let mut s = Settings::load(&dir);
         for i in 0..ITEMS.len() {

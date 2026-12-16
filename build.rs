@@ -26,10 +26,7 @@ fn build_fbink(fbink: &std::path::Path) {
     for f in ["fbink.c", "fbink.h", "fbink_internal.h", "fbink_device_id.c", "eink/mtk-kindle.h"] {
         println!("cargo:rerun-if-changed={}", fbink.join(f).display());
     }
-    assert!(
-        fbink.join("fbink.c").is_file(),
-        "FBInk sources missing: run `git submodule update --init vendor/FBInk`"
-    );
+    assert!(fbink.join("fbink.c").is_file(), "FBInk sources missing: run `git submodule update --init vendor/FBInk`");
     cc::Build::new()
         .include(fbink)
         .file(fbink.join("fbink.c"))
@@ -62,22 +59,42 @@ fn build_fbink(fbink: &std::path::Path) {
 /// jdmaster.c references every precision, and 12-bit lossy / 16-bit lossless files then decode
 /// instead of failing at link time. The linker only keeps what is reachable.
 const JPEG_COMMON: &[&str] = &[
-    "jcomapi.c", "jdapimin.c", "jdatasrc.c", "jdhuff.c", "jdinput.c", "jdlhuff.c", "jdmarker.c",
-    "jdmaster.c", "jdphuff.c", "jerror.c", "jmemmgr.c", "jmemnobs.c", "jaricom.c", "jdarith.c",
+    "jcomapi.c",
+    "jdapimin.c",
+    "jdatasrc.c",
+    "jdhuff.c",
+    "jdinput.c",
+    "jdlhuff.c",
+    "jdmarker.c",
+    "jdmaster.c",
+    "jdphuff.c",
+    "jerror.c",
+    "jmemmgr.c",
+    "jmemnobs.c",
+    "jaricom.c",
+    "jdarith.c",
 ];
 const JPEG_8_12_16: &[&str] =
     &["jdapistd", "jdcolor", "jddiffct", "jdlossls", "jdmainct", "jdpostct", "jdsample", "jutils"];
-const JPEG_8_12: &[&str] = &[
-    "jdcoefct", "jddctmgr", "jdmerge", "jidctflt", "jidctfst", "jidctint", "jidctred", "jquant1",
-    "jquant2",
-];
+const JPEG_8_12: &[&str] =
+    &["jdcoefct", "jddctmgr", "jdmerge", "jidctflt", "jidctfst", "jidctint", "jidctred", "jquant1", "jquant2"];
 /// simd/CMakeLists.txt SIMD_SOURCES for Arm. Encoder kernels are included because simd/jsimd.c
 /// references them; --gc-sections drops them again.
 const JPEG_NEON: &[&str] = &[
-    "arm/jccolor-neon.c", "arm/jcgray-neon.c", "arm/aarch32/jchuff-neon.c", "arm/jcphuff-neon.c",
-    "arm/jcsample-neon.c", "arm/jdcolor-neon.c", "arm/jdmerge-neon.c", "arm/jdsample-neon.c",
-    "arm/jfdctfst-neon.c", "arm/jfdctint-neon.c", "arm/jidctfst-neon.c", "arm/jidctint-neon.c",
-    "arm/jidctred-neon.c", "arm/jquanti-neon.c",
+    "arm/jccolor-neon.c",
+    "arm/jcgray-neon.c",
+    "arm/aarch32/jchuff-neon.c",
+    "arm/jcphuff-neon.c",
+    "arm/jcsample-neon.c",
+    "arm/jdcolor-neon.c",
+    "arm/jdmerge-neon.c",
+    "arm/jdsample-neon.c",
+    "arm/jfdctfst-neon.c",
+    "arm/jfdctint-neon.c",
+    "arm/jidctfst-neon.c",
+    "arm/jidctint-neon.c",
+    "arm/jidctred-neon.c",
+    "arm/jquanti-neon.c",
 ];
 
 fn build_jpeg(manifest: &std::path::Path) {

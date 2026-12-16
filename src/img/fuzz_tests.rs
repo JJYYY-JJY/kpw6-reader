@@ -32,7 +32,9 @@ fn mutated_images_never_panic() {
             }
             // Alternate the luma route and the colour route (chroma planes + img::color).
             let color = i % 2 == 1;
-            match std::panic::catch_unwind(|| super::decode::decode_gray_with(&m, super::decode::WebpDecoder::Libwebp, color)) {
+            match std::panic::catch_unwind(|| {
+                super::decode::decode_gray_with(&m, super::decode::WebpDecoder::Libwebp, color)
+            }) {
                 Ok(Ok(_)) => ok += 1,
                 Ok(Err(_)) => err += 1,
                 Err(_) => panic!("{f}: decoder panicked on mutation {i}"),

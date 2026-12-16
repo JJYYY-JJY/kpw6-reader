@@ -10,10 +10,10 @@
 //!   cache/ID/EP/ downloaded pages (0001.jpg, ...) and pages.tsv, so a fully downloaded chapter
 //!                reads offline; `kpw6 flip` also opens these directories directly
 
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, IsTerminal, Write};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -67,7 +67,10 @@ pub fn main(args: &[String]) -> Result<(), String> {
         "me" => me(&dir),
         "punch" => {
             let d = client(&dir, true)?.punch_in()?;
-            println!("打卡：{}", d.get("res").and_then(|r| r.get("status")).and_then(|s| s.as_str()).unwrap_or("已提交"));
+            println!(
+                "打卡：{}",
+                d.get("res").and_then(|r| r.get("status")).and_then(|s| s.as_str()).unwrap_or("已提交")
+            );
             Ok(())
         }
         "search" => {
@@ -111,7 +114,15 @@ pub fn main(args: &[String]) -> Result<(), String> {
             let id = resolve_comic(&dir, words.first().ok_or("用法：kpw6 pica comments 漫画 [--page N]")?)?;
             let c = client(&dir, true)?.comments(&id, page)?;
             for m in &c.items {
-                println!("{}{} Lv.{} {} ♥{}：{}", if m.top { "[置顶] " } else { "" }, m.user, m.level, m.date, m.likes, m.content.replace('\n', " / "));
+                println!(
+                    "{}{} Lv.{} {} ♥{}：{}",
+                    if m.top { "[置顶] " } else { "" },
+                    m.user,
+                    m.level,
+                    m.date,
+                    m.likes,
+                    m.content.replace('\n', " / ")
+                );
             }
             println!("第 {}/{} 页，共 {} 条（这页 {} 条）", c.page, c.pages, c.total, c.items.len());
             Ok(())
@@ -152,7 +163,10 @@ pub fn main(args: &[String]) -> Result<(), String> {
             let path = rest.first().ok_or("用法：kpw6 pica api 路径")?;
             let v = client(&dir, true)?.call("GET", path, None)?;
             let text = serde_json::to_string_pretty(&v).unwrap_or_default();
-            println!("{}", text.chars().take(rest.get(1).and_then(|n| n.parse().ok()).unwrap_or(4000)).collect::<String>());
+            println!(
+                "{}",
+                text.chars().take(rest.get(1).and_then(|n| n.parse().ok()).unwrap_or(4000)).collect::<String>()
+            );
             Ok(())
         }
         "read" | "sim" => read(&dir, rest, cmd == "sim"),
@@ -364,8 +378,16 @@ fn login(dir: &Path, rest: &[String]) -> Result<(), String> {
 
 fn me(dir: &Path) -> Result<(), String> {
     let u = client(dir, true)?.profile()?;
-    let g = |k: &str| u.get(k).map(|v| v.as_str().map(String::from).unwrap_or_else(|| v.to_string())).unwrap_or_default();
-    println!("{}  Lv.{}  经验 {}  {}{}", g("name"), g("level"), g("exp"), g("title"), if u.get("isPunched").and_then(|v| v.as_bool()) == Some(true) { "  今天已打卡" } else { "" });
+    let g =
+        |k: &str| u.get(k).map(|v| v.as_str().map(String::from).unwrap_or_else(|| v.to_string())).unwrap_or_default();
+    println!(
+        "{}  Lv.{}  经验 {}  {}{}",
+        g("name"),
+        g("level"),
+        g("exp"),
+        g("title"),
+        if u.get("isPunched").and_then(|v| v.as_bool()) == Some(true) { "  今天已打卡" } else { "" }
+    );
     Ok(())
 }
 
@@ -377,7 +399,11 @@ fn page_opt(rest: &[String]) -> Result<(u64, String, Vec<String>), String> {
         if a == "--page" {
             page = it.next().and_then(|p| p.parse().ok()).filter(|&p| p >= 1).ok_or("--page 要一个正整数")?;
         } else if a == "--sort" {
-            sort = it.next().filter(|s| pica::SORTS.iter().any(|x| x.0 == s.as_str())).ok_or("--sort 是 dd（最新）/ da（最旧）/ ld（最多爱心）/ vd（最多观看）")?.clone();
+            sort = it
+                .next()
+                .filter(|s| pica::SORTS.iter().any(|x| x.0 == s.as_str()))
+                .ok_or("--sort 是 dd（最新）/ da（最旧）/ ld（最多爱心）/ vd（最多观看）")?
+                .clone();
         } else {
             words.push(a.clone());
         }
@@ -397,7 +423,10 @@ pub(crate) fn shape(v: &serde_json::Value, depth: usize) -> String {
         V::Array(a) if depth >= 6 => format!("[{}×…]", a.len()),
         V::Array(a) => format!("[{}×{}]", a.len(), a.first().map_or("-".into(), |x| shape(x, depth + 1))),
         V::Object(_) if depth >= 6 => "{…}".into(),
-        V::Object(o) => format!("{{{}}}", o.iter().map(|(k, x)| format!("{k}: {}", shape(x, depth + 1))).collect::<Vec<_>>().join(", ")),
+        V::Object(o) => format!(
+            "{{{}}}",
+            o.iter().map(|(k, x)| format!("{k}: {}", shape(x, depth + 1))).collect::<Vec<_>>().join(", ")
+        ),
     }
 }
 
@@ -436,8 +465,14 @@ fn line(c: &Comic) -> String {
 fn resolve_comic(dir: &Path, arg: &str) -> Result<String, String> {
     if arg.len() <= 3 && !arg.is_empty() && arg.bytes().all(|b| b.is_ascii_digit()) {
         let n: usize = arg.parse().unwrap();
-        let list = std::fs::read_to_string(dir.join("list.txt")).map_err(|_| "还没有列表：先 search / fav / rank".to_string())?;
-        return list.lines().nth(n.wrapping_sub(1)).and_then(|l| l.split('\t').next()).map(String::from).ok_or(format!("上一次列表里没有第 {n} 本"));
+        let list = std::fs::read_to_string(dir.join("list.txt"))
+            .map_err(|_| "还没有列表：先 search / fav / rank".to_string())?;
+        return list
+            .lines()
+            .nth(n.wrapping_sub(1))
+            .and_then(|l| l.split('\t').next())
+            .map(String::from)
+            .ok_or(format!("上一次列表里没有第 {n} 本"));
     }
     Ok(arg.to_string())
 }
@@ -504,20 +539,27 @@ fn ext_of(name: &str) -> &'static str {
 
 /// The chapter's page list: from its pages.tsv if it was fetched before (works offline), else
 /// from the API (then saved). Returns the chapter title and (file name, URL) per page.
-pub(crate) fn chapter(c: Option<&Client>, dir: &Path, id: &str, order: u64) -> Result<(String, Vec<(String, String)>), String> {
+pub(crate) fn chapter(
+    c: Option<&Client>,
+    dir: &Path,
+    id: &str,
+    order: u64,
+) -> Result<(String, Vec<(String, String)>), String> {
     let cdir = dir.join("cache").join(id).join(order.to_string());
     let manifest = cdir.join("pages.tsv");
     if let Ok(text) = std::fs::read_to_string(&manifest) {
         let mut lines = text.lines();
         let title = lines.next().and_then(|l| l.strip_prefix("title\t")).unwrap_or_default().to_string();
-        let pages: Vec<(String, String)> = lines.filter_map(|l| l.split_once('\t')).map(|(f, u)| (f.to_string(), u.to_string())).collect();
+        let pages: Vec<(String, String)> =
+            lines.filter_map(|l| l.split_once('\t')).map(|(f, u)| (f.to_string(), u.to_string())).collect();
         if !pages.is_empty() {
             return Ok((title, pages));
         }
     }
     let c = c.ok_or("没有缓存的页面列表，需要联网")?;
     let (title, media) = c.pages(id, order)?;
-    let pages: Vec<(String, String)> = media.iter().enumerate().map(|(i, m)| (format!("{:04}.{}", i + 1, ext_of(&m.name)), m.url.clone())).collect();
+    let pages: Vec<(String, String)> =
+        media.iter().enumerate().map(|(i, m)| (format!("{:04}.{}", i + 1, ext_of(&m.name)), m.url.clone())).collect();
     let mut text = format!("title\t{}\n", title.replace(['\t', '\n'], " "));
     for (f, u) in &pages {
         text += &format!("{f}\t{u}\n");
@@ -540,11 +582,24 @@ fn clean_stale_tmp(cdir: &Path) {
     }
 }
 
-pub(crate) fn remote_pages(dir: &Path, id: &str, order: u64, list: &[(String, String)], fetch: Arc<dyn Fetch>) -> Vec<Page> {
+pub(crate) fn remote_pages(
+    dir: &Path,
+    id: &str,
+    order: u64,
+    list: &[(String, String)],
+    fetch: Arc<dyn Fetch>,
+) -> Vec<Page> {
     let cdir = dir.join("cache").join(id).join(order.to_string());
     clean_stale_tmp(&cdir);
     list.iter()
-        .map(|(f, u)| Page::Remote(Arc::new(Remote { name: format!("{id}/{order}/{f}"), url: u.clone(), cache: cdir.join(f), fetch: fetch.clone() })))
+        .map(|(f, u)| {
+            Page::Remote(Arc::new(Remote {
+                name: format!("{id}/{order}/{f}"),
+                url: u.clone(),
+                cache: cdir.join(f),
+                fetch: fetch.clone(),
+            }))
+        })
         .collect()
 }
 
@@ -557,15 +612,22 @@ pub(crate) fn background(pages: &[Page], from: usize, threads: usize) -> Arc<Ato
 
 /// `background`, and when every page has been tried (and nothing stopped it), `then` on the
 /// last thread to finish, with the stop flag.
-pub(crate) fn background_then(pages: &[Page], from: usize, threads: usize, then: impl FnOnce(&AtomicBool) + Send + 'static) -> Arc<AtomicBool> {
+pub(crate) fn background_then(
+    pages: &[Page],
+    from: usize,
+    threads: usize,
+    then: impl FnOnce(&AtomicBool) + Send + 'static,
+) -> Arc<AtomicBool> {
     let stop = Arc::new(AtomicBool::new(false));
-    let remotes: Arc<Vec<Arc<Remote>>> = Arc::new(pages.iter().filter_map(|p| if let Page::Remote(r) = p { Some(r.clone()) } else { None }).collect());
+    let remotes: Arc<Vec<Arc<Remote>>> =
+        Arc::new(pages.iter().filter_map(|p| if let Page::Remote(r) = p { Some(r.clone()) } else { None }).collect());
     let next = Arc::new(AtomicUsize::new(0));
     let threads = threads.max(1);
     let left = Arc::new(AtomicUsize::new(threads));
     let then = Arc::new(Mutex::new(Some(then)));
     for _ in 0..threads {
-        let (remotes, next, stop, left, then) = (remotes.clone(), next.clone(), stop.clone(), left.clone(), then.clone());
+        let (remotes, next, stop, left, then) =
+            (remotes.clone(), next.clone(), stop.clone(), left.clone(), then.clone());
         let _ = std::thread::Builder::new().name("pica-dl".into()).spawn(move || {
             loop {
                 let k = next.fetch_add(1, Ordering::Relaxed);
@@ -590,7 +652,14 @@ pub(crate) fn background_then(pages: &[Page], from: usize, threads: usize, then:
 /// Get chapter `order` of comic `id` ready ahead of time: its page list and first `n` pages, so
 /// turning to it from the end of the one before needs no waiting. Stops between pages when
 /// `stop` is set. The first page, when it is in.
-pub(crate) fn prefetch_chapter(dir: &Path, id: &str, order: u64, n: usize, fetch: Arc<dyn Fetch>, stop: &AtomicBool) -> Option<Page> {
+pub(crate) fn prefetch_chapter(
+    dir: &Path,
+    id: &str,
+    order: u64,
+    n: usize,
+    fetch: Arc<dyn Fetch>,
+    stop: &AtomicBool,
+) -> Option<Page> {
     let c = client(dir, true).ok();
     let list = match chapter(c.as_ref(), dir, id, order) {
         Ok((_, list)) => list,
@@ -699,7 +768,8 @@ pub(crate) fn trim_dir(dir: &Path, max: u64, to: u64) -> (usize, u64) {
 pub(crate) const KEEP: &str = "keep";
 
 /// The limits for pages read online (cache-limit.txt): stored value, label, bytes (0: none).
-pub(crate) const CACHE_LIMITS: [(&str, &str, u64); 4] = [("1g", "1 GB", 1 << 30), ("2g", "2 GB", 2 << 30), ("500m", "500 MB", 500 << 20), ("off", "不限", 0)];
+pub(crate) const CACHE_LIMITS: [(&str, &str, u64); 4] =
+    [("1g", "1 GB", 1 << 30), ("2g", "2 GB", 2 << 30), ("500m", "500 MB", 500 << 20), ("off", "不限", 0)];
 
 /// In a comic's cache folder: chapters of it were read online (the reader opened them), so the
 /// reading-cache limit may delete them, unless KEEP is there too. A comic with neither (put there
@@ -866,7 +936,14 @@ pub(crate) fn cached(dir: &Path) -> Vec<Cached> {
             let listed = std::fs::read_to_string(cdir.join("eps.tsv")).map(|t| t.lines().count()).unwrap_or(0);
             let mtime = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
             let at = chapters.iter().filter_map(|p| mtime(p)).chain(mtime(&cdir)).max()?;
-            Some(Cached { comic: Comic { id: id.clone(), ..comic }, eps: listed.max(chapters.len()), done: complete_eps(dir, &id).len(), bytes: dir_bytes(&cdir), at, kept: cdir.join(KEEP).exists() })
+            Some(Cached {
+                comic: Comic { id: id.clone(), ..comic },
+                eps: listed.max(chapters.len()),
+                done: complete_eps(dir, &id).len(),
+                bytes: dir_bytes(&cdir),
+                at,
+                kept: cdir.join(KEEP).exists(),
+            })
         })
         .collect();
     out.sort_by(|a, b| b.at.cmp(&a.at));
@@ -895,12 +972,26 @@ fn cache_cmd(dir: &Path, rest: &[String]) -> Result<(), String> {
     }
     let all = cached(dir);
     for c in &all {
-        println!("{}  {:>8}  完整 {}/{} 话  {}  {}", c.comic.id, human_bytes(c.bytes), c.done, c.eps, if c.kept { "下载的" } else { "读过的" }, c.comic.title);
+        println!(
+            "{}  {:>8}  完整 {}/{} 话  {}  {}",
+            c.comic.id,
+            human_bytes(c.bytes),
+            c.done,
+            c.eps,
+            if c.kept { "下载的" } else { "读过的" },
+            c.comic.title
+        );
     }
     let total: u64 = all.iter().map(|c| c.bytes).sum();
     let free = free_bytes(dir).map(human_bytes).unwrap_or_else(|| "?".into());
     let covers = dir_bytes(&dir.join("cache").join("covers"));
-    println!("共 {} 本，{}（另有封面缓存 {}，上限 {}）；剩余空间 {free}", all.len(), human_bytes(total), human_bytes(covers), human_bytes(COVERS_MAX));
+    println!(
+        "共 {} 本，{}（另有封面缓存 {}，上限 {}）；剩余空间 {free}",
+        all.len(),
+        human_bytes(total),
+        human_bytes(covers),
+        human_bytes(COVERS_MAX)
+    );
     let read: u64 = all.iter().filter(|c| !c.kept).map(|c| c.bytes).sum();
     println!("读过的（不是下载的）{}，上限 {}", human_bytes(read), CACHE_LIMITS[cache_limit(dir)].1);
     Ok(())
@@ -913,13 +1004,25 @@ const WIFI_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
 const DOWNLOADS: &str = "downloads.tsv";
 
 pub(crate) fn downloads_text(list: &[(&str, &[u64])]) -> String {
-    list.iter().map(|(id, orders)| format!("{id}\t{}\n", orders.iter().map(u64::to_string).collect::<Vec<_>>().join(","))).collect()
+    list.iter()
+        .map(|(id, orders)| format!("{id}\t{}\n", orders.iter().map(u64::to_string).collect::<Vec<_>>().join(",")))
+        .collect()
 }
 
 /// Write the downloads under way (text from downloads_text); none: the file goes.
 pub(crate) fn save_downloads(dir: &Path, text: &str) {
     let p = dir.join(DOWNLOADS);
-    let r = if text.is_empty() { std::fs::remove_file(&p).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e.to_string()) }) } else { save(&p, text) };
+    let r = if text.is_empty() {
+        std::fs::remove_file(&p).or_else(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                Ok(())
+            } else {
+                Err(e.to_string())
+            }
+        })
+    } else {
+        save(&p, text)
+    };
     if let Err(e) = r {
         elog!("{DOWNLOADS}: {e}");
     }
@@ -992,7 +1095,8 @@ impl Download {
         let fetch: Arc<dyn Fetch> = Arc::new(Images(client(dir, true)?));
         let status = Arc::new(Mutex::new(DlStatus { eps_total: orders.len(), ..Default::default() }));
         let stop = Arc::new(AtomicBool::new(false));
-        let (st, sp, dir, idc, asked) = (status.clone(), stop.clone(), dir.to_path_buf(), id.to_string(), orders.clone());
+        let (st, sp, dir, idc, asked) =
+            (status.clone(), stop.clone(), dir.to_path_buf(), id.to_string(), orders.clone());
         std::thread::Builder::new()
             .name("pica-get".into())
             .spawn(move || {
@@ -1060,7 +1164,9 @@ impl Download {
                                 if sp.load(Ordering::Relaxed) {
                                     return;
                                 }
-                                let Some(Page::Remote(r)) = pages.get(next.fetch_add(1, Ordering::Relaxed)) else { return };
+                                let Some(Page::Remote(r)) = pages.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                                    return;
+                                };
                                 match r.ensure_cached() {
                                     // (The second time round, the pages that came the first time
                                     // are counted already.)
@@ -1145,7 +1251,14 @@ fn read(dir: &Path, rest: &[String], sim: bool) -> Result<(), String> {
     // Start the background downloads where the reader will open the chapter.
     let state = o.state.clone().unwrap_or_else(|| crate::DEFAULT_STATE.into());
     let names: Vec<String> = o.pages.iter().map(Page::name).collect();
-    let from = if o.from_start { 0 } else { Progress::new(Path::new(&state), &o.files).load().and_then(|s| crate::progress::resolve(&s, &names)).map_or(0, |p| p.0) };
+    let from = if o.from_start {
+        0
+    } else {
+        Progress::new(Path::new(&state), &o.files)
+            .load()
+            .and_then(|s| crate::progress::resolve(&s, &names))
+            .map_or(0, |p| p.0)
+    };
     let _ = background(&o.pages, from, 2);
     last_ep_store(dir, &id).save(order as usize, 0, &title)?;
     if sim {
@@ -1202,7 +1315,11 @@ fn get(dir: &Path, rest: &[String]) -> Result<(), String> {
         });
         let (d, e) = (done.into_inner(), errs.into_inner());
         failed += (e > 0) as usize;
-        println!("第 {order} 话 {title}：{d}/{} 页{}", list.len(), if e > 0 { format!("，{e} 页失败（再运行一次会补下）") } else { String::new() });
+        println!(
+            "第 {order} 话 {title}：{d}/{} 页{}",
+            list.len(),
+            if e > 0 { format!("，{e} 页失败（再运行一次会补下）") } else { String::new() }
+        );
     }
     println!("缓存目录：{}", dir.join("cache").join(&id).display());
     if failed > 0 {
@@ -1299,8 +1416,10 @@ pub(crate) mod tests {
                     let mut lines = head.lines();
                     let req: Vec<&str> = lines.next().unwrap().split(' ').collect();
                     let (method, path) = (req[0], req[1].trim_start_matches('/'));
-                    let hdr: std::collections::HashMap<String, String> =
-                        lines.filter_map(|l| l.split_once(':')).map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string())).collect();
+                    let hdr: std::collections::HashMap<String, String> = lines
+                        .filter_map(|l| l.split_once(':'))
+                        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
+                        .collect();
                     let len: usize = hdr.get("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
                     while buf.len() < head_end + len {
                         let n = s.read(&mut tmp).unwrap_or(0);
@@ -1326,7 +1445,8 @@ pub(crate) mod tests {
                         }
                     } else {
                         let g = |k: &str| hdr.get(k).cloned().unwrap_or_default();
-                        let ok_sig = pica::sign(path, &g("time"), &g("nonce"), method) == g("signature") && g("api-key") == "C69BAF41DA5ABD1FFEDC6D2FEA56B";
+                        let ok_sig = pica::sign(path, &g("time"), &g("nonce"), method) == g("signature")
+                            && g("api-key") == "C69BAF41DA5ABD1FFEDC6D2FEA56B";
                         let authed = g("authorization") == "TOKEN123";
                         let j = |v: serde_json::Value| (200, "application/json", v.to_string().into_bytes());
                         if !ok_sig {
@@ -1334,12 +1454,22 @@ pub(crate) mod tests {
                         } else if path == "auth/sign-in" {
                             let b: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
                             if b["email"] == "me@example.com" && b["password"] == "pw" {
-                                j(serde_json::json!({ "code": 200, "message": "success", "data": { "token": "TOKEN123" } }))
+                                j(
+                                    serde_json::json!({ "code": 200, "message": "success", "data": { "token": "TOKEN123" } }),
+                                )
                             } else {
-                                (400, "application/json", br#"{"code":400,"error":"1004","message":"invalid email or password"}"#.to_vec())
+                                (
+                                    400,
+                                    "application/json",
+                                    br#"{"code":400,"error":"1004","message":"invalid email or password"}"#.to_vec(),
+                                )
                             }
                         } else if !authed {
-                            (401, "application/json", br#"{"code":401,"error":"1005","message":"unauthorized"}"#.to_vec())
+                            (
+                                401,
+                                "application/json",
+                                br#"{"code":401,"error":"1005","message":"unauthorized"}"#.to_vec(),
+                            )
                         } else if let Some(rest) = path.strip_prefix("comics/aaaaaaaaaaaaaaaaaaaaaaaa/order/") {
                             let order: u64 = rest.split('/').next().unwrap().parse().unwrap();
                             let page: u64 = rest.rsplit('=').next().unwrap().parse().unwrap();
@@ -1349,7 +1479,9 @@ pub(crate) mod tests {
                                 .take(2)
                                 .map(|i| serde_json::json!({ "media": { "originalName": format!("p{i}.JPG"), "path": format!("tobeimg/c{order}p{i}.jpg"), "fileServer": server } }))
                                 .collect();
-                            j(serde_json::json!({ "code": 200, "message": "success", "data": { "pages": { "docs": docs, "total": 3, "limit": 2, "page": page, "pages": 2 }, "ep": { "title": format!("Chapter {order}") } } }))
+                            j(
+                                serde_json::json!({ "code": 200, "message": "success", "data": { "pages": { "docs": docs, "total": 3, "limit": 2, "page": page, "pages": 2 }, "ep": { "title": format!("Chapter {order}") } } }),
+                            )
                         } else if let Some(rest) = path.strip_prefix("comics/bbbbbbbbbbbbbbbbbbbbbbbb/order/") {
                             // 2 images a chapter; chapter 1's second one fails the first time.
                             let order: u64 = rest.split('/').next().unwrap().parse().unwrap();
@@ -1359,13 +1491,21 @@ pub(crate) mod tests {
                                     serde_json::json!({ "media": { "originalName": name, "path": name, "fileServer": server } })
                                 })
                                 .collect();
-                            j(serde_json::json!({ "code": 200, "message": "success", "data": { "pages": { "docs": docs, "total": 2, "limit": 40, "page": 1, "pages": 1 }, "ep": { "title": format!("B {order}") } } }))
+                            j(
+                                serde_json::json!({ "code": 200, "message": "success", "data": { "pages": { "docs": docs, "total": 2, "limit": 40, "page": 1, "pages": 1 }, "ep": { "title": format!("B {order}") } } }),
+                            )
                         } else if path.starts_with("comics/aaaaaaaaaaaaaaaaaaaaaaaa/eps") {
-                            j(serde_json::json!({ "code": 200, "message": "success", "data": { "eps": { "docs": [{ "title": "Two", "order": 2 }, { "title": "One", "order": 1 }], "total": 2, "limit": 40, "page": 1, "pages": 1 } } }))
+                            j(
+                                serde_json::json!({ "code": 200, "message": "success", "data": { "eps": { "docs": [{ "title": "Two", "order": 2 }, { "title": "One", "order": 1 }], "total": 2, "limit": 40, "page": 1, "pages": 1 } } }),
+                            )
                         } else if path == "users/profile" {
-                            j(serde_json::json!({ "code": 200, "message": "success", "data": { "user": { "name": "tester", "level": 3, "isPunched": false } } }))
+                            j(
+                                serde_json::json!({ "code": 200, "message": "success", "data": { "user": { "name": "tester", "level": 3, "isPunched": false } } }),
+                            )
                         } else if path == "users/punch-in" {
-                            j(serde_json::json!({ "code": 200, "message": "success", "data": { "res": { "status": "ok" } } }))
+                            j(
+                                serde_json::json!({ "code": 200, "message": "success", "data": { "res": { "status": "ok" } } }),
+                            )
                         } else {
                             (404, "application/json", br#"{"code":404,"message":"not found"}"#.to_vec())
                         }
@@ -1442,7 +1582,13 @@ pub(crate) mod tests {
         assert_eq!(c1, ["c1p0.jpg", "c1p1.jpg"]);
 
         // A missing image is an error, not a panic, and leaves no cache file behind.
-        let bad = remote_pages(&dir, id, 9, &[("0001.jpg".into(), format!("{}static/missing.jpg", f.api))], Arc::new(Images(Client::new(net_for(&f), None).unwrap())));
+        let bad = remote_pages(
+            &dir,
+            id,
+            9,
+            &[("0001.jpg".into(), format!("{}static/missing.jpg", f.api))],
+            Arc::new(Images(Client::new(net_for(&f), None).unwrap())),
+        );
         assert!(bad[0].read().unwrap_err().contains("404"));
         assert!(!dir.join("cache").join(id).join("9").join("0001.jpg").exists());
         std::fs::remove_dir_all(&dir).unwrap();
@@ -1450,7 +1596,10 @@ pub(crate) mod tests {
 
     #[test]
     fn cache_listing_sizes_and_removal() {
-        assert_eq!((human_bytes(900), human_bytes(3 << 20), human_bytes(45 << 20), human_bytes(3 << 29)), ("1 KB".into(), "3.0 MB".into(), "45 MB".into(), "1.5 GB".into()));
+        assert_eq!(
+            (human_bytes(900), human_bytes(3 << 20), human_bytes(45 << 20), human_bytes(3 << 29)),
+            ("1 KB".into(), "3.0 MB".into(), "45 MB".into(), "1.5 GB".into())
+        );
         let dir = std::env::temp_dir().join(format!("kpw6-cache-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         for (id, n) in [("aaa", 2usize), ("bbb", 1)] {
@@ -1468,11 +1617,16 @@ pub(crate) mod tests {
         for k in 0..5u64 {
             let f = std::fs::File::create(t.join(format!("{k}"))).unwrap();
             f.set_len(1000).unwrap();
-            f.set_modified(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000 + [3, 1, 4, 0, 2][k as usize] * 100)).unwrap();
+            f.set_modified(
+                std::time::SystemTime::UNIX_EPOCH
+                    + std::time::Duration::from_secs(1_000_000 + [3, 1, 4, 0, 2][k as usize] * 100),
+            )
+            .unwrap();
         }
         assert_eq!(trim_dir(&t, 5000, 0), (0, 0), "not over");
         assert_eq!(trim_dir(&t, 4999, 2500), (3, 3000));
-        let mut left: Vec<String> = std::fs::read_dir(&t).unwrap().flatten().map(|e| e.file_name().into_string().unwrap()).collect();
+        let mut left: Vec<String> =
+            std::fs::read_dir(&t).unwrap().flatten().map(|e| e.file_name().into_string().unwrap()).collect();
         left.sort();
         assert_eq!(left, ["0", "2"], "the newest two stay");
         std::fs::remove_dir_all(&t).unwrap();
@@ -1483,9 +1637,11 @@ pub(crate) mod tests {
         }
         std::fs::write(dir.join("cache").join("aaa").join("comic.json"), r#"{"_id":"aaa","title":"甲"}"#).unwrap();
         let c = cached(&dir);
-        assert_eq!(c.iter().map(|c| (c.comic.id.as_str(), c.comic.title.as_str(), c.bytes, c.eps)).collect::<Vec<_>>(),
+        assert_eq!(
+            c.iter().map(|c| (c.comic.id.as_str(), c.comic.title.as_str(), c.bytes, c.eps)).collect::<Vec<_>>(),
             // aaa changed last (its details were saved after bbb's page).
-            [("aaa", "甲", 2000 + 27, 1), ("bbb", "bbb", 1000, 1)]);
+            [("aaa", "甲", 2000 + 27, 1), ("bbb", "bbb", 1000, 1)]
+        );
         assert!(free_bytes(&dir).is_some_and(|f| f > 0));
         assert!(remove_cached(&dir, "../x").is_err() && remove_cached(&dir, "").is_err());
         remove_cached(&dir, "aaa").unwrap();
@@ -1564,7 +1720,11 @@ pub(crate) mod tests {
         // Over 2000: down to 1500, oldest first, sparing chapter 3 and the downloads.
         assert_eq!(trim_reading_cache(&dir, 2000), (2, 2000));
         let left = |id: &str| {
-            let mut v: Vec<String> = std::fs::read_dir(dir.join("cache").join(id)).unwrap().flatten().map(|e| e.file_name().into_string().unwrap()).collect();
+            let mut v: Vec<String> = std::fs::read_dir(dir.join("cache").join(id))
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name().into_string().unwrap())
+                .collect();
             v.sort();
             v
         };
@@ -1603,7 +1763,10 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         save(&dir.join("net.conf"), &net_text(&n)).unwrap();
         let back = load_net_file(&dir).unwrap();
-        assert_eq!((back.proxy, back.quality, back.ip, back.api.as_str()), (n.proxy.clone(), n.quality.clone(), None, pica::API));
+        assert_eq!(
+            (back.proxy, back.quality, back.ip, back.api.as_str()),
+            (n.proxy.clone(), n.quality.clone(), None, pica::API)
+        );
         assert!(!net_text(&n).contains("api="));
         // Another server stays in net.conf when a setting is changed from the settings screen.
         set_net(&mut n, "api", "http://127.0.0.1:8765").unwrap();
@@ -1625,7 +1788,8 @@ pub(crate) mod tests {
             std::fs::write(d.join(f), b"x").unwrap();
         }
         clean_stale_tmp(&d);
-        let mut left: Vec<String> = std::fs::read_dir(&d).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        let mut left: Vec<String> =
+            std::fs::read_dir(&d).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
         left.sort();
         assert_eq!(left, [mine.as_str(), ".0003.jpg.1.tmp", "0004.jpg"], "pid 1 is alive");
         std::fs::remove_dir_all(&d).unwrap();

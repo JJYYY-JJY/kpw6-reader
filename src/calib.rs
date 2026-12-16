@@ -37,7 +37,11 @@ pub fn stripes(w: usize, h: usize, period: usize, vertical: bool) -> Gray {
     let px = (0..w * h)
         .map(|i| {
             let c = if vertical { i % w } else { i / w };
-            if (c / half) % 2 == 0 { 0 } else { 255 }
+            if (c / half) % 2 == 0 {
+                0
+            } else {
+                255
+            }
         })
         .collect();
     Gray { w, h, px }
@@ -62,7 +66,11 @@ pub fn screentone(w: usize, h: usize, period: f32, cover: f32) -> Gray {
             let (u, v) = ((x + y) / p, (x - y) / p);
             let (du, dv) = (u - u.round(), v - v.round());
             let d2 = (du * du + dv * dv) * p * p / 2.0;
-            if d2 <= r2 { 0 } else { 255 }
+            if d2 <= r2 {
+                0
+            } else {
+                255
+            }
         })
         .collect();
     pipeline::resample_rect(&Gray { w: bw, h: bh, px }, Rect { x: 0, y: 0, w: bw, h: bh }, w, h, Filter::Tent)

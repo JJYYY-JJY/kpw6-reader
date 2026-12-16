@@ -76,7 +76,13 @@ pub fn decode_page(data: &[u8], webp: WebpDecoder, color: bool) -> Result<(Gray,
     let alone = IN_FLIGHT.fetch_add(1, Ordering::Relaxed) == 0;
     let _guard = InFlight;
     if data.starts_with(&[0xFF, 0xD8]) {
-        return decode_jpeg_page(data, |_, _| 8, JPEG_MAX_MEMORY, if alone { SPLIT_MIN_PIXELS } else { usize::MAX }, color);
+        return decode_jpeg_page(
+            data,
+            |_, _| 8,
+            JPEG_MAX_MEMORY,
+            if alone { SPLIT_MIN_PIXELS } else { usize::MAX },
+            color,
+        );
     }
     decode_other(data, webp, color)
 }
@@ -92,7 +98,9 @@ fn decode_other(data: &[u8], webp: WebpDecoder, color: bool) -> Result<(Gray, Ve
         match decode_webp_libwebp(data, color.then_some(&mut chroma))? {
             Fast::Done(g) => Ok((g, chroma)),
             Fast::Skip => decode_webp_image_webp(data).map(|g| (g, vec![])),
-            Fast::Failed(e) => decode_webp_image_webp(data).map(|g| (g, vec![])).map_err(|e2| format!("{e}; image-webp: {e2}")),
+            Fast::Failed(e) => {
+                decode_webp_image_webp(data).map(|g| (g, vec![])).map_err(|e2| format!("{e}; image-webp: {e2}"))
+            }
         }
     } else if data.starts_with(b"\x89PNG\r\n\x1a\n") {
         decode_png(data, color)
@@ -127,8 +135,9 @@ pub fn jpeg_info(data: &[u8]) -> Result<String, String> {
 /// standard luminance table's, scaled the way libjpeg scales it. None without a DQT.
 pub fn jpeg_quality(data: &[u8]) -> Option<u32> {
     const STD: [u32; 64] = [
-        16, 11, 10, 16, 24, 40, 51, 61, 12, 12, 14, 19, 26, 58, 60, 55, 14, 13, 16, 24, 40, 57, 69, 56, 14, 17, 22, 29, 51, 87, 80, 62, 18, 22,
-        37, 56, 68, 109, 103, 77, 24, 35, 55, 64, 81, 104, 113, 92, 49, 64, 78, 87, 103, 121, 120, 101, 72, 92, 95, 98, 112, 100, 103, 99,
+        16, 11, 10, 16, 24, 40, 51, 61, 12, 12, 14, 19, 26, 58, 60, 55, 14, 13, 16, 24, 40, 57, 69, 56, 14, 17, 22, 29,
+        51, 87, 80, 62, 18, 22, 37, 56, 68, 109, 103, 77, 24, 35, 55, 64, 81, 104, 113, 92, 49, 64, 78, 87, 103, 121,
+        120, 101, 72, 92, 95, 98, 112, 100, 103, 99,
     ];
     let mut i = 2;
     while i + 4 <= data.len() && data[i] == 0xFF {
@@ -277,9 +286,24 @@ mod turbo {
         fn kj_free(d: *mut KjDec);
         fn kj_message(d: *const KjDec) -> *const c_char;
         fn kj_read_header(d: *mut KjDec, data: *const u8, len: usize, max_memory: c_long, h: *mut Header) -> c_int;
-        fn kj_start(d: *mut KjDec, scale_num: c_uint, want_chroma: c_int, out_w: *mut u32, out_h: *mut u32, has_chroma: *mut c_int) -> c_int;
+        fn kj_start(
+            d: *mut KjDec,
+            scale_num: c_uint,
+            want_chroma: c_int,
+            out_w: *mut u32,
+            out_h: *mut u32,
+            has_chroma: *mut c_int,
+        ) -> c_int;
         fn kj_split_rows(d: *mut KjDec) -> c_int;
-        fn kj_decode_rows(d: *mut KjDec, out: *mut u8, out_len: usize, chroma: *mut u8, chroma_len: usize, y0: u32, y1: u32) -> c_int;
+        fn kj_decode_rows(
+            d: *mut KjDec,
+            out: *mut u8,
+            out_len: usize,
+            chroma: *mut u8,
+            chroma_len: usize,
+            y0: u32,
+            y1: u32,
+        ) -> c_int;
     }
 
     /// One libjpeg decompressor reading from a borrowed buffer (libjpeg keeps the pointer).
@@ -312,7 +336,9 @@ mod turbo {
         pub fn start(&mut self, scale: u32, want_chroma: bool) -> Result<(usize, usize, bool), String> {
             let (mut w, mut h, mut c) = (0u32, 0u32, 0 as c_int);
             // SAFETY: valid decoder and out-pointers.
-            self.check("setup", unsafe { kj_start(self.d.as_ptr(), scale, want_chroma as c_int, &mut w, &mut h, &mut c) })?;
+            self.check("setup", unsafe {
+                kj_start(self.d.as_ptr(), scale, want_chroma as c_int, &mut w, &mut h, &mut c)
+            })?;
             Ok((w as usize, h as usize, c != 0))
         }
 
@@ -326,10 +352,13 @@ mod turbo {
         /// chroma (if `start` said so) into `chroma`: Cb,Cr pairs of the even rows and columns,
         /// row stride (width + 1) / 2 * 2. Can only be called once per decoder.
         pub fn decode_rows(&mut self, out: &mut [u8], chroma: &mut [u8], y0: usize, y1: usize) -> Result<(), String> {
-            let (a, b) = (u32::try_from(y0).map_err(|_| "jpeg: bad row")?, u32::try_from(y1).map_err(|_| "jpeg: bad row")?);
+            let (a, b) =
+                (u32::try_from(y0).map_err(|_| "jpeg: bad row")?, u32::try_from(y1).map_err(|_| "jpeg: bad row")?);
             // SAFETY: the C side checks (y1 - y0) * width against `out.len()`, and the chroma rows
             // against `chroma.len()`, before writing.
-            self.check("decode", unsafe { kj_decode_rows(self.d.as_ptr(), out.as_mut_ptr(), out.len(), chroma.as_mut_ptr(), chroma.len(), a, b) })
+            self.check("decode", unsafe {
+                kj_decode_rows(self.d.as_ptr(), out.as_mut_ptr(), out.len(), chroma.as_mut_ptr(), chroma.len(), a, b)
+            })
         }
 
         fn check(&self, what: &str, rc: c_int) -> Result<(), String> {
@@ -502,7 +531,10 @@ fn decode_png(data: &[u8], color: bool) -> Result<(Gray, Vec<u8>), String> {
         let row = &row[..w * bpp];
         match bpp {
             1 => px.extend_from_slice(row),
-            2 => px.extend(row.chunks_exact(2).map(|p| ((p[0] as u32 * p[1] as u32 + 255 * (255 - p[1] as u32) + 127) / 255) as u8)),
+            2 => px.extend(
+                row.chunks_exact(2)
+                    .map(|p| ((p[0] as u32 * p[1] as u32 + 255 * (255 - p[1] as u32) + 127) / 255) as u8),
+            ),
             _ => px.extend(rgb_to_gray(row, bpp)),
         }
     }
@@ -631,7 +663,9 @@ mod tests {
 
     /// The same fixed-point Rec.601 luma as csrc/jpeg_gray.c (and libjpeg's rgb_gray_convert).
     fn luma(rgb: &[u8]) -> Vec<u8> {
-        rgb.chunks_exact(3).map(|p| ((19595 * p[0] as u32 + 38470 * p[1] as u32 + 7471 * p[2] as u32 + 32768) >> 16) as u8).collect()
+        rgb.chunks_exact(3)
+            .map(|p| ((19595 * p[0] as u32 + 38470 * p[1] as u32 + 7471 * p[2] as u32 + 32768) >> 16) as u8)
+            .collect()
     }
 
     /// The previous decoder (zune-jpeg, Luma output), as the reference.
@@ -700,7 +734,9 @@ mod tests {
         }
         // A colour page: whole and split decodes agree.
         // (testdata/generated is made by tools/gen_testpages.py and not checked in.)
-        let Ok(data) = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/generated/color.jpg")) else { return };
+        let Ok(data) = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/generated/color.jpg")) else {
+            return;
+        };
         let one = decode_jpeg_with(&data, |_, _| 8, JPEG_MAX_MEMORY, usize::MAX, true).unwrap();
         let two = decode_jpeg_with(&data, |_, _| 8, JPEG_MAX_MEMORY, 0, true).unwrap();
         assert!(one.px == two.px);
@@ -722,7 +758,9 @@ mod tests {
         // Isoluminant red/green squares: plain luma flattens them, the colour route keeps them
         // apart; with alpha too; a gray PNG has no chroma at all.
         let (w, h) = (200, 120);
-        let rgb: Vec<u8> = (0..w * h).flat_map(|i| if (i % w / 25 + i / w / 25) % 2 == 0 { [230, 40, 40] } else { [0, 150, 60] }).collect();
+        let rgb: Vec<u8> = (0..w * h)
+            .flat_map(|i| if (i % w / 25 + i / w / 25) % 2 == 0 { [230, 40, 40] } else { [0, 150, 60] })
+            .collect();
         let rgba: Vec<u8> = rgb.chunks(3).flat_map(|p| [p[0], p[1], p[2], 255]).collect();
         for (ct, px) in [(png::ColorType::Rgb, &rgb), (png::ColorType::Rgba, &rgba)] {
             let data = png_bytes(w, h, ct, px);
@@ -732,7 +770,8 @@ mod tests {
             assert!((col.px[0] as i32 - col.px[30] as i32).abs() >= 40, "{ct:?}: {} {}", col.px[0], col.px[30]);
         }
         let gray: Vec<u8> = (0..w * h).map(|i| (i % 251) as u8).collect();
-        let (_, chroma) = decode_page(&png_bytes(w, h, png::ColorType::Grayscale, &gray), WebpDecoder::Libwebp, true).unwrap();
+        let (_, chroma) =
+            decode_page(&png_bytes(w, h, png::ColorType::Grayscale, &gray), WebpDecoder::Libwebp, true).unwrap();
         assert!(chroma.is_empty());
         // The generated colour page as JPEG, lossy WebP (U/V planes) and lossless WebP (RGB)
         // comes out nearly the same, and unlike its plain luma.
@@ -745,7 +784,10 @@ mod tests {
             assert_eq!(chroma.len(), reference.w.div_ceil(2) * reference.h.div_ceil(2) * 2, "{name}");
             let col = decode_gray_with(&data, WebpDecoder::Libwebp, true).unwrap();
             let luma = decode_gray_with(&data, WebpDecoder::Libwebp, false).unwrap();
-            let mad = |a: &Gray, b: &Gray| a.px.iter().zip(&b.px).map(|(&x, &y)| (x as i64 - y as i64).abs()).sum::<i64>() as f64 / a.px.len() as f64;
+            let mad = |a: &Gray, b: &Gray| {
+                a.px.iter().zip(&b.px).map(|(&x, &y)| (x as i64 - y as i64).abs()).sum::<i64>() as f64
+                    / a.px.len() as f64
+            };
             assert!(mad(&col, &reference) < 6.0, "{name}: {}", mad(&col, &reference));
             assert!(mad(&col, &luma) > 2.0, "{name}: {}", mad(&col, &luma));
         }
@@ -760,7 +802,16 @@ mod tests {
 
     #[test]
     fn matches_previous_decoder() {
-        for f in ["rgb420.jpg", "rgb422.jpg", "rgb444.jpg", "prog420.jpg", "gray.jpg", "proggray.jpg", "huff.jpg", "restart.jpg"] {
+        for f in [
+            "rgb420.jpg",
+            "rgb422.jpg",
+            "rgb444.jpg",
+            "prog420.jpg",
+            "gray.jpg",
+            "proggray.jpg",
+            "huff.jpg",
+            "restart.jpg",
+        ] {
             let data = fixture(f);
             let (a, b) = (full(&data), zune(&data));
             assert_eq!((a.w, a.h), (b.w, b.h), "{f}");
@@ -832,7 +883,17 @@ mod tests {
 
     #[test]
     fn two_thread_decode_is_bit_identical() {
-        for f in ["rgb420.jpg", "rgb422.jpg", "rgb444.jpg", "gray.jpg", "huff.jpg", "restart.jpg", "arith.jpg", "rgb.jpg", "smooth.jpg"] {
+        for f in [
+            "rgb420.jpg",
+            "rgb422.jpg",
+            "rgb444.jpg",
+            "gray.jpg",
+            "huff.jpg",
+            "restart.jpg",
+            "arith.jpg",
+            "rgb.jpg",
+            "smooth.jpg",
+        ] {
             let data = fixture(f);
             for m in [8, 4, 3, 1] {
                 let one = decode_jpeg_with(&data, |_, _| m, JPEG_MAX_MEMORY, usize::MAX, false).unwrap();
@@ -842,7 +903,15 @@ mod tests {
             }
         }
         // The split really happens for baseline files, and not where skipping is not cheap.
-        for (f, unit) in [("huff.jpg", 16), ("gray.jpg", 8), ("rgb444.jpg", 8), ("prog420.jpg", 0), ("cmyk.jpg", 0), ("p12.jpg", 0), ("lossless_gray.jpg", 0)] {
+        for (f, unit) in [
+            ("huff.jpg", 16),
+            ("gray.jpg", 8),
+            ("rgb444.jpg", 8),
+            ("prog420.jpg", 0),
+            ("cmyk.jpg", 0),
+            ("p12.jpg", 0),
+            ("lossless_gray.jpg", 0),
+        ] {
             let data = fixture(f);
             let (mut dec, _) = turbo::Decoder::new(&data, JPEG_MAX_MEMORY).unwrap();
             dec.start(8, false).unwrap();
@@ -862,7 +931,10 @@ mod tests {
         let two = decode_jpeg_with(&d, |_, _| 8, JPEG_MAX_MEMORY, 0, false).unwrap();
         assert!(one.px == two.px);
         let cut = &fixture("huff.jpg")[..n * 2 / 3];
-        assert!(decode_jpeg_with(cut, |_, _| 8, JPEG_MAX_MEMORY, usize::MAX, false).unwrap().px == decode_jpeg_with(cut, |_, _| 8, JPEG_MAX_MEMORY, 0, false).unwrap().px);
+        assert!(
+            decode_jpeg_with(cut, |_, _| 8, JPEG_MAX_MEMORY, usize::MAX, false).unwrap().px
+                == decode_jpeg_with(cut, |_, _| 8, JPEG_MAX_MEMORY, 0, false).unwrap().px
+        );
     }
 
     /// Patch the SOF frame size of a baseline/progressive fixture.
@@ -890,7 +962,10 @@ mod tests {
         let big = with_size(fixture("prog420.jpg"), 1000, 1000);
         let e = err(decode_jpeg_with(&big, |_, _| 8, 1 << 20, usize::MAX, false));
         assert!(e.starts_with("jpeg decode:"), "{e}");
-        assert!(decode_jpeg_with(&big, |_, _| 8, JPEG_MAX_MEMORY, usize::MAX, false).is_ok(), "truncated data still decodes");
+        assert!(
+            decode_jpeg_with(&big, |_, _| 8, JPEG_MAX_MEMORY, usize::MAX, false).is_ok(),
+            "truncated data still decodes"
+        );
     }
 
     #[test]
@@ -911,7 +986,19 @@ mod tests {
 
     #[test]
     fn truncated_and_corrupt_files_never_crash() {
-        let names = ["rgb420.jpg", "prog420.jpg", "gray.jpg", "proggray.jpg", "arith.jpg", "arith_prog.jpg", "restart.jpg", "cmyk.jpg", "p12.jpg", "lossless16.jpg", "lossless_rgb.jpg"];
+        let names = [
+            "rgb420.jpg",
+            "prog420.jpg",
+            "gray.jpg",
+            "proggray.jpg",
+            "arith.jpg",
+            "arith_prog.jpg",
+            "restart.jpg",
+            "cmyk.jpg",
+            "p12.jpg",
+            "lossless16.jpg",
+            "lossless_rgb.jpg",
+        ];
         let check = |d: &[u8], what: &str| {
             if let Ok(g) = decode_gray(d) {
                 assert_eq!(g.px.len(), g.w * g.h, "{what}");
@@ -1013,7 +1100,13 @@ mod webp_tests {
                 let (fx, fy) = (x * 4 / w.max(1), y * 3 / h.max(1));
                 let rgb = match (fx + fy) % 4 {
                     0 => [255, 255, 255],
-                    1 => if (x / 3 + y / 5) % 2 == 0 { [0, 0, 0] } else { [250, 250, 250] },
+                    1 => {
+                        if (x / 3 + y / 5) % 2 == 0 {
+                            [0, 0, 0]
+                        } else {
+                            [250, 250, 250]
+                        }
+                    }
                     2 => [(x * 255 / w.max(1)) as u8, (y * 255 / h.max(1)) as u8, 128],
                     _ => [noise, noise / 2 + 64, 255 - noise],
                 };
@@ -1033,7 +1126,8 @@ mod webp_tests {
     /// libwebp must decode the file itself (not hand it to image-webp) and produce exactly the
     /// gray image of the image-webp reference route.
     fn assert_same(data: &[u8], what: &str) {
-        let reference = decode_gray_with(data, WebpDecoder::ImageWebp, false).unwrap_or_else(|e| panic!("{what}: image-webp: {e}"));
+        let reference =
+            decode_gray_with(data, WebpDecoder::ImageWebp, false).unwrap_or_else(|e| panic!("{what}: image-webp: {e}"));
         let fast = match decode_webp_libwebp(data, None) {
             Ok(Fast::Done(g)) => g,
             Ok(Fast::Skip) => panic!("{what}: libwebp skipped the file"),
@@ -1041,7 +1135,13 @@ mod webp_tests {
         };
         assert_eq!((fast.w, fast.h), (reference.w, reference.h), "{what}: size");
         if let Some(i) = fast.px.iter().zip(&reference.px).position(|(a, b)| a != b) {
-            panic!("{what}: first difference at ({}, {}): libwebp {} vs image-webp {}", i % fast.w, i / fast.w, fast.px[i], reference.px[i]);
+            panic!(
+                "{what}: first difference at ({}, {}): libwebp {} vs image-webp {}",
+                i % fast.w,
+                i / fast.w,
+                fast.px[i],
+                reference.px[i]
+            );
         }
         let routed = decode_gray_with(data, WebpDecoder::Libwebp, false).unwrap_or_else(|e| panic!("{what}: {e}"));
         assert!(routed.px == reference.px, "{what}: decode_gray differs");
@@ -1049,7 +1149,8 @@ mod webp_tests {
 
     // Odd sizes (not multiples of 16, 1-pixel edges) plus one wider than libwebp's 512-pixel
     // threshold for its two-thread lossy decoder.
-    const SIZES: [(usize, usize); 9] = [(1, 1), (1, 17), (17, 1), (15, 15), (16, 16), (33, 65), (101, 77), (257, 130), (640, 361)];
+    const SIZES: [(usize, usize); 9] =
+        [(1, 1), (1, 17), (17, 1), (15, 15), (16, 16), (33, 65), (101, 77), (257, 130), (640, 361)];
 
     #[test]
     fn lossy_matches_image_webp() {
@@ -1094,7 +1195,10 @@ mod webp_tests {
             elog!("no {} - skipped", dir.display());
             return;
         };
-        let mut files: Vec<_> = entries.filter_map(|e| Some(e.ok()?.path())).filter(|p| p.extension().is_some_and(|x| x == "webp")).collect();
+        let mut files: Vec<_> = entries
+            .filter_map(|e| Some(e.ok()?.path()))
+            .filter(|p| p.extension().is_some_and(|x| x == "webp"))
+            .collect();
         files.sort();
         for f in &files {
             assert_same(&std::fs::read(f).unwrap(), &f.display().to_string());

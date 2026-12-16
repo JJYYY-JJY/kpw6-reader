@@ -203,7 +203,16 @@ impl Display {
     /// REAGL/REAGLD are always sent as FULL updates (they do not flash; FBInk: "REAGL should
     /// always be paired with FULL"). NB: in day mode the MTK kernel itself upgrades large
     /// (> 1/3 width × 1/4 height) PARTIAL DU/GL16/GC16 updates to REAGL.
-    pub fn refresh(&self, x: usize, y: usize, w: usize, h: usize, wfm: u8, flash: bool, hw_dither: bool) -> Result<RefreshTiming, String> {
+    pub fn refresh(
+        &self,
+        x: usize,
+        y: usize,
+        w: usize,
+        h: usize,
+        wfm: u8,
+        flash: bool,
+        hw_dither: bool,
+    ) -> Result<RefreshTiming, String> {
         let (x, y, w, h) = if w == 0 || h == 0 { (0, 0, self.w, self.h) } else { (x, y, w, h) };
         if x >= self.w || y >= self.h {
             return Err(format!("refresh rect origin ({x},{y}) outside view {}x{}", self.w, self.h));

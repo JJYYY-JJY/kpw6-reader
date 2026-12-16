@@ -32,7 +32,9 @@ const MORE_WORDS: usize = 40;
 pub fn candidates(buf: &str) -> Vec<(String, usize)> {
     let t = table();
     let syl = (1..=buf.len().min(6)).rev().find(|&n| buf.is_char_boundary(n) && t.contains_key(&buf[..n]));
-    let Some(syl) = syl else { return start_of_syllable(buf).into_iter().map(|c| (c.to_string(), buf.len())).collect() };
+    let Some(syl) = syl else {
+        return start_of_syllable(buf).into_iter().map(|c| (c.to_string(), buf.len())).collect();
+    };
     let mut out: Vec<(String, usize)> = Vec::new();
     if buf.len() > syl {
         let (mut whole, mut more, mut part) = (Vec::new(), Vec::new(), Vec::new());
@@ -58,7 +60,8 @@ pub fn candidates(buf: &str) -> Vec<(String, usize)> {
 /// early.
 fn start_of_syllable(buf: &str) -> Vec<char> {
     let t = table();
-    let mut lists: Vec<(&str, Vec<char>)> = t.iter().filter(|(s, _)| s.starts_with(buf)).map(|(s, c)| (*s, c.chars().collect())).collect();
+    let mut lists: Vec<(&str, Vec<char>)> =
+        t.iter().filter(|(s, _)| s.starts_with(buf)).map(|(s, c)| (*s, c.chars().collect())).collect();
     if buf.is_empty() || lists.is_empty() {
         return Vec::new();
     }

@@ -309,7 +309,11 @@ unsafe extern "C" {
 // ---- Layout guard, generated from the C compiler on fbink.h @ bab62e9 (validate/layout_table.txt). ----
 // (ILP32 numbers were measured with gcc -m32; identical to armv7 EABI here since no member is 64-bit.)
 const fn abi(ilp32: usize, lp64: usize) -> usize {
-    if cfg!(target_pointer_width = "64") { lp64 } else { ilp32 }
+    if cfg!(target_pointer_width = "64") {
+        lp64
+    } else {
+        ilp32
+    }
 }
 const _: () = {
     assert!(size_of::<FBInkConfig>() == abi(42, 42), "sizeof FBInkConfig");

@@ -42,7 +42,8 @@ pub const LINES: [&str; 2] = ["104.21.91.145", "188.114.98.153"];
 /// Hosts the `ip` option applies to (API and image servers all sit behind the same front).
 const PINNED_DOMAINS: [&str; 4] = ["picacomic.com", "wikawika.xyz", "diwodiwo.xyz", "tipatipa.xyz"];
 /// Image servers that serve the same files; tried in turn when one fails.
-const IMAGE_HOSTS: [&str; 4] = ["storage-b.picacomic.com", "s3.picacomic.com", "storage1.diwodiwo.xyz", "storage.tipatipa.xyz"];
+const IMAGE_HOSTS: [&str; 4] =
+    ["storage-b.picacomic.com", "s3.picacomic.com", "storage1.diwodiwo.xyz", "storage.tipatipa.xyz"];
 
 const MAX_JSON: u64 = 16 << 20;
 const MAX_IMAGE: u64 = 64 << 20;
@@ -104,7 +105,12 @@ fn pinned_host(host: &str) -> bool {
 }
 
 impl Resolver for Pinned {
-    fn resolve(&self, uri: &Uri, config: &Config, timeout: NextTimeout) -> std::result::Result<ResolvedSocketAddrs, ureq::Error> {
+    fn resolve(
+        &self,
+        uri: &Uri,
+        config: &Config,
+        timeout: NextTimeout,
+    ) -> std::result::Result<ResolvedSocketAddrs, ureq::Error> {
         if let (Some(ip), Some(host)) = (self.ip, uri.host()) {
             if pinned_host(host) {
                 let port = uri.port_u16().unwrap_or(if uri.scheme_str() == Some("http") { 80 } else { 443 });
@@ -204,7 +210,11 @@ fn n(v: &Value, k: &str) -> u64 {
 }
 
 fn strings(v: &Value, k: &str) -> Vec<String> {
-    let mut out: Vec<String> = v.get(k).and_then(Value::as_array).map(|a| a.iter().filter_map(|c| c.as_str()).map(|c| c.trim().to_string()).filter(|c| !c.is_empty()).collect()).unwrap_or_default();
+    let mut out: Vec<String> = v
+        .get(k)
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(|c| c.as_str()).map(|c| c.trim().to_string()).filter(|c| !c.is_empty()).collect())
+        .unwrap_or_default();
     let mut seen = std::collections::HashSet::new();
     out.retain(|c| seen.insert(c.clone()));
     out
@@ -222,8 +232,17 @@ pub fn comic_from(v: &Value) -> Comic {
         categories: strings(v, "categories"),
         tags: strings(v, "tags"),
         fav: v.get("isFavourite").and_then(Value::as_bool),
-        thumb: v.get("thumb").map(|t| (s(t, "fileServer"), s(t, "path"))).filter(|(f, p)| !f.is_empty() && !p.is_empty()).map(|(f, p)| image_url(&f, &p)).unwrap_or_default(),
-        uploader: v.get("_creator").map(|c| (s(c, "_id"), s(c, "name"))).filter(|(id, _)| check_id(id).is_ok()).unwrap_or_default(),
+        thumb: v
+            .get("thumb")
+            .map(|t| (s(t, "fileServer"), s(t, "path")))
+            .filter(|(f, p)| !f.is_empty() && !p.is_empty())
+            .map(|(f, p)| image_url(&f, &p))
+            .unwrap_or_default(),
+        uploader: v
+            .get("_creator")
+            .map(|c| (s(c, "_id"), s(c, "name")))
+            .filter(|(id, _)| check_id(id).is_ok())
+            .unwrap_or_default(),
     }
 }
 
@@ -232,8 +251,18 @@ pub fn comic_from(v: &Value) -> Comic {
 pub fn knight_from(v: &Value) -> Option<Comic> {
     let id = s(v, "_id");
     check_id(&id).ok()?;
-    let avatar = v.get("avatar").map(|t| (s(t, "fileServer"), s(t, "path"))).filter(|(f, p)| !f.is_empty() && !p.is_empty()).map(|(f, p)| image_url(&f, &p));
-    Some(Comic { id, title: s(v, "name"), author: format!("Lv.{} · 上传 {} 本", n(v, "level"), n(v, "comicsUploaded")), thumb: avatar.unwrap_or_default(), ..Comic::default() })
+    let avatar = v
+        .get("avatar")
+        .map(|t| (s(t, "fileServer"), s(t, "path")))
+        .filter(|(f, p)| !f.is_empty() && !p.is_empty())
+        .map(|(f, p)| image_url(&f, &p));
+    Some(Comic {
+        id,
+        title: s(v, "name"),
+        author: format!("Lv.{} · 上传 {} 本", n(v, "level"), n(v, "comicsUploaded")),
+        thumb: avatar.unwrap_or_default(),
+        ..Comic::default()
+    })
 }
 
 /// The Unix time of a server time such as "2026-12-01T09:30:00.123Z" (UTC; the fraction is
@@ -268,7 +297,13 @@ pub fn wifi_down() -> bool {
 /// Percent-encode a query value (UTF-8; unreserved characters stay).
 pub fn url_encode(v: &str) -> String {
     v.bytes()
-        .map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") })
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
         .collect()
 }
 
@@ -278,12 +313,20 @@ pub fn url_encode(v: &str) -> String {
 pub const SORTS: &[(&str, &str)] = &[("dd", "最新"), ("da", "最旧"), ("ld", "最多爱心"), ("vd", "最多观看")];
 
 fn check_sort(sort: &str) -> Result<&str> {
-    SORTS.iter().any(|s| s.0 == sort).then_some(sort).ok_or_else(|| other(format!("不认识的排序 {sort}（dd/da/ld/vd）")))
+    SORTS
+        .iter()
+        .any(|s| s.0 == sort)
+        .then_some(sort)
+        .ok_or_else(|| other(format!("不认识的排序 {sort}（dd/da/ld/vd）")))
 }
 
 pub fn categories_from(data: &Value) -> Result<Vec<String>> {
     let a = data.get("categories").and_then(Value::as_array).ok_or_else(|| other("响应里没有 categories"))?;
-    Ok(a.iter().filter(|c| c.get("isWeb").and_then(Value::as_bool) != Some(true)).map(|c| s(c, "title")).filter(|t| !t.is_empty()).collect())
+    Ok(a.iter()
+        .filter(|c| c.get("isWeb").and_then(Value::as_bool) != Some(true))
+        .map(|c| s(c, "title"))
+        .filter(|t| !t.is_empty())
+        .collect())
 }
 
 /// `data.comics`: either a paged object (`docs`, `page`, `pages`, `total`) or a plain array
@@ -296,7 +339,12 @@ pub fn listing_from(data: &Value) -> Result<Listing> {
         return Ok(Listing { comics, page: 1, pages: 1, total });
     }
     let docs = c.get("docs").and_then(Value::as_array).ok_or_else(|| other("响应里没有 comics.docs"))?;
-    Ok(Listing { comics: docs.iter().map(comic_from).collect(), page: n(c, "page"), pages: n(c, "pages"), total: n(c, "total") })
+    Ok(Listing {
+        comics: docs.iter().map(comic_from).collect(),
+        page: n(c, "page"),
+        pages: n(c, "pages"),
+        total: n(c, "total"),
+    })
 }
 
 /// One `comments?page=` response, newest first; on the first page the pinned ones go first
@@ -318,7 +366,11 @@ pub fn comments_from(data: &Value) -> Result<Comments> {
             top: top || d.get("isTop").and_then(Value::as_bool) == Some(true),
         }
     };
-    let pinned = if page == 1 { data.get("topComments").and_then(Value::as_array).cloned().unwrap_or_default() } else { Vec::new() };
+    let pinned = if page == 1 {
+        data.get("topComments").and_then(Value::as_array).cloned().unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let mut items: Vec<Comment> = pinned.iter().map(|d| one(d, true)).collect();
     for d in docs.iter().filter(|d| d.get("hide").and_then(Value::as_bool) != Some(true)) {
         let c = one(d, false);
@@ -355,11 +407,18 @@ pub fn image_url(file_server: &str, path: &str) -> String {
     if let Some(rest) = path.strip_prefix("tobeimg/") {
         let last = rest.rsplit('/').next().unwrap_or_default();
         let stem = last.rsplit_once('.').map_or(last, |(s, _)| s);
-        if let Some(u) = base64url(stem).and_then(|b| String::from_utf8(b).ok()).filter(|u| u.starts_with("https://") || u.starts_with("http://")) {
+        if let Some(u) = base64url(stem)
+            .and_then(|b| String::from_utf8(b).ok())
+            .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
+        {
             return u;
         }
     }
-    let u = if file_server.ends_with("static/") { format!("{file_server}{path}") } else { format!("{}/static/{path}", file_server.trim_end_matches('/')) };
+    let u = if file_server.ends_with("static/") {
+        format!("{file_server}{path}")
+    } else {
+        format!("{}/static/{path}", file_server.trim_end_matches('/'))
+    };
     u.replace("static/static", "static").replace("static/tobeimg/", "static/").replace("static/tobs/", "static/")
 }
 
@@ -451,7 +510,11 @@ impl Client {
             .timeout_recv_response(Some(Duration::from_secs(30)))
             .timeout_recv_body(Some(Duration::from_secs(120)))
             .build();
-        let agent = ureq::Agent::with_parts(config, DefaultConnector::default(), Pinned { ip: net.ip, inner: DefaultResolver::default() });
+        let agent = ureq::Agent::with_parts(
+            config,
+            DefaultConnector::default(),
+            Pinned { ip: net.ip, inner: DefaultResolver::default() },
+        );
         Ok(Client { agent, net, token, rng: SystemRandom::new() })
     }
 
@@ -533,7 +596,11 @@ impl Client {
 
     pub fn login(&self, email: &str, password: &str) -> Result<String> {
         let d = self.call("POST", "auth/sign-in", Some(&json!({ "email": email, "password": password })))?;
-        d.get("token").and_then(Value::as_str).filter(|t| !t.is_empty()).map(String::from).ok_or_else(|| other("登录响应里没有 token"))
+        d.get("token")
+            .and_then(Value::as_str)
+            .filter(|t| !t.is_empty())
+            .map(String::from)
+            .ok_or_else(|| other("登录响应里没有 token"))
     }
 
     pub fn profile(&self) -> Result<Value> {
@@ -666,7 +733,8 @@ impl Client {
         let (mut all, mut title) = (Vec::new(), String::new());
         let mut page = 1;
         loop {
-            let (media, pages, t) = pages_from(&self.call("GET", &format!("comics/{id}/order/{order}/pages?page={page}"), None)?)?;
+            let (media, pages, t) =
+                pages_from(&self.call("GET", &format!("comics/{id}/order/{order}/pages?page={page}"), None)?)?;
             if title.is_empty() {
                 title = t;
             }
@@ -700,11 +768,13 @@ impl Client {
                     std::thread::sleep(Duration::from_secs(1));
                 }
                 match self.agent.get(u).call() {
-                    Ok(r) if r.status().as_u16() == 200 => match r.into_body().with_config().limit(MAX_IMAGE).read_to_vec() {
-                        Ok(b) if !b.is_empty() => return Ok(b),
-                        Ok(_) => errs.push(format!("{}: 空文件", host_of(u))),
-                        Err(e) => errs.push(format!("{}: {e}", host_of(u))),
-                    },
+                    Ok(r) if r.status().as_u16() == 200 => {
+                        match r.into_body().with_config().limit(MAX_IMAGE).read_to_vec() {
+                            Ok(b) if !b.is_empty() => return Ok(b),
+                            Ok(_) => errs.push(format!("{}: 空文件", host_of(u))),
+                            Err(e) => errs.push(format!("{}: {e}", host_of(u))),
+                        }
+                    }
                     // Not found on this server: no point retrying it.
                     Ok(r) => {
                         errs.push(format!("{}: HTTP {}", host_of(u), r.status().as_u16()));
@@ -732,7 +802,11 @@ impl Client {
 
     /// TLS + HTTP to an image server (any HTTP answer counts).
     pub fn probe_image_host(&self, host: &str) -> std::result::Result<u16, String> {
-        self.agent.get(&format!("https://{host}/")).call().map(|r| r.status().as_u16()).map_err(|e| format!("{host}: {e}"))
+        self.agent
+            .get(&format!("https://{host}/"))
+            .call()
+            .map(|r| r.status().as_u16())
+            .map_err(|e| format!("{host}: {e}"))
     }
 }
 
@@ -768,7 +842,10 @@ pub fn parse_reply(status: u16, body: &[u8]) -> Result<Value> {
     }
     if code != 200 || status != 200 {
         let err = s(&v, "error");
-        return Err(other(format!("服务器错误 {code}{}：{msg}", if err.is_empty() { String::new() } else { format!("/{err}") })));
+        return Err(other(format!(
+            "服务器错误 {code}{}：{msg}",
+            if err.is_empty() { String::new() } else { format!("/{err}") }
+        )));
     }
     match v.get("data") {
         Some(d) if !d.is_null() => Ok(d.clone()),
@@ -795,7 +872,17 @@ mod tests {
         let c = comments_from(&data).unwrap();
         assert_eq!((c.page, c.pages, c.total), (1, 2, 23));
         assert_eq!(c.items.iter().map(|c| (c.id.as_str(), c.top)).collect::<Vec<_>>(), [("a", true), ("b", false)]);
-        assert_eq!((c.items[1].content.as_str(), c.items[1].date.as_str(), c.items[1].user.as_str(), c.items[1].level, c.items[1].likes, c.items[1].replies), ("第二条", "2026-11-03", "乙", 3, 4, 1));
+        assert_eq!(
+            (
+                c.items[1].content.as_str(),
+                c.items[1].date.as_str(),
+                c.items[1].user.as_str(),
+                c.items[1].level,
+                c.items[1].likes,
+                c.items[1].replies
+            ),
+            ("第二条", "2026-11-03", "乙", 3, 4, 1)
+        );
         // Later pages: no pinned ones.
         let mut later = data.clone();
         later["comments"]["page"] = serde_json::json!(2);
@@ -806,25 +893,38 @@ mod tests {
     #[test]
     fn signature_matches_reference() {
         // Python: hmac.new(SECRET, (path+time+nonce+method+KEY).lower(), sha256).hexdigest()
-        assert_eq!(sign("auth/sign-in", "1700000000", "0123456789abcdef0123456789abcdef", "POST"), "76ee79364bce0cbac8a3315df284361ed7ac4279060d9095294e298f8b711fe8");
+        assert_eq!(
+            sign("auth/sign-in", "1700000000", "0123456789abcdef0123456789abcdef", "POST"),
+            "76ee79364bce0cbac8a3315df284361ed7ac4279060d9095294e298f8b711fe8"
+        );
     }
 
     #[test]
     fn image_urls() {
-        assert_eq!(image_url("https://storage1.picacomic.com", "abc/1.jpg"), "https://storage1.picacomic.com/static/abc/1.jpg");
+        assert_eq!(
+            image_url("https://storage1.picacomic.com", "abc/1.jpg"),
+            "https://storage1.picacomic.com/static/abc/1.jpg"
+        );
         assert_eq!(image_url("https://s3.picacomic.com/", "tobeimg/x.jpg"), "https://s3.picacomic.com/static/x.jpg");
-        assert_eq!(image_url("https://s3.picacomic.com/static/", "static/x.jpg"), "https://s3.picacomic.com/static/x.jpg");
+        assert_eq!(
+            image_url("https://s3.picacomic.com/static/", "static/x.jpg"),
+            "https://s3.picacomic.com/static/x.jpg"
+        );
         assert_eq!(image_url("https://a.b", "tobs/y.png"), "https://a.b/static/y.png");
         // A cover from a real listing: the proxied original.
         let p = "tobeimg/9yT3YaEGN2lihrwqUNqmPlUrlxr80OYlyExP1DsJous/rs:fill:300:400:0/g:sm/aHR0cHM6Ly9zdG9yYWdlLWIucGljYWNvbWljLmNvbS9zdGF0aWMvc3ViX3N0b3JhZ2VfMS9iNy9hNS9iN2E1MzRjYS0zZGE4LTRkNjItYWI4MC1jMjEyMDg2YWU5ZmIuanBn.jpg";
-        assert_eq!(image_url("https://storage-b.picacomic.com", p), "https://storage-b.picacomic.com/static/sub_storage_1/b7/a5/b7a534ca-3da8-4d62-ab80-c212086ae9fb.jpg");
+        assert_eq!(
+            image_url("https://storage-b.picacomic.com", p),
+            "https://storage-b.picacomic.com/static/sub_storage_1/b7/a5/b7a534ca-3da8-4d62-ab80-c212086ae9fb.jpg"
+        );
     }
 
     #[test]
     fn eps_are_numbered_from_the_oldest() {
         // 45 chapters, 40 per page, newest first: page 1 holds chapters 45..6, page 2 holds 5..1.
         let page = |p: u64, from: u64, to: u64| {
-            let docs: Vec<Value> = (to..=from).rev().map(|o| json!({ "_id": "x", "title": format!("第{o}话"), "order": 1 })).collect();
+            let docs: Vec<Value> =
+                (to..=from).rev().map(|o| json!({ "_id": "x", "title": format!("第{o}话"), "order": 1 })).collect();
             json!({ "eps": { "docs": docs, "total": 45, "limit": 40, "page": p, "pages": 2 } })
         };
         let (a, pages) = eps_from(&page(1, 45, 6)).unwrap();
@@ -838,13 +938,21 @@ mod tests {
 
     #[test]
     fn replies() {
-        assert!(matches!(parse_reply(401, br#"{"code":401,"error":"1005","message":"unauthorized"}"#), Err(Error::Auth(_))));
+        assert!(matches!(
+            parse_reply(401, br#"{"code":401,"error":"1005","message":"unauthorized"}"#),
+            Err(Error::Auth(_))
+        ));
         let e = parse_reply(200, br#"{"code":200,"message":"success"}"#).unwrap_err().to_string();
         assert!(e.contains("签名"), "{e}");
-        let e = parse_reply(400, br#"{"code":400,"error":"1004","message":"invalid email or password","detail":":("}"#).unwrap_err().to_string();
+        let e = parse_reply(400, br#"{"code":400,"error":"1004","message":"invalid email or password","detail":":("}"#)
+            .unwrap_err()
+            .to_string();
         assert!(e.contains("1004") && e.contains("invalid email"), "{e}");
         assert!(parse_reply(502, b"<html>bad gateway</html>").unwrap_err().to_string().contains("502"));
-        assert_eq!(parse_reply(200, br#"{"code":200,"message":"success","data":{"token":"t"}}"#).unwrap()["token"], "t");
+        assert_eq!(
+            parse_reply(200, br#"{"code":200,"message":"success","data":{"token":"t"}}"#).unwrap()["token"],
+            "t"
+        );
     }
 
     #[test]
@@ -872,7 +980,9 @@ mod tests {
         assert_eq!(comic_from(&json!({ "_creator": { "_id": "../x", "name": "U" } })).uploader, Default::default());
         assert_eq!(r.comics[0].uploader, Default::default());
         assert!(check_id("../users/profile").is_err());
-        assert!(pinned_host("picaapi.picacomic.com") && pinned_host("picacomic.com") && !pinned_host("evilpicacomic.com"));
+        assert!(
+            pinned_host("picaapi.picacomic.com") && pinned_host("picacomic.com") && !pinned_host("evilpicacomic.com")
+        );
         assert_eq!(host_of("https://s3.picacomic.com:443/static/x"), "s3.picacomic.com");
     }
 

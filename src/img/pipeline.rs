@@ -565,7 +565,8 @@ const BAYER8: [u8; 64] = {
         while x < 8 {
             // Standard recursive Bayer index via bit interleave of (x ^ y, y), reversed.
             let xy = x ^ y;
-            let v = ((xy & 1) << 5) | ((y & 1) << 4) | ((xy & 2) << 2) | ((y & 2) << 1) | ((xy & 4) >> 1) | ((y & 4) >> 2);
+            let v =
+                ((xy & 1) << 5) | ((y & 1) << 4) | ((xy & 2) << 2) | ((y & 2) << 1) | ((xy & 4) >> 1) | ((y & 4) >> 2);
             m[y * 8 + x] = (v * 4 + 2) as u8; // 0..63 → 2..254, centred
             x += 1;
         }
@@ -638,7 +639,13 @@ fn quantize_fs(img: &mut Gray) {
         let mut t = [0i32; 512];
         let mut i = 0;
         while i < 272 {
-            let v = if i < 8 { 0 } else if i > 263 { 255 } else { i as i32 - 8 };
+            let v = if i < 8 {
+                0
+            } else if i > 263 {
+                255
+            } else {
+                i as i32 - 8
+            };
             let q = (v * 15 + 127) / 255 * 17;
             let e = v - q;
             t[i] = ((7 * e + 8) << 16) | ((e & 0xff) << 8) | q;
@@ -721,9 +728,21 @@ pub fn synth(w: usize, h: usize, seed: u32) -> Gray {
             st = st.wrapping_mul(1664525).wrapping_add(1013904223);
             let v: u32 = match (x / 37 + y / 41) % 4 {
                 0 => (x * 255 / w.max(1)) as u32,
-                1 => if (x + y) % 3 == 0 { 0 } else { 255 },
+                1 => {
+                    if (x + y) % 3 == 0 {
+                        0
+                    } else {
+                        255
+                    }
+                }
                 2 => st >> 24,
-                _ => if (x / 5 + y / 7) % 2 == 0 { 20 } else { 235 },
+                _ => {
+                    if (x / 5 + y / 7) % 2 == 0 {
+                        20
+                    } else {
+                        235
+                    }
+                }
             };
             px.push(v as u8);
         }
@@ -748,7 +767,10 @@ pub fn selftest() -> Result<String, String> {
     ];
     for (i, &(sw, sh, dw, dh)) in cases.iter().enumerate() {
         let g = synth(sw, sh, i as u32);
-        let rects = [Rect { x: 0, y: 0, w: sw, h: sh }, Rect { x: sw / 10, y: sh / 9, w: sw - sw / 10 - sw / 7, h: sh - sh / 9 - sh / 11 }];
+        let rects = [
+            Rect { x: 0, y: 0, w: sw, h: sh },
+            Rect { x: sw / 10, y: sh / 9, w: sw - sw / 10 - sw / 7, h: sh - sh / 9 - sh / 11 },
+        ];
         for r in rects {
             if r.w == 0 || r.h == 0 {
                 continue;
@@ -802,7 +824,8 @@ mod reference {
 
     pub fn autocrop(img: &Gray, white: u8, min_ink_permille: usize, max_trim_pct: usize) -> Rect {
         let ink_row = |y: usize| img.row(y).iter().filter(|&&v| v < white).count() * 1000 > img.w * min_ink_permille;
-        let ink_col = |x: usize| (0..img.h).filter(|&y| img.px[y * img.w + x] < white).count() * 1000 > img.h * min_ink_permille;
+        let ink_col =
+            |x: usize| (0..img.h).filter(|&y| img.px[y * img.w + x] < white).count() * 1000 > img.h * min_ink_permille;
         let max_y = img.h * max_trim_pct / 100;
         let max_x = img.w * max_trim_pct / 100;
         let top = (0..max_y).find(|&y| ink_row(y)).unwrap_or(max_y);
@@ -992,7 +1015,11 @@ mod tests {
     #[test]
     fn resample_rect_matches_crop_then_resample() {
         let g = test_image(1000, 1400, 7);
-        for r in [Rect { x: 60, y: 90, w: 880, h: 1220 }, Rect { x: 0, y: 0, w: 1000, h: 1400 }, Rect { x: 999, y: 0, w: 1, h: 1400 }] {
+        for r in [
+            Rect { x: 60, y: 90, w: 880, h: 1220 },
+            Rect { x: 0, y: 0, w: 1000, h: 1400 },
+            Rect { x: 999, y: 0, w: 1, h: 1400 },
+        ] {
             let (dw, dh) = fit(r.w, r.h, 1272, 1696);
             for f in [Filter::Box, Filter::Tent, Filter::Cubic, Filter::Auto] {
                 let a = resample_rect(&g, r, dw, dh, f);
@@ -1252,7 +1279,8 @@ mod tests {
         let gen = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/generated/");
         for name in ["page_big.jpg", "page_tall.jpg"] {
             let Ok(data) = std::fs::read(format!("{gen}{name}")) else { continue };
-            let g = crate::img::decode::decode_gray_with(&data, crate::img::decode::WebpDecoder::Libwebp, true).unwrap();
+            let g =
+                crate::img::decode::decode_gray_with(&data, crate::img::decode::WebpDecoder::Libwebp, true).unwrap();
             let (dw, dh) = fit(g.w, g.h, 1272, 1696);
             let truth = resample(&g, dw, dh, Filter::Box);
             for k in [0.5, 0.94, 1.07, 1.33, 1.85] {
@@ -1266,11 +1294,23 @@ mod tests {
                         let mut be = vec![0i32; e.len()];
                         for y in 1..dh - 1 {
                             for x in 1..dw - 1 {
-                                let at = |dx: isize, dy: isize| e[(y as isize + dy) as usize * dw + (x as isize + dx) as usize];
-                                be[y * dw + x] = (4 * at(0, 0) + 2 * (at(-1, 0) + at(1, 0) + at(0, -1) + at(0, 1)) + at(-1, -1) + at(1, -1) + at(-1, 1) + at(1, 1)) / 16;
+                                let at = |dx: isize, dy: isize| {
+                                    e[(y as isize + dy) as usize * dw + (x as isize + dx) as usize]
+                                };
+                                be[y * dw + x] = (4 * at(0, 0)
+                                    + 2 * (at(-1, 0) + at(1, 0) + at(0, -1) + at(0, 1))
+                                    + at(-1, -1)
+                                    + at(1, -1)
+                                    + at(-1, 1)
+                                    + at(1, 1))
+                                    / 16;
                             }
                         }
-                        println!("{name:14} x{k:<4} {f:6?} sharpen {sh:3.1}: rms {:5.2}  seen {:5.2}", rms(&e), rms(&be));
+                        println!(
+                            "{name:14} x{k:<4} {f:6?} sharpen {sh:3.1}: rms {:5.2}  seen {:5.2}",
+                            rms(&e),
+                            rms(&be)
+                        );
                     }
                 }
             }
@@ -1293,14 +1333,16 @@ mod tests {
             let mut o = vec![0; w * h];
             for y in 0..h {
                 for x in 0..w {
-                    o[y * w + x] = (0..5).map(|i| k[i] * t[(y + i).saturating_sub(2).min(h - 1) * w + x]).sum::<i32>() / 256;
+                    o[y * w + x] =
+                        (0..5).map(|i| k[i] * t[(y + i).saturating_sub(2).min(h - 1) * w + x]).sum::<i32>() / 256;
                 }
             }
             o
         };
         for name in ["page_tall.jpg", "scan.jpg", "color.jpg", "dark.jpg"] {
             let Ok(data) = std::fs::read(format!("{gen}{name}")) else { continue };
-            let g = crate::img::decode::decode_gray_with(&data, crate::img::decode::WebpDecoder::Libwebp, true).unwrap();
+            let g =
+                crate::img::decode::decode_gray_with(&data, crate::img::decode::WebpDecoder::Libwebp, true).unwrap();
             let (dw, dh) = fit(g.w, g.h, 1272, 1696);
             let s = resample(&g, dw, dh, Filter::Tent);
             for d in [Dither::None, Dither::Bayer, Dither::BlueNoise, Dither::Fs] {

@@ -14,8 +14,8 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
-use std::os::unix::fs::FileTypeExt;
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::FileTypeExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::time::Duration;
 
@@ -102,12 +102,12 @@ pub struct TouchDevice {
     pub mono_ts: bool,
     nslots: usize,
     slots: [Slot; MAX_SLOTS],
-    cur: usize,              // slot addressed by the last ABS_MT_SLOT
-    primary: Option<usize>,  // the one contact we report
+    cur: usize,             // slot addressed by the last ABS_MT_SLOT
+    primary: Option<usize>, // the one contact we report
     primary_moved: bool,
-    wait_all_up: bool,       // primary lifted while others were down: ignore until all are up
-    dropping: bool,          // SYN_DROPPED seen: discard until the next SYN_REPORT, then resync
-    taps: Option<File>,      // $KPW6_TAP_FIFO
+    wait_all_up: bool,  // primary lifted while others were down: ignore until all are up
+    dropping: bool,     // SYN_DROPPED seen: discard until the next SYN_REPORT, then resync
+    taps: Option<File>, // $KPW6_TAP_FIFO
     tap_buf: Vec<u8>,
 }
 
@@ -118,7 +118,9 @@ fn parse_tap(line: &str, ts: Duration) -> Option<Vec<Touch>> {
     let t = |phase, x, y| Touch { phase, x, y, ts, view: true };
     match (w.first().copied()?, n.as_slice()) {
         ("tap", &[x, y]) => Some(vec![t(Phase::Down, x, y), t(Phase::Up, x, y)]),
-        ("swipe", &[x0, y0, x1, y1]) => Some(vec![t(Phase::Down, x0, y0), t(Phase::Move, (x0 + x1) / 2, (y0 + y1) / 2), t(Phase::Up, x1, y1)]),
+        ("swipe", &[x0, y0, x1, y1]) => {
+            Some(vec![t(Phase::Down, x0, y0), t(Phase::Move, (x0 + x1) / 2, (y0 + y1) / 2), t(Phase::Up, x1, y1)])
+        }
         // Pressed `ms` ago (the press's time says how long it was held).
         ("hold", &[x, y, ms]) if (0..=10_000).contains(&ms) => {
             let down = Touch { ts: ts.saturating_sub(Duration::from_millis(ms as u64)), ..t(Phase::Down, x, y) };
@@ -172,14 +174,19 @@ impl TouchDevice {
         let mut seen = Vec::new();
         for i in 0..32 {
             let p = format!("/dev/input/event{i}");
-            let Ok(f) = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC).open(&p) else { continue };
+            let Ok(f) = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC).open(&p) else {
+                continue;
+            };
             match device_name(f.as_raw_fd()) {
                 Ok(n) if n == name => return Self::from_file(f, p, n),
                 Ok(n) => seen.push(format!("{p}='{n}'")),
                 Err(_) => {}
             }
         }
-        Err(io::Error::new(io::ErrorKind::NotFound, format!("no input device named '{name}' (saw: {})", seen.join(", "))))
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("no input device named '{name}' (saw: {})", seen.join(", ")),
+        ))
     }
 
     fn from_file(file: File, path: String, name: String) -> io::Result<Self> {
@@ -187,9 +194,13 @@ impl TouchDevice {
         let bad = |m: String| io::Error::new(io::ErrorKind::InvalidData, format!("{path} '{name}': {m}"));
         let abs_x = ioctl_abs(fd, ABS_MT_POSITION_X).map_err(|e| bad(format!("EVIOCGABS(MT_POSITION_X): {e}")))?;
         let abs_y = ioctl_abs(fd, ABS_MT_POSITION_Y).map_err(|e| bad(format!("EVIOCGABS(MT_POSITION_Y): {e}")))?;
-        let abs_slot = ioctl_abs(fd, ABS_MT_SLOT).map_err(|e| bad(format!("not MT protocol B (EVIOCGABS(MT_SLOT): {e})")))?;
+        let abs_slot =
+            ioctl_abs(fd, ABS_MT_SLOT).map_err(|e| bad(format!("not MT protocol B (EVIOCGABS(MT_SLOT): {e})")))?;
         if abs_x.maximum <= abs_x.minimum || abs_y.maximum <= abs_y.minimum {
-            return Err(bad(format!("degenerate ranges x={}..{} y={}..{}", abs_x.minimum, abs_x.maximum, abs_y.minimum, abs_y.maximum)));
+            return Err(bad(format!(
+                "degenerate ranges x={}..{} y={}..{}",
+                abs_x.minimum, abs_x.maximum, abs_y.minimum, abs_y.maximum
+            )));
         }
         let nslots = ((abs_slot.maximum.max(0) as usize) + 1).min(MAX_SLOTS);
         // Kernel timestamps on the monotonic clock, so latency can be measured against clock_gettime.
@@ -391,15 +402,20 @@ mod tests {
     fn tap_lines() {
         let ts = Duration::ZERO;
         let t = parse_tap("tap 10 20\n", ts).unwrap();
-        assert_eq!(t.iter().map(|e| (e.phase, e.x, e.y, e.view)).collect::<Vec<_>>(), [(Phase::Down, 10, 20, true), (Phase::Up, 10, 20, true)]);
+        assert_eq!(
+            t.iter().map(|e| (e.phase, e.x, e.y, e.view)).collect::<Vec<_>>(),
+            [(Phase::Down, 10, 20, true), (Phase::Up, 10, 20, true)]
+        );
         let s = parse_tap("swipe 900 500 100 520", ts).unwrap();
         assert_eq!(s.iter().map(|e| e.phase).collect::<Vec<_>>(), [Phase::Down, Phase::Move, Phase::Up]);
         assert_eq!((s[2].x, s[2].y), (100, 520));
         let h = parse_tap("hold 300 400 800", Duration::from_secs(5)).unwrap();
-        assert_eq!(h.iter().map(|e| (e.phase, e.x, e.ts.as_millis())).collect::<Vec<_>>(), [(Phase::Down, 300, 4200), (Phase::Up, 300, 5000)]);
+        assert_eq!(
+            h.iter().map(|e| (e.phase, e.x, e.ts.as_millis())).collect::<Vec<_>>(),
+            [(Phase::Down, 300, 4200), (Phase::Up, 300, 5000)]
+        );
         for bad in ["", "tap 1", "tap a b", "poke 1 2", "swipe 1 2 3", "hold 1 2", "hold 1 2 -5"] {
             assert!(parse_tap(bad, ts).is_none(), "{bad}");
         }
     }
 }
-
