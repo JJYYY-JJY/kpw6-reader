@@ -162,6 +162,23 @@ impl Fonts {
         Ok(Fonts { faces, cache: RefCell::new(HashMap::new()) })
     }
 
+    /// For tests that measure or draw Chinese text: the fonts, or None (the test then skips)
+    /// when no face has CJK glyphs, e.g. only DejaVu is installed. With `KPW6_REQUIRE_FONTS`
+    /// set to anything but empty or 0 (CI does), that fails the test instead of skipping it.
+    #[cfg(test)]
+    pub fn for_test() -> Option<Self> {
+        let why = match Fonts::load() {
+            Ok(f) if f.faces.iter().any(|x| x.glyph_id('漫').0 != 0) => return Some(f),
+            Ok(_) => "no font has CJK glyphs".to_string(),
+            Err(e) => e,
+        };
+        if std::env::var("KPW6_REQUIRE_FONTS").is_ok_and(|v| !v.is_empty() && v != "0") {
+            panic!("KPW6_REQUIRE_FONTS is set: {why}");
+        }
+        eprintln!("skipped, {why} (install fonts-noto-cjk or set KPW6_FONTS)");
+        None
+    }
+
     /// The first face that has `c`, and its glyph.
     fn face_for(&self, c: char) -> (usize, GlyphId) {
         for (i, f) in self.faces.iter().enumerate() {
@@ -358,7 +375,7 @@ mod tests {
     /// Needs a CJK font on the machine (the Kindle's, via $KPW6_FONTS, or Noto Sans CJK).
     #[test]
     fn text_wraps_and_draws() {
-        let Ok(f) = Fonts::load() else { return };
+        let Some(f) = Fonts::for_test() else { return };
         let s = 40.0;
         let one = f.width(s, "漫");
         assert!(one > 20 && one <= 48, "{one}");
