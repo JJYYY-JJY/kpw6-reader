@@ -76,13 +76,18 @@ jobs:
           CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_RUNNER: qemu-arm
           KPW6_REQUIRE_FONTS: "1"
 
-  # The scripts that run on the Kindle (busybox sh, so POSIX sh only).
+  # The scripts that run on the Kindle (busybox sh, so POSIX sh only), and kpw6-run.sh's behaviour.
   shellcheck:
     name: shellcheck
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: shellcheck --version && shellcheck -s sh dist/*.sh
+      - run: shellcheck --version && shellcheck -s sh dist/*.sh tools/*.sh
+      # kpw6-run.sh itself, with the Kindle's commands stubbed: every way the app can end gives
+      # the UI back. Under dash and under busybox ash (the Kindle's shell), one after the other.
+      - run: sudo apt-get install -y -q --no-install-recommends busybox
+      - run: sh tools/test-kpw6-run.sh
+      - run: sh tools/test-kpw6-run.sh "busybox sh"
 
   clippy:
     name: clippy
