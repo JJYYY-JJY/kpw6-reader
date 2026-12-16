@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use crate::book::{Fetch, Page, Remote};
+use crate::book::{self, Fetch, Page, Remote};
 use crate::pica::{self, Client, Comic, Error, Listing, Net};
 use crate::progress::Progress;
 
@@ -693,7 +693,7 @@ pub(crate) fn prefetch_chapter(
         }
     }
     println!("prefetched {id} chapter {order} ({got} pages)");
-    pages.into_iter().next().filter(|p| matches!(p, Page::Remote(r) if r.cache.is_file()))
+    pages.into_iter().next().filter(|p| matches!(p, Page::Remote(r) if book::cached_whole(&r.cache)))
 }
 
 /// Chapters of comic `id` whose pages are all in the cache (they read offline).
@@ -706,7 +706,7 @@ pub(crate) fn complete_eps(dir: &Path, id: &str) -> HashSet<u64> {
             let edir = cdir.join(order.to_string());
             let Ok(text) = std::fs::read_to_string(edir.join("pages.tsv")) else { return false };
             let Some(files) = text.lines().skip(1).map(page_entry).collect::<Option<Vec<_>>>() else { return false };
-            !files.is_empty() && files.iter().all(|(f, _)| edir.join(f).is_file())
+            !files.is_empty() && files.iter().all(|(f, _)| book::cached_whole(&edir.join(f)))
         })
         .collect()
 }
@@ -1757,6 +1757,23 @@ pub(crate) mod tests {
         assert!(!dir.join("cache").join(id).join("1").join("pages.tsv").exists());
         assert!(chapter(None, &dir, id, 1).is_err());
         assert!(complete_eps(&dir, id).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A chapter with an empty or cut-short page in the cache is not complete.
+    #[test]
+    fn chapters_with_broken_pages_are_not_complete() {
+        let dir = std::env::temp_dir().join(format!("kpw6-broken-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let id = "aaaaaaaaaaaaaaaaaaaaaaaa";
+        let jpg = include_bytes!("../testdata/jpeg/gray.jpg");
+        for (order, second) in [(1u64, &jpg[..]), (2, &[][..]), (3, &jpg[..jpg.len() / 2])] {
+            let edir = dir.join("cache").join(id).join(order.to_string());
+            save(&edir.join("pages.tsv"), "title\tT\n0001.jpg\thttp://a/1.jpg\n0002.jpg\thttp://a/2.jpg\n").unwrap();
+            std::fs::write(edir.join("0001.jpg"), jpg).unwrap();
+            std::fs::write(edir.join("0002.jpg"), second).unwrap();
+        }
+        assert_eq!(complete_eps(&dir, id), [1].into_iter().collect());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

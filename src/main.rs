@@ -242,8 +242,13 @@ fn parse(args: &[String]) -> Result<Opts, String> {
 fn decode_source(page: &book::Page, o: &Opts, t: &mut Timings, lap: &mut Instant) -> Result<(Gray, bool), String> {
     let data = page.read()?;
     t.lap("read", lap);
-    let (mut g, chroma) =
-        img::decode::decode_page(&data, o.webp, o.color).map_err(|e| format!("{}: {e}", page.name()))?;
+    let (mut g, chroma) = img::decode::decode_page(&data, o.webp, o.color).map_err(|e| {
+        // A downloaded page that does not decode is not kept: the next try downloads it again.
+        if let book::Page::Remote(r) = page {
+            r.discard();
+        }
+        format!("{}: {e}", page.name())
+    })?;
     drop(data);
     t.lap("decode", lap);
     let colour = !chroma.is_empty() && {
@@ -975,7 +980,8 @@ impl<'a> Reader<'a> {
 
     /// Showing file `i` has to download it first (an online page not on the Kindle yet).
     fn needs_download(&self, i: usize) -> bool {
-        !self.cache.contains_key(&i) && matches!(self.o.pages.get(i), Some(book::Page::Remote(r)) if !r.cache.is_file())
+        !self.cache.contains_key(&i)
+            && matches!(self.o.pages.get(i), Some(book::Page::Remote(r)) if !book::cached_whole(&r.cache))
     }
 
     /// The size of the page shown at `p` (it is centred on the screen).
@@ -1483,6 +1489,34 @@ mod tests {
         assert_eq!(wifi_hint(net, Some("up\n")), None);
         assert_eq!(wifi_hint("服务器错误 400/1004：invalid", Some("down")), None);
         assert_eq!(wifi_hint(net, None), None);
+    }
+
+    /// A downloaded page that does not decode is dropped from the cache (downloaded again next
+    /// time, not failing for good).
+    #[test]
+    fn a_cached_page_that_does_not_decode_is_dropped() {
+        struct Never;
+        impl book::Fetch for Never {
+            fn fetch(&self, _: &str) -> Result<Vec<u8>, String> {
+                Err("offline".into())
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("kpw6-baddecode-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("p.png");
+        ui::write_png(&Gray { w: 8, h: 8, px: vec![255; 64] }, path.to_str().unwrap()).unwrap();
+        let o = parse(&[path.to_str().unwrap().to_string()]).unwrap();
+        let cache = dir.join("0001.jpg");
+        std::fs::write(&cache, b"<html>not an image</html>").unwrap();
+        let page = book::Page::Remote(std::sync::Arc::new(book::Remote {
+            name: "c/1/0001.jpg".into(),
+            url: "http://x/1.jpg".into(),
+            cache: cache.clone(),
+            fetch: std::sync::Arc::new(Never),
+        }));
+        assert!(decode_source(&page, &o, &mut Timings::default(), &mut Instant::now()).is_err());
+        assert!(!cache.exists(), "the bad page stayed in the cache");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

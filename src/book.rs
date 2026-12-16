@@ -73,7 +73,7 @@ impl Remote {
     pub fn ensure_cached(&self) -> Result<Option<Vec<u8>>, String> {
         let mut busy = BUSY.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            if self.cache.is_file() {
+            if cached_whole(&self.cache) {
                 return Ok(None);
             }
             if !busy.contains(&self.cache) {
@@ -87,12 +87,30 @@ impl Remote {
             if b.len() as u64 > MAX_PAGE_BYTES {
                 return Err(format!("{} bytes is too large", b.len()));
             }
-            write_new(&self.cache, &b).map_err(|e| format!("{}: {e}", self.cache.display()))?;
+            if b.is_empty() {
+                return Err("the server sent no bytes".into());
+            }
+            crate::atomic::write(&self.cache, &b).map_err(|e| format!("{}: {e}", self.cache.display()))?;
             Ok(b)
         });
         BUSY.lock().unwrap_or_else(|e| e.into_inner()).retain(|p| p != &self.cache);
         DONE.notify_all();
-        got.map(Some).map_err(|e| format!("{}: {e}", self.name))
+        match got {
+            Ok(b) => Ok(Some(b)),
+            // A cut-short page already here (no way to download it whole now) still reads.
+            Err(e) if self.cache.metadata().is_ok_and(|m| m.is_file() && m.len() > 0) => {
+                elog!("{}: {e}; using the cut-short copy", self.name);
+                Ok(None)
+            }
+            Err(e) => Err(format!("{}: {e}", self.name)),
+        }
+    }
+
+    /// Drop the cached copy (it did not decode): the next read downloads it again.
+    pub fn discard(&self) {
+        if std::fs::remove_file(&self.cache).is_ok() {
+            elog!("{}: dropped from the cache", self.name);
+        }
     }
 
     pub fn read(&self) -> Result<Vec<u8>, String> {
@@ -103,17 +121,33 @@ impl Remote {
     }
 }
 
-/// Write `data` to `path` via a temporary file in the same directory, then rename it into place.
-fn write_new(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    if let Some(d) = path.parent() {
-        std::fs::create_dir_all(d)?;
+/// Whether a cached page is there whole: not empty, and a JPEG, PNG or WebP not cut short (one
+/// cut short by a power cut otherwise decodes with its missing rows filled in gray). JPEG and PNG
+/// must have their end marker in the last KB (some files have a little padding after it); a
+/// WebP must be as long as its header says. Other files only need to be there and not empty.
+pub fn cached_whole(p: &Path) -> bool {
+    let Ok(f) = File::open(p) else { return false };
+    let len = match f.metadata() {
+        Ok(m) if m.is_file() && m.len() > 0 => m.len(),
+        _ => return false,
+    };
+    let mut head = [0u8; 12];
+    let got = f.read_at(&mut head, 0).unwrap_or(0);
+    let head = &head[..got];
+    let tail = || {
+        let n = len.min(1024);
+        let mut t = vec![0u8; n as usize];
+        f.read_exact_at(&mut t, len - n).map(|_| t).unwrap_or_default()
+    };
+    if head.starts_with(&[0xFF, 0xD8]) {
+        tail().windows(2).any(|w| w == [0xFF, 0xD9])
+    } else if head.starts_with(b"\x89PNG") {
+        tail().windows(4).any(|w| w == b"IEND")
+    } else if head.len() == 12 && &head[0..4] == b"RIFF" && &head[8..12] == b"WEBP" {
+        u32::from_le_bytes([head[4], head[5], head[6], head[7]]) as u64 + 8 <= len
+    } else {
+        true
     }
-    let base = path.file_name().unwrap_or_default().to_string_lossy();
-    let tmp = path.with_file_name(format!(".{base}.{}.tmp", std::process::id()));
-    std::fs::write(&tmp, data)?;
-    std::fs::rename(&tmp, path).inspect_err(|_| {
-        let _ = std::fs::remove_file(&tmp);
-    })
 }
 
 fn read_file(p: &Path) -> Result<Vec<u8>, String> {
@@ -534,6 +568,52 @@ fn crc32(data: &[u8]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A page source that counts its downloads.
+    struct Counted(std::sync::atomic::AtomicUsize, Result<Vec<u8>, String>);
+
+    impl Fetch for Counted {
+        fn fetch(&self, _: &str) -> Result<Vec<u8>, String> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.1.clone()
+        }
+    }
+
+    /// A cached page that is empty or cut short (a power cut before it reached the disk) is
+    /// downloaded again; with no way to download it, what there is still reads.
+    #[test]
+    fn empty_or_cut_short_pages_are_fetched_again() {
+        let dir = std::env::temp_dir().join(format!("kpw6-cutshort-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let jpg = include_bytes!("../testdata/jpeg/gray.jpg").to_vec();
+        let src = Arc::new(Counted(Default::default(), Ok(jpg.clone())));
+        let remote = |fetch: Arc<dyn Fetch>| Remote {
+            name: "c/1/0001.jpg".into(),
+            url: "http://x/1.jpg".into(),
+            cache: dir.join("0001.jpg"),
+            fetch,
+        };
+        let r = remote(src.clone());
+        let n = || src.0.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(r.read().unwrap(), jpg);
+        assert_eq!(r.read().unwrap(), jpg);
+        assert_eq!(n(), 1);
+        std::fs::write(&r.cache, b"").unwrap();
+        assert_eq!(r.read().unwrap(), jpg, "an empty page was trusted");
+        assert_eq!(n(), 2);
+        std::fs::write(&r.cache, &jpg[..jpg.len() / 2]).unwrap();
+        assert_eq!(r.read().unwrap(), jpg, "a cut-short page was trusted");
+        assert_eq!((n(), std::fs::read(&r.cache).unwrap()), (3, jpg.clone()));
+        // Offline: the cut-short page is better than nothing.
+        std::fs::write(&r.cache, &jpg[..jpg.len() / 2]).unwrap();
+        let off = remote(Arc::new(Counted(Default::default(), Err("offline".into()))));
+        assert_eq!(off.read().unwrap(), &jpg[..jpg.len() / 2]);
+        // A reply of no bytes is not kept.
+        std::fs::remove_file(&r.cache).unwrap();
+        let empty = remote(Arc::new(Counted(Default::default(), Ok(Vec::new()))));
+        assert!(empty.read().is_err() && !empty.cache.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn natural_order() {
