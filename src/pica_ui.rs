@@ -456,6 +456,9 @@ impl ReaderDownloads {
     }
 }
 
+/// How long a delete waits for the comic's running download to stop (its pages in flight).
+const DELETE_WAIT: Duration = if cfg!(test) { Duration::from_millis(300) } else { Duration::from_secs(30) };
+
 /// Large UI updates per flash (the reader has its own setting).
 const UI_FLASH_EVERY: u32 = 3;
 
@@ -675,6 +678,10 @@ struct App {
     dl: Option<Download>,
     /// Whole-comic downloads asked for while another ran: started in turn (id, chapters).
     dl_queue: VecDeque<QueuedDownload>,
+    /// Downloads of comics deleted while they were still writing (pages in flight past
+    /// DELETE_WAIT): their folders go again once they end, so nothing they wrote late brings
+    /// the comic back to 已下载.
+    deleting: Vec<Download>,
     dl_seen: Option<DlStatus>,
     /// An action tapped once that does something hard to undo on the second tap (退出 while
     /// downloading, 清空 最近阅读); any other tap in between takes it back.
@@ -758,6 +765,7 @@ impl App {
             settings_unsaved_said: false,
             dl: None,
             dl_queue: VecDeque::new(),
+            deleting: Vec::new(),
             dl_seen: None,
             armed: None,
             cover_dirty: None,
@@ -3150,9 +3158,14 @@ impl App {
                 if let Some(dl) = self.dl.take_if(|d| d.id == id) {
                     dl.stop.store(true, Ordering::Relaxed);
                     // Let the pages in flight land first, so nothing is written after the delete.
-                    let end = Instant::now() + Duration::from_secs(30);
+                    let end = Instant::now() + DELETE_WAIT;
                     while !dl.status().finished && Instant::now() < end {
-                        std::thread::sleep(Duration::from_millis(100));
+                        std::thread::sleep(Duration::from_millis(DELETE_WAIT.as_millis().min(100) as u64));
+                    }
+                    // Still writing (a slow page can take minutes): its folder goes again once
+                    // it ends (finish_deletes).
+                    if !dl.status().finished {
+                        self.deleting.push(dl);
                     }
                 }
                 // The download stopped here was holding up the queue (even if the delete fails).
@@ -3223,6 +3236,37 @@ impl App {
         }
         self.start_queued();
         self.save_downloads();
+    }
+
+    /// Downloads deleted while still writing that have ended since: their comic's folder goes
+    /// again (what they wrote after the delete), unless the comic is being downloaded again or
+    /// is open.
+    fn finish_deletes(&mut self) -> Result<(), String> {
+        if self.deleting.iter().all(|d| !d.status().finished) {
+            return Ok(());
+        }
+        let (ended, left): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.deleting).into_iter().partition(|d| d.status().finished);
+        self.deleting = left;
+        for d in ended {
+            let again = self.dl.as_ref().is_some_and(|x| x.id == d.id)
+                || self.dl_queue.iter().any(|q| q.0 == d.id)
+                || pica_cli::is_kept(&self.dir, &d.id)
+                || self.stack.iter().any(|v| matches!(v, View::Comic(c) if c.comic.id == d.id));
+            if again || !self.dir.join("cache").join(&d.id).exists() {
+                continue;
+            }
+            match pica_cli::remove_cached(&self.dir, &d.id) {
+                Ok(()) => outln!("deleted cache {} again (written after the delete)", d.id),
+                Err(e) => elog!("{e}"),
+            }
+        }
+        if matches!(self.stack.last(), Some(View::List(l)) if matches!(l.src, Source::Cached)) {
+            self.refresh_cached();
+            self.render();
+            return self.present(false);
+        }
+        Ok(())
     }
 
     fn start_queued(&mut self) {
@@ -3586,7 +3630,7 @@ impl App {
             // looked at every second; otherwise sleep until a tap, a signal or the idle timeout.
             let wait = if self.profile_rx.is_some() || self.updates_rx.is_some() || self.covers.busy() {
                 Duration::from_millis(100)
-            } else if self.dl.is_some() {
+            } else if self.dl.is_some() || !self.deleting.is_empty() {
                 Duration::from_secs(1)
             } else {
                 idle.saturating_sub(quiet)
@@ -3629,6 +3673,7 @@ impl App {
             }
             self.update_covers()?;
             self.update_download()?;
+            self.finish_deletes()?;
             self.save_downloads();
             for ev in evs {
                 let (mx, my) = match (self.t.as_ref(), self.d.as_ref()) {
@@ -4172,6 +4217,58 @@ mod tests {
         while !dl.status().finished && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(50));
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A comic deleted while its download is still writing: what the download writes after the
+    /// delete goes once it ends, so the comic does not come back to 已下载.
+    #[test]
+    fn pages_written_after_a_delete_do_not_bring_the_comic_back() {
+        if Fonts::for_test().is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("kpw6-dl-late-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
+        a.no_covers = true;
+        let id = "aaaaaaaaaaaaaaaaaaaaaaaa";
+        let cdir = dir.join("cache").join(id);
+        std::fs::create_dir_all(cdir.join("1")).unwrap();
+        std::fs::write(cdir.join("1").join("0001.jpg"), [0u8; 100]).unwrap();
+        let running = |status: &Arc<std::sync::Mutex<DlStatus>>| pica_cli::Download {
+            id: id.into(),
+            orders: vec![1],
+            status: status.clone(),
+            stop: Default::default(),
+        };
+        let status = Arc::new(std::sync::Mutex::new(DlStatus::default()));
+        a.dl = Some(running(&status));
+        a.act(Act::Cached).unwrap();
+        let i = match a.stack.last() {
+            Some(View::List(l)) => l.items.iter().position(|c| c.id == id).unwrap(),
+            _ => panic!("not a list"),
+        };
+        a.act(Act::Delete(i)).unwrap();
+        a.act(Act::Delete(i)).unwrap();
+        assert!(!cdir.exists() && a.dl.is_none() && a.deleting.len() == 1);
+        // A page in flight lands after the delete; nothing goes while the download still runs.
+        std::fs::create_dir_all(cdir.join("1")).unwrap();
+        std::fs::write(cdir.join("1").join("0002.jpg"), [0u8; 100]).unwrap();
+        a.finish_deletes().unwrap();
+        assert!(cdir.exists() && a.deleting.len() == 1);
+        status.lock().unwrap().finished = true;
+        a.finish_deletes().unwrap();
+        assert!(!cdir.exists() && a.deleting.is_empty());
+        assert!(pica_cli::cached(&dir).iter().all(|c| c.comic.id != id));
+        match a.stack.last() {
+            Some(View::List(l)) => assert!(l.items.iter().all(|c| c.id != id)),
+            _ => panic!("not a list"),
+        }
+        // Downloaded again since the delete: its folder stays.
+        a.deleting.push(running(&Arc::new(std::sync::Mutex::new(DlStatus { finished: true, ..Default::default() }))));
+        pica_cli::mark_kept(&dir, id);
+        a.finish_deletes().unwrap();
+        assert!(cdir.exists() && a.deleting.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
