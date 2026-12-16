@@ -333,10 +333,10 @@ fn toc(
     let mut screen = info.current / per;
     let (g, mut hits) = draw_toc(f, d.w(), d.h(), info, screen);
     show(d, &g, false)?;
-    println!("menu toc {}/{}", screen + 1, info.chapters.len().div_ceil(per));
+    outln!("menu toc {}/{}", screen + 1, info.chapters.len().div_ceil(per));
     if std::env::var_os("KPW6_TAP_FIFO").is_some() {
         for (r, h) in &hits {
-            println!("toc-hit {h:?} {} {} {} {}", r.x, r.y, r.w, r.h);
+            outln!("toc-hit {h:?} {} {} {} {}", r.x, r.y, r.w, r.h);
         }
     }
     let mut down: Option<Option<TocHit>> = None;
@@ -361,10 +361,10 @@ fn toc(
                             let (g, h) = draw_toc(f, d.w(), d.h(), info, screen);
                             hits = h;
                             show(d, &g, false)?;
-                            println!("menu toc {}/{}", screen + 1, info.chapters.len().div_ceil(per));
+                            outln!("menu toc {}/{}", screen + 1, info.chapters.len().div_ceil(per));
                             if std::env::var_os("KPW6_TAP_FIFO").is_some() {
                                 for (r, h) in &hits {
-                                    println!("toc-hit {h:?} {} {} {} {}", r.x, r.y, r.w, r.h);
+                                    outln!("toc-hit {h:?} {} {} {} {}", r.x, r.y, r.w, r.h);
                                 }
                             }
                         }
@@ -380,7 +380,7 @@ fn toc(
 fn print_hits(hits: &[(Rect, Hit)]) {
     if std::env::var_os("KPW6_TAP_FIFO").is_some() {
         for (r, h) in hits {
-            println!("menu-hit {h:?} {} {} {} {}", r.x, r.y, r.w, r.h);
+            outln!("menu-hit {h:?} {} {} {} {}", r.x, r.y, r.w, r.h);
         }
     }
 }
@@ -427,7 +427,7 @@ pub fn run(
     let mut shown = info.page;
     let (g, mut hits) = draw(f, page, info, shown, lt);
     show(d, &g, false)?;
-    println!("menu page {}/{} light {lt:?} status {}", info.page + 1, info.pages, status_text(clock(), battery()));
+    outln!("menu page {}/{} light {lt:?} status {}", info.page + 1, info.pages, status_text(clock(), battery()));
     print_hits(&hits);
     let bar = bar_rect(d.w(), d.h());
     let mut down: Option<(usize, usize, Option<Hit>)> = None;
@@ -467,7 +467,7 @@ pub fn run(
                                 let (g, h) = draw(f, page, info, shown, lt);
                                 hits = h;
                                 show(d, &g, false)?;
-                                println!(
+                                outln!(
                                     "menu page {}/{} light {lt:?} status {}",
                                     info.page + 1,
                                     info.pages,
@@ -491,7 +491,7 @@ pub fn run(
                                 show(d, &g, true)?;
                                 // Printed after the redraw: a test waits for this line, then taps.
                                 print_hits(&hits);
-                                println!("light {v} -> {}", lt.map_or(v, |l| l.0));
+                                outln!("light {v} -> {}", lt.map_or(v, |l| l.0));
                             }
                         }
                         _ => {}

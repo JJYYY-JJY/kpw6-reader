@@ -35,6 +35,10 @@ if ! echo test | pica login reader@example.com || [ "$(cat "$T/data/token" 2>/de
 { pica fav && has "共 25 本" && [ "$(grep -c ' c0000000000000000000000' "$T/out")" = 20 ]; } || fail "fav page 1"
 { pica fav --page 2 && [ "$(grep -c ' c0000000000000000000000' "$T/out")" = 5 ]; } || fail "fav page 2"
 { pica cats && has "WEBTOON"; } || fail "cats"
+# A reader that stops early (`kpw6 pica fav | head`): `true` exits before the reply comes, so
+# kpw6 writes into a closed pipe; it must end quietly with 141, as cat or seq would.
+{ "$BIN" pica fav 2>"$T/out"; echo $? >"$T/rc"; } | true
+{ [ "$(cat "$T/rc")" = 141 ] && ! has "panicked"; } || fail "closed stdout pipe ends quietly (status $(cat "$T/rc"))"
 { pica info c00000000000000000000001 && has "45话" && has "第45話"; } || fail "info: 45 chapters over two pages"
 { pica comments c00000000000000000000001 && has "共 2 条"; } || fail "comments"
 { pica knights && has "上传者0"; } || fail "knights"
