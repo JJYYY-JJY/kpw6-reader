@@ -78,6 +78,8 @@ enum Act {
     Punch,
     /// 喜欢 the comic on screen (or not any more).
     ToggleLike,
+    /// The chapters newest first, or oldest first again.
+    EpsOrder,
     /// 随机本子.
     Random,
     /// 屏蔽分类: choose; hide or show one.
@@ -173,6 +175,8 @@ struct ComicView {
     done: HashSet<u64>,
     /// How many comments it has (as the details say).
     comments: u64,
+    /// The chapters newest first (倒序).
+    rev: bool,
 }
 
 /// A comic's comments, or the replies to a comment, a screen at a time (as many as fit: they
@@ -421,6 +425,9 @@ struct App {
     /// An action tapped once that does something hard to undo on the second tap (退出 while
     /// downloading, 清空 最近阅读); any other tap in between takes it back.
     armed: Option<Act>,
+    /// Covers drawn but not yet on the screen: where, since when, how many (they go up together,
+    /// one refresh, not one each).
+    cover_dirty: Option<(Rect, Instant, usize)>,
     dl_at: Instant,
     /// Where the comic screen's download button is (updated in place as the download goes).
     dl_rect: Option<Rect>,
@@ -485,6 +492,7 @@ impl App {
             dl_queue: VecDeque::new(),
             dl_seen: None,
             armed: None,
+            cover_dirty: None,
             dl_at: Instant::now(),
             dl_rect: None,
         })
@@ -651,6 +659,8 @@ impl App {
     fn render(&mut self) {
         self.hits.clear();
         self.slots.clear();
+        // The whole screen goes up next, covers and all.
+        self.cover_dirty = None;
         self.covers.drop_queue();
         self.canvas.px.fill(WHITE);
         let mut v = self.stack.pop().unwrap_or(View::Home);
@@ -1446,7 +1456,19 @@ impl App {
         let got = v.eps.iter().filter(|e| v.done.contains(&e.order)).count();
         let got = if got > 0 { format!("，已下载 {got} 话") } else { String::new() };
         let hint = if v.offline { "" } else { EPS_HINT };
-        self.text(PAD, y, T_META, GRAY, &format!("章节（共 {} 话{got}）  {hint}", v.eps.len()), w - 2 * PAD);
+        // More than a screen of chapters: 倒序 (newest first) or back, at the right of this line.
+        let per = self.eps_per_screen();
+        let mut tw = w - 2 * PAD;
+        if v.eps.len() > per {
+            let label = if v.rev { "倒序 ⇅" } else { "正序 ⇅" };
+            let lw = self.fonts.width(T_META, label);
+            let r = Rect::new(w - PAD - lw - 40, y - 14, lw + 40, self.line_h(T_META) + 20);
+            ui::frame(&mut self.canvas, r, 2, GRAY);
+            self.centered(r, T_META, GRAY, label);
+            self.hits.push((r, Act::EpsOrder));
+            tw -= r.w + 20;
+        }
+        self.text(PAD, y, T_META, GRAY, &format!("章节（共 {} 话{got}）  {hint}", v.eps.len()), tw);
         // Chapters being downloaded or waiting to be: an empty square, filled once they are in.
         let pending: HashSet<u64> = self
             .dl
@@ -1458,9 +1480,9 @@ impl App {
             .copied()
             .collect();
         y += self.line_h(T_META) + 16;
-        let per = self.eps_per_screen();
         let cw = (w - 2 * PAD - (EPS_COLS - 1) * 20) / EPS_COLS;
-        for (k, e) in v.eps.iter().skip(v.screen * per).take(per).enumerate() {
+        let eps: Box<dyn Iterator<Item = &Ep>> = if v.rev { Box::new(v.eps.iter().rev()) } else { Box::new(v.eps.iter()) };
+        for (k, e) in eps.skip(v.screen * per).take(per).enumerate() {
             let r = Rect::new(PAD + (k % EPS_COLS) * (cw + 20), y + (k / EPS_COLS) * EPS_ROW, cw, EPS_ROW - 20);
             let dark = Some(e.order) == last;
             self.button(r, &ep_label(e), T_META, Some(Act::Read(e.order)), dark);
@@ -1616,19 +1638,26 @@ impl App {
     /// Draw covers that have arrived into their places on the current screen.
     fn update_covers(&mut self) -> Result<(), String> {
         let fresh = self.covers.poll();
-        if fresh.is_empty() {
-            return Ok(());
-        }
-        let mut dirty = Rect::default();
         for (id, url, r) in self.slots.clone() {
             if fresh.contains(&id) {
                 self.cover(&id, &url, r);
-                dirty = dirty.union(&r);
+                let (d, _, n) = self.cover_dirty.get_or_insert((r, Instant::now(), 0));
+                *d = d.union(&r);
+                *n += 1;
             }
         }
+        // Up when no cover this screen shows is still on its way, or half a second after the
+        // first of them came (a slow one does not hold up the rest for long).
+        let Some((dirty, since, n)) = self.cover_dirty else { return Ok(()) };
+        let waiting = self.slots.iter().any(|(id, ..)| self.covers.pending.contains(id));
+        if waiting && since.elapsed() < Duration::from_millis(500) {
+            return Ok(());
+        }
+        self.cover_dirty = None;
+        println!("covers: {n} in one refresh ({} ms after the first)", since.elapsed().as_millis());
         match self.d.as_mut() {
-            Some(d) if dirty.w > 0 => push_rect(d, &self.canvas, dirty, "GC16", false),
-            _ => Ok(()),
+            Some(d) => push_rect(d, &self.canvas, dirty, "GC16", false),
+            None => Ok(()),
         }
     }
 
@@ -1964,7 +1993,7 @@ impl App {
         let done = pica_cli::complete_eps(&self.dir, id);
         let comments = ["totalComments", "commentsCount"].iter().find_map(|k| raw.get(*k).and_then(|n| n.as_u64())).unwrap_or(0);
         let liked = if offline { None } else { raw.get("isLiked").and_then(|l| l.as_bool()) };
-        let mut v = ComicView { comic, desc, eps, screen: 0, offline, fav, liked, done, comments };
+        let mut v = ComicView { comic, desc, eps, screen: 0, offline, fav, liked, done, comments, rev: false };
         self.focus_last(&mut v);
         self.stack.push(View::Comic(v));
         Ok(())
@@ -1973,6 +2002,7 @@ impl App {
     /// Show the page of chapters that holds the one last read.
     fn focus_last(&self, v: &mut ComicView) {
         if let Some(i) = pica_cli::last_ep(&self.dir, &v.comic.id).and_then(|o| v.eps.iter().position(|e| e.order == o)) {
+            let i = if v.rev { v.eps.len() - 1 - i } else { i };
             v.screen = i / self.eps_per_screen();
         }
     }
@@ -2095,6 +2125,13 @@ impl App {
                 let items = std::iter::once(pica::Comment { top: false, ..parent }).chain(c.items).collect();
                 self.stack.push(View::Comments(CommentsView { id, replies: true, items, page: 1, pages: c.pages, total: c.total, starts: vec![0], screen: 0, end: 0 }));
                 Ok(Flow::Redraw(true))
+            }
+            Act::EpsOrder => {
+                let Some(View::Comic(v)) = self.stack.last_mut() else { return Err("没有打开漫画".into()) };
+                // Newest first starts at the newest; back to oldest first, at the first.
+                (v.rev, v.screen) = (!v.rev, 0);
+                println!("eps order {}", if v.rev { "newest first" } else { "oldest first" });
+                Ok(Flow::Redraw(false))
             }
             Act::ToggleLike => {
                 let id = self.top_comic()?.id.clone();
@@ -3053,18 +3090,29 @@ mod tests {
         assert!(a.blocked.is_empty());
         let eps: Vec<Ep> = (1..=30).map(|o| Ep { order: o, title: format!("第{o}話") }).collect();
         let done: HashSet<u64> = [1, 3].into_iter().collect();
-        a.stack.push(View::Comic(ComicView { comic: comic(7), desc: "简介 ".repeat(80), eps: eps.clone(), screen: 0, offline: true, fav: Some(true), liked: None, done: done.clone(), comments: 12 }));
+        a.stack.push(View::Comic(ComicView { comic: comic(7), desc: "简介 ".repeat(80), eps: eps.clone(), screen: 0, offline: true, fav: Some(true), liked: None, done: done.clone(), comments: 12, rev: false }));
         a.render();
         check_hits(&a);
         assert!(a.hits.iter().any(|(_, x)| *x == Act::Read(1)));
         assert!(!a.hits.iter().any(|(_, x)| *x == Act::Comments), "offline: no comments");
         assert!(!a.hits.iter().any(|(_, x)| matches!(x, Act::ToggleLike | Act::ToggleFav)), "offline: no 喜欢, 收藏");
         // Online: a 评论 chip, which needs a login here.
-        a.stack.push(View::Comic(ComicView { comic: comic(7), desc: String::new(), eps: eps.clone(), screen: 0, offline: false, fav: Some(true), liked: Some(false), done, comments: 12 }));
+        a.stack.push(View::Comic(ComicView { comic: comic(7), desc: String::new(), eps: eps.clone(), screen: 0, offline: false, fav: Some(true), liked: Some(false), done, comments: 12, rev: false }));
         a.render();
         check_hits(&a);
         assert!(a.hits.iter().any(|(_, x)| *x == Act::Comments));
         assert!(a.hits.iter().any(|(_, x)| *x == Act::ToggleLike) && a.hits.iter().any(|(_, x)| *x == Act::ToggleFav));
+        // 30 chapters are more than a screen: 倒序 puts the newest first, and back.
+        assert!(30 > a.eps_per_screen() && a.hits.iter().any(|(_, x)| *x == Act::EpsOrder));
+        let first_ep = |a: &App| a.hits.iter().filter_map(|(_, x)| if let Act::Read(o) = x { Some(*o) } else { None }).nth(1);
+        assert_eq!(first_ep(&a), Some(1));
+        a.act(Act::EpsOrder).unwrap();
+        a.render();
+        check_hits(&a);
+        assert_eq!(first_ep(&a), Some(30));
+        a.act(Act::EpsOrder).unwrap();
+        a.render();
+        assert_eq!(first_ep(&a), Some(1));
         assert!(a.act(Act::Comments).err().unwrap().contains("pica login"));
         // A long press on chapters: they wait behind the download running (another comic's), this
         // comic's together and once each; one already in the cache is not asked for again.

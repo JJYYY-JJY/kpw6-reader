@@ -240,9 +240,15 @@ def main():
             app.shot("home")
 
         def ranking():
+            at = app.mark()
             app.tap_act('Rank("H24")', "list")
             time.sleep(2)  # covers
             app.shot("rank")
+            # The screen's covers go up together: one refresh (two if one is slow), not six.
+            ups = [int(n) for n in re.findall(r"^covers: (\d+) in one refresh", app.log()[at:], re.M)]
+            print(f"      cover refreshes: {ups}", flush=True)
+            if not ups or len(ups) > 2 or sum(ups) < 6:
+                raise Fail(f"cover refreshes for 6 rows: {ups}")
             at = app.mark()
             app.send(f"swipe {W - 200} 900 200 900")
             app.wait(r"^screen list$", after=at)
@@ -555,6 +561,25 @@ def main():
                 if s == "ld":
                     app.shot("cat-by-likes")
             app.tap_act("Back", "cats")
+            # Comic 1 (first in the 24-hour ranking) has 45 chapters: 倒序 shows the newest
+            # first; 正序 again from the first.
+            app.tap_act("Back", "home")
+            app.tap_act('Rank("H24")', "list")
+            app.tap_act("Open(0)", "comic")
+            if "EpsOrder" not in app.hits():
+                raise Fail(f"no 正序/倒序 for 45 chapters: {sorted(app.hits())}")
+            for want, newest in (("newest first", True), ("oldest first", False)):
+                at = app.mark()
+                app.tap_act("EpsOrder")
+                _, pos = app.wait(rf"^eps order {want}$", after=at)
+                app.wait(r"^screen comic$", after=pos)
+                if ("Read(45)" in app.hits()) != newest:
+                    raise Fail(f"{want}: {sorted(k for k in app.hits() if k.startswith('Read('))}")
+                if newest:
+                    app.shot("eps-newest-first")
+            app.tap_act("Back", "list")
+            app.tap_act("Back", "home")
+            app.tap_act("Cats", "cats")
             # 随机本子, the first tile: a batch, and 换一批 brings another.
             app.tap_act("Random", "list")
             first = sorted(k for k in app.hits() if k.startswith("Open("))
