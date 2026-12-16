@@ -60,8 +60,11 @@ pub fn main(args: &[String]) -> Result<(), String> {
     match cmd {
         "login" => login(&dir, rest),
         "logout" => {
-            let _ = std::fs::remove_file(dir.join("token"));
-            outln!("已删除令牌");
+            match std::fs::remove_file(dir.join("token")) {
+                Ok(()) => outln!("已删除令牌"),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => outln!("没有保存的令牌"),
+                Err(e) => return Err(format!("没能删除令牌：{e}")),
+            }
             Ok(())
         }
         "me" => me(&dir),
@@ -170,9 +173,13 @@ pub fn main(args: &[String]) -> Result<(), String> {
         "get" => get(&dir, rest),
         "cache" => cache_cmd(&dir, rest),
         "net" => net(&dir, rest),
-        _ => {
+        "help" | "-h" | "--help" => {
             outln!("{HELP}");
             Ok(())
+        }
+        _ => {
+            outln!("{HELP}");
+            Err(format!("没有这个命令：{cmd}"))
         }
     }
 }
