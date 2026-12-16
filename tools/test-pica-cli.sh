@@ -14,12 +14,16 @@ GEN=$ROOT/testdata/generated
 T=$(mktemp -d)
 PORT=$((20000 + $$ % 20000))
 FAILS=0
-python3 -I "$ROOT/tools/fake_pica.py" --port "$PORT" --rate 100000000 >"$T/server.log" 2>&1 &
-SERVER=$!
+SERVER=
 trap 'kill "$SERVER" 2>/dev/null; rm -rf "$T"' EXIT
-i=0; until grep -q "fake PicACG on" "$T/server.log"; do
-    i=$((i + 1)); [ $i -gt 100 ] && { echo "fake server did not start:"; cat "$T/server.log"; exit 1; }; sleep 0.1
-done
+start_server() {   # $1 = image bytes per second
+    python3 -I "$ROOT/tools/fake_pica.py" --port "$PORT" --rate "$1" >"$T/server.log" 2>&1 &
+    SERVER=$!
+    i=0; until grep -q "fake PicACG on" "$T/server.log"; do
+        i=$((i + 1)); [ $i -gt 100 ] && { echo "fake server did not start:"; cat "$T/server.log"; exit 1; }; sleep 0.1
+    done
+}
+start_server 100000000
 export KPW6_PICA_DIR="$T/data" KPW6_PICA_API="http://127.0.0.1:$PORT/"
 mkdir "$T/data"
 
@@ -75,6 +79,29 @@ for f in "$ep2"/0*; do
 done
 { [ "$(find "$ep2" -name '0*' | wc -l)" -lt 12 ] && [ -f "$ep2/pages.tsv" ]; } || fail "a full disk stops some pages, keeps pages.tsv"
 { pica get 1 2 && has "12/12 页"; } || fail "get after a full disk completes the chapter"
+
+# The server going away mid-chapter (Wi-Fi gone, connection reset): pages arrive slowly and the
+# server is killed while some are half sent. Nothing broken or temporary is left, and once it
+# is back the same command completes the chapter.
+kill "$SERVER"; wait "$SERVER" 2>/dev/null
+start_server 300000
+ep4=$T/data/cache/c00000000000000000000001/4
+"$BIN" pica get 1 4 >"$T/out" 2>&1 &
+GET=$!
+sleep 2
+kill "$SERVER"; wait "$SERVER" 2>/dev/null
+if wait "$GET"; then fail "get with the server gone reports failure"; fi
+{ has "页失败" && ! has "panicked"; } || fail "get with the server gone says pages failed"
+[ -z "$(find "$T/data" -name '*.tmp')" ] || fail "temporary files left after the server went away"
+for f in "$ep4"/0*; do
+    [ -e "$f" ] || continue
+    sum=$(cksum <"$f")
+    found=""; for g in "$GEN"/*; do [ "$(cksum <"$g")" = "$sum" ] && found=1 && break; done
+    [ -n "$found" ] || fail "page $(basename "$f") was left broken when the server went away"
+done
+[ "$(find "$ep4" -name '0*' | wc -l)" -lt 12 ] || fail "the server went away before the chapter was done"
+start_server 100000000
+{ pica get 1 4 && has "12/12 页"; } || fail "get after the server is back completes the chapter"
 
 # The fake server, like the real one, answers a badly signed request with an empty success.
 { pica api "comics/c00000000000000000000001" && has "测试漫画 1 号"; } || fail "api with a good signature"
