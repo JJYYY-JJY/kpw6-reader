@@ -26,6 +26,9 @@ jobs:
           submodules: true # vendor/FBInk, vendor/libjpeg-turbo (their own submodules are not needed)
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      # The UI tests measure Chinese text with Noto Sans CJK (src/ui.rs DESKTOP_FONTS), the
+      # desktop stand-in for the Kindle's STHeiti; without it CJK glyphs have no width.
+      - run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends fonts-noto-cjk fonts-dejavu-core
       # Host unit tests; the slow #[ignore] ones (corpus, fuzz, dither/upscale reports) stay out.
       - run: cargo test --locked
 
