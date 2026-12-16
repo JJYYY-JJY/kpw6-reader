@@ -1125,7 +1125,7 @@ mod tests {
             let a = decode_jpeg_with(&data, |_, _| 8, JPEG_MAX_MEMORY, 0, false).unwrap();
             let b = zune(&data);
             let (d, ps) = (max_diff(&a.px, &b.px), psnr(&a.px, &b.px));
-            println!("{name}: {}x{} vs zune: max diff {d}, PSNR {ps:.2} dB", a.w, a.h);
+            outln!("{name}: {}x{} vs zune: max diff {d}, PSNR {ps:.2} dB", a.w, a.h);
             assert!(d <= 2 && ps >= 45.0, "{name}");
             let one = decode_jpeg_with(&data, |_, _| 8, JPEG_MAX_MEMORY, usize::MAX, false).unwrap();
             assert!(one.px == a.px, "{name}: two-thread decode differs from one-thread");

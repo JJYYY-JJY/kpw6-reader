@@ -1325,11 +1325,7 @@ mod tests {
                                     / 16;
                             }
                         }
-                        println!(
-                            "{name:14} x{k:<4} {f:6?} sharpen {sh:3.1}: rms {:5.2}  seen {:5.2}",
-                            rms(&e),
-                            rms(&be)
-                        );
+                        outln!("{name:14} x{k:<4} {f:6?} sharpen {sh:3.1}: rms {:5.2}  seen {:5.2}", rms(&e), rms(&be));
                     }
                 }
             }
@@ -1372,7 +1368,7 @@ mod tests {
                 let e: Vec<i32> = q.px.iter().zip(&s.px).map(|(&a, &b)| a as i32 - b as i32).collect();
                 let be = blur(&e, s.w, s.h);
                 let rms = |v: &[i32]| (v.iter().map(|&x| (x * x) as f64).sum::<f64>() / v.len() as f64).sqrt();
-                println!("{name:14} {d:10?} raw rms {:5.2}  seen rms {:5.2}  {ms:5.1} ms", rms(&e), rms(&be));
+                outln!("{name:14} {d:10?} raw rms {:5.2}  seen rms {:5.2}  {ms:5.1} ms", rms(&e), rms(&be));
             }
         }
     }

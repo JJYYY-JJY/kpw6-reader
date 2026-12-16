@@ -365,7 +365,7 @@ fn find_updates(c: &pica::Client, recent: &[Comic]) -> Result<Vec<Comic>, String
         })
         .collect();
     up.sort_by_key(|u| std::cmp::Reverse(u.0));
-    println!("updates: {} of {n} favourites", up.len());
+    outln!("updates: {} of {n} favourites", up.len());
     Ok(up.into_iter().map(|u| u.1).collect())
 }
 
@@ -401,7 +401,7 @@ fn start_next(dir: &Path, dl: &mut Option<Download>, queue: &mut VecDeque<Queued
         let Some((id, todo)) = queue.pop_front() else { return false };
         match Download::start(dir, &id, todo.clone()) {
             Ok(d) => {
-                println!("download {id} started ({} chapters)", todo.len());
+                outln!("download {id} started ({} chapters)", todo.len());
                 *dl = Some(d);
                 return true;
             }
@@ -434,15 +434,19 @@ impl ReaderDownloads {
             if !st.finished {
                 return true;
             }
-            println!(
+            outln!(
                 "download {} {}/{} chapters, {} failed, {} pages, done",
-                d.id, st.eps_done, st.eps_total, st.eps_failed, st.pages
+                d.id,
+                st.eps_done,
+                st.eps_total,
+                st.eps_failed,
+                st.pages
             );
             self.ended.borrow_mut().push((d.id.clone(), st.clone()));
             *dl = None;
             if st.low_space {
                 if !queue.is_empty() {
-                    println!("download queue dropped ({} comics): low space", queue.len());
+                    outln!("download queue dropped ({} comics): low space", queue.len());
                     queue.clear();
                 }
                 return false;
@@ -1000,7 +1004,7 @@ impl App {
                 Some((p, n)) => format!("继续阅读 · 本地 · {p}/{n}"),
                 None => "继续阅读 · 本地".to_string(),
             };
-            println!("home {label}");
+            outln!("home {label}");
             self.text(tx, r.y + 28, T_BTN, WHITE, &label, r.x + r.w - tx - 20);
             let folder = if Some(dir.as_path()) == std::fs::canonicalize(shelf::root()).ok().as_deref() {
                 String::new()
@@ -1028,7 +1032,7 @@ impl App {
             self.cover(&c.id, &c.thumb, cr);
             let tx = cr.x + cr.w + 30;
             let label = self.continue_label(&c.id, order);
-            println!("home {label}");
+            outln!("home {label}");
             self.text(tx, r.y + 28, T_BTN, WHITE, &label, r.x + r.w - tx - 20);
             self.para(tx, r.y + 28 + self.line_h(T_BTN) + 6, T_META, LIGHT, &c.title, r.x + r.w - tx - 20, 2);
             self.hits.push((r, Act::Continue));
@@ -1037,7 +1041,7 @@ impl App {
         let third = (bw - 2 * 30) / 3;
         let news = self.news();
         if news > 0 {
-            println!("updates on home: {news}");
+            outln!("updates on home: {news}");
         }
         let upd = if news > 0 { format!("追更 · {news}") } else { "追更".to_string() };
         for (i, (label, act)) in
@@ -1474,7 +1478,7 @@ impl App {
         if let Some(View::Search(v)) = self.stack.last_mut() {
             v.recent = words;
         }
-        println!("search {kw}");
+        outln!("search {kw}");
         self.open_list(&format!("搜索 · {kw}"), Source::Search(kw))
     }
 
@@ -1624,7 +1628,7 @@ impl App {
             let meta = row_meta(c, read.get(&c.id).copied(), seen.get(&c.id).copied());
             if let Some(&was) = seen.get(&c.id).filter(|&&s| s > 0 && c.eps > s) {
                 if std::env::var_os("KPW6_TAP_FIFO").is_some() {
-                    println!("new chapters {} +{}", c.id, c.eps - was);
+                    outln!("new chapters {} +{}", c.id, c.eps - was);
                 }
             }
             let mh = self.line_h(T_META);
@@ -1970,10 +1974,10 @@ impl App {
     /// Name the screen; under test (synthetic taps) also say where everything is, so a script
     /// can tap by name.
     fn announce(&self) {
-        println!("screen {}", self.view_name());
+        outln!("screen {}", self.view_name());
         if std::env::var_os("KPW6_TAP_FIFO").is_some() {
             for (r, a) in &self.hits {
-                println!("hit {a:?} {} {} {} {}", r.x, r.y, r.w, r.h);
+                outln!("hit {a:?} {} {} {} {}", r.x, r.y, r.w, r.h);
             }
         }
     }
@@ -1987,7 +1991,7 @@ impl App {
         // Woken up meanwhile (kpw6-run.sh's SIGUSR1): the screensaver or a banner may be up,
         // which `shown` knows nothing of: all of it, with a flash.
         if crate::REDRAW.swap(false, Ordering::Relaxed) {
-            println!("redraw (SIGUSR1)");
+            outln!("redraw (SIGUSR1)");
             self.shown = None;
         }
         let Some(d) = self.d.as_mut() else { return Ok(()) };
@@ -1997,7 +2001,7 @@ impl App {
             None => Some(full),
         };
         let Some(r) = changed else {
-            println!("present: nothing changed");
+            outln!("present: nothing changed");
             return Ok(());
         };
         let dark = pipeline::dark_permille(&self.canvas);
@@ -2012,7 +2016,7 @@ impl App {
         } else {
             push_rect(d, &self.canvas, r, "GC16", false)?;
         }
-        println!("present {} {} {} {} flash={flash}", r.x, r.y, r.w, r.h);
+        outln!("present {} {} {} {} flash={flash}", r.x, r.y, r.w, r.h);
         self.prev_dark = dark;
         match self.shown.as_mut() {
             Some(s) => s.px.copy_from_slice(&self.canvas.px),
@@ -2073,7 +2077,7 @@ impl App {
             Act::ShowPass => v.show = !v.show,
             _ => {}
         }
-        println!("login email {} chars, password {} chars", v.email.chars().count(), v.pass.chars().count());
+        outln!("login email {} chars, password {} chars", v.email.chars().count(), v.pass.chars().count());
         // The keys, the fields' frames and 登录 change look: redraw all; else just the fields.
         if before != (v.on_pass, v.shift, v.sym, v.show, ready(v)) {
             return Ok(Flow::Redraw(false));
@@ -2098,7 +2102,7 @@ impl App {
         let token = match got {
             Ok(t) => t,
             Err(e) => {
-                println!("login failed");
+                outln!("login failed");
                 let wrong = e.contains("1004") || e.contains("invalid email or password");
                 if let Some(View::Login(v)) = self.stack.last_mut() {
                     v.on_pass = true;
@@ -2118,7 +2122,7 @@ impl App {
         let u = self.api.profile().ok();
         self.user = Some(u.as_ref().map(user_line).unwrap_or_else(|| "已登录".into()));
         self.punched = u.and_then(|u| u.get("isPunched").and_then(|p| p.as_bool()));
-        println!("login ok, token for {} days", pica::token_expires_in(&token).unwrap_or(0) / 86_400);
+        outln!("login ok, token for {} days", pica::token_expires_in(&token).unwrap_or(0) / 86_400);
         self.stack.pop();
         if matches!(self.stack.last(), Some(View::Message(m)) if m.ends_with(LOGIN_HINT)) {
             self.stack.pop();
@@ -2136,7 +2140,7 @@ impl App {
         let fresh = self.covers.poll();
         let ahead = fresh.iter().filter(|id| !self.slots.iter().any(|s| &s.0 == *id)).count();
         if ahead > 0 {
-            println!("covers ahead: {ahead}");
+            outln!("covers ahead: {ahead}");
         }
         for (id, url, r) in self.slots.clone() {
             if fresh.contains(&id) {
@@ -2154,7 +2158,7 @@ impl App {
             return Ok(());
         }
         self.cover_dirty = None;
-        println!("covers: {n} in one refresh ({} ms after the first)", since.elapsed().as_millis());
+        outln!("covers: {n} in one refresh ({} ms after the first)", since.elapsed().as_millis());
         self.push(dirty, "GC16")
     }
 
@@ -2231,7 +2235,7 @@ impl App {
         let before = l.comics.len();
         let hidden = hide_blocked(&self.blocked, src, &mut l);
         if hidden > 0 {
-            println!("hidden {hidden} of {before} comics");
+            outln!("hidden {hidden} of {before} comics");
         }
         Ok((l, hidden))
     }
@@ -2310,7 +2314,7 @@ impl App {
         let comics = comics_from_tsv(&std::fs::read_to_string(path).ok()?);
         let when =
             std::fs::metadata(path).and_then(|m| m.modified()).ok().map(crate::menu::day_time).unwrap_or_default();
-        println!("list {title} offline ({} comics, saved {when})", comics.len());
+        outln!("list {title} offline ({} comics, saved {when})", comics.len());
         let n = comics.len() as u64;
         Some((Listing { comics, page: 1, pages: 1, total: n }, format!("离线 · {when}")))
     }
@@ -2376,7 +2380,7 @@ impl App {
         }
         // Under test, the order (the e2e shelf is made-up books; a reader's own stay out of logs).
         if std::env::var_os("KPW6_TAP_FIFO").is_some() {
-            println!(
+            outln!(
                 "shelf {}: {}",
                 self.shelf_sort,
                 local.iter().map(|i| i.name.as_str()).collect::<Vec<_>>().join(" | ")
@@ -2551,7 +2555,7 @@ impl App {
                 });
             }
             let bm = crate::Bookmark::new(&o, Some(self.state.as_str()));
-            println!("reading local {} ({} files)", b.name, o.pages.len());
+            outln!("reading local {} ({} files)", b.name, o.pages.len());
             let names: Vec<String> = books.iter().map(|b| b.name.clone()).collect();
             let dls = self.take_downloads();
             let busy = || dls.busy();
@@ -2569,7 +2573,7 @@ impl App {
                 // The other way round, for this folder; the same book again where it was.
                 Outcome::Direction => {
                     settings::set_book_dir(&self.dir, &key, !o.ltr)?;
-                    println!("direction {} for {key}", if o.ltr { "rtl" } else { "ltr" });
+                    outln!("direction {} for {key}", if o.ltr { "rtl" } else { "ltr" });
                     gen = crate::warm_reset();
                     from_start = false;
                 }
@@ -2673,14 +2677,14 @@ impl App {
             // While downloading, the first tap says it would stop the download.
             Act::Quit if !armed && (self.dl.is_some() || !self.dl_queue.is_empty()) => {
                 self.armed = Some(Act::Quit);
-                println!("quit armed: downloading");
+                outln!("quit armed: downloading");
                 Ok(Flow::Redraw(false))
             }
             // 最近阅读 and where each comic was left (the lists' 读到第 N 话) forgotten, on the
             // second tap; downloads stay.
             Act::ClearRecent if !armed => {
                 self.armed = Some(Act::ClearRecent);
-                println!("clear recent armed");
+                outln!("clear recent armed");
                 Ok(Flow::Redraw(false))
             }
             Act::ClearRecent => {
@@ -2695,7 +2699,7 @@ impl App {
                 if let Some(View::List(l)) = self.stack.last_mut() {
                     (l.items, l.total, l.screen) = (Vec::new(), 0, 0);
                 }
-                println!("recent cleared");
+                outln!("recent cleared");
                 Ok(Flow::Redraw(true))
             }
             Act::Quit => Ok(Flow::Exit),
@@ -2788,7 +2792,7 @@ impl App {
                 let id = self.top_comic()?.id.clone();
                 self.busy("正在加载评论…");
                 let c = self.api()?.comments(&id, 1).map_err(err)?;
-                println!("comments {id} page 1/{} ({} of {})", c.pages, c.items.len(), c.total);
+                outln!("comments {id} page 1/{} ({} of {})", c.pages, c.items.len(), c.total);
                 self.stack.push(View::Comments(CommentsView {
                     id,
                     replies: false,
@@ -2807,7 +2811,7 @@ impl App {
                 let parent = v.items.get(i).cloned().ok_or("评论已经变了")?;
                 self.busy("正在加载回复…");
                 let c = self.api()?.replies(&parent.id, 1).map_err(err)?;
-                println!("replies {} page 1/{} ({} of {})", parent.id, c.pages, c.items.len(), c.total);
+                outln!("replies {} page 1/{} ({} of {})", parent.id, c.pages, c.items.len(), c.total);
                 let id = parent.id.clone();
                 let items = std::iter::once(pica::Comment { top: false, ..parent }).chain(c.items).collect();
                 self.stack.push(View::Comments(CommentsView {
@@ -2827,7 +2831,7 @@ impl App {
                 let Some(View::Comic(v)) = self.stack.last_mut() else { return Err("没有打开漫画".into()) };
                 // Newest first starts at the newest; back to oldest first, at the first.
                 (v.rev, v.screen) = (!v.rev, 0);
-                println!("eps order {}", if v.rev { "newest first" } else { "oldest first" });
+                outln!("eps order {}", if v.rev { "newest first" } else { "oldest first" });
                 Ok(Flow::Redraw(false))
             }
             Act::ToggleLike => {
@@ -2840,7 +2844,7 @@ impl App {
                     }
                     v.liked = Some(now);
                 }
-                println!("like {id} {now}");
+                outln!("like {id} {now}");
                 Ok(Flow::Redraw(false))
             }
             Act::ToggleFav => {
@@ -2849,7 +2853,7 @@ impl App {
                 if let Some(View::Comic(v)) = self.stack.last_mut() {
                     v.fav = Some(now);
                 }
-                println!("favourite {id} {now}");
+                outln!("favourite {id} {now}");
                 Ok(Flow::Redraw(false))
             }
             Act::Download => {
@@ -2867,17 +2871,17 @@ impl App {
                     && !self.dl_queue.iter().any(|q| q.0 == id)
                 {
                     pica_cli::mark_kept(&self.dir, &id);
-                    println!("download {id}: all here, kept");
+                    outln!("download {id}: all here, kept");
                 } else if let Some(dl) = self.dl.take_if(|d| d.id == id) {
                     dl.stop.store(true, Ordering::Relaxed);
-                    println!("download {id} stopped");
+                    outln!("download {id} stopped");
                     self.start_queued();
                 } else if let Some(k) = self.dl_queue.iter().position(|q| q.0 == id) {
                     self.dl_queue.remove(k);
-                    println!("download {id} unqueued");
+                    outln!("download {id} unqueued");
                 } else if self.dl.is_some() {
                     self.dl_queue.push_back((id.clone(), todo));
-                    println!("download {id} queued ({} ahead)", self.dl_queue.len());
+                    outln!("download {id} queued ({} ahead)", self.dl_queue.len());
                 } else {
                     self.dl_queue.push_back((id, todo));
                     self.start_queued();
@@ -2887,7 +2891,7 @@ impl App {
             Act::DownloadUpdates => {
                 let Some(View::List(l)) = self.stack.last() else { return Err("不在追更".into()) };
                 let todo = self.updates_to_download(&l.items);
-                println!(
+                outln!(
                     "updates download: {} comics, {} chapters",
                     todo.len(),
                     todo.iter().map(|t| t.1.len()).sum::<usize>()
@@ -2906,7 +2910,7 @@ impl App {
                     if done {
                         pica_cli::mark_kept(&self.dir, &id);
                     }
-                    println!("download {id} chapter {order}: already {}", if done { "here" } else { "downloading" });
+                    outln!("download {id} chapter {order}: already {}", if done { "here" } else { "downloading" });
                     return Ok(Flow::Redraw(false));
                 }
                 // With the comic's other waiting chapters, or on its own at the end of the queue.
@@ -2915,7 +2919,7 @@ impl App {
                     Some(q) => q.1.push(order),
                     None => self.dl_queue.push_back((id.clone(), vec![order])),
                 }
-                println!("download {id} chapter {order} asked");
+                outln!("download {id} chapter {order} asked");
                 self.start_queued();
                 Ok(Flow::Redraw(false))
             }
@@ -2934,7 +2938,7 @@ impl App {
             Act::CacheLimit => {
                 let i = (pica_cli::cache_limit(&self.dir) + 1) % pica_cli::CACHE_LIMITS.len();
                 pica_cli::set_cache_limit(&self.dir, i)?;
-                println!("cache limit {}", pica_cli::CACHE_LIMITS[i].0);
+                outln!("cache limit {}", pica_cli::CACHE_LIMITS[i].0);
                 Ok(Flow::Redraw(false))
             }
             Act::BlockCats => {
@@ -2952,7 +2956,7 @@ impl App {
                 }
                 let text: String = self.blocked.iter().map(|b| format!("{b}\n")).collect();
                 pica_cli::save(&self.dir.join("blocked.txt"), &text)?;
-                println!("block {name} {}", if on { "on" } else { "off" });
+                outln!("block {name} {}", if on { "on" } else { "off" });
                 Ok(Flow::Redraw(false))
             }
             Act::Sort => {
@@ -2971,13 +2975,13 @@ impl App {
                     let v = self.shelf_view(dir, &title)?;
                     self.stack.pop();
                     self.stack.push(View::List(v));
-                    println!("sort {}", self.shelf_sort);
+                    outln!("sort {}", self.shelf_sort);
                     return Ok(Flow::Redraw(false));
                 }
                 if matches!(src, Source::Random) {
                     self.busy("正在换一批…");
                     let (got, _) = self.fetch_list(&src, 1, "")?;
-                    println!("random {} comics", got.comics.len());
+                    outln!("random {} comics", got.comics.len());
                     if let Some(View::List(l)) = self.stack.last_mut() {
                         (l.total, l.items, l.screen) = (got.comics.len(), got.comics, 0);
                     }
@@ -2993,7 +2997,7 @@ impl App {
                     (l.items, l.server_page, l.server_pages, l.screen, l.sort) =
                         (got.comics, got.page.max(1), got.pages.max(1), 0, next);
                 }
-                println!("sort {next}");
+                outln!("sort {next}");
                 Ok(Flow::Redraw(false))
             }
             Act::Search => {
@@ -3039,7 +3043,7 @@ impl App {
                 self.busy("正在打卡…");
                 let r = self.api()?.punch_in().map_err(err)?;
                 // "ok", or "fail" when it was done already (on another device, say).
-                println!("punch in: {}", r.pointer("/res/status").and_then(|s| s.as_str()).unwrap_or("?"));
+                outln!("punch in: {}", r.pointer("/res/status").and_then(|s| s.as_str()).unwrap_or("?"));
                 self.punched = Some(true);
                 Ok(Flow::Redraw(false))
             }
@@ -3106,7 +3110,7 @@ impl App {
                     }
                     _ => {}
                 }
-                println!("search text {:?} py {:?}", v.text, v.py);
+                outln!("search text {:?} py {:?}", v.text, v.py);
                 // The 搜索 and 拼音 keys change look: redraw all.
                 if was_empty != empty(v) || was_cn != v.cn {
                     return Ok(Flow::Redraw(false));
@@ -3148,14 +3152,14 @@ impl App {
                 self.start_queued();
                 self.busy("正在删除…");
                 pica_cli::remove_cached(&self.dir, &id)?;
-                println!("deleted cache {id}");
+                outln!("deleted cache {id}");
                 self.refresh_cached();
                 Ok(Flow::Redraw(true))
             }
             Act::Net(i) => {
                 let key = pica_cli::NET_ITEMS.get(i).ok_or("没有这个网络设置")?.0;
                 let n = pica_cli::cycle_net(&self.dir, key)?;
-                println!("setting {key}={}", pica_cli::net_value(&n, key));
+                outln!("setting {key}={}", pica_cli::net_value(&n, key));
                 // New requests use it (a download under way keeps what it started with).
                 self.api = pica_cli::client(&self.dir, false)?;
                 self.fetch = Arc::new(Images(pica_cli::client(&self.dir, false)?));
@@ -3164,7 +3168,7 @@ impl App {
             Act::Toggle(i) => {
                 self.settings.cycle(i)?;
                 self.settings.apply(&mut self.o);
-                println!("setting {}={}", ITEMS[i].key, self.settings.value(ITEMS[i].key));
+                outln!("setting {}={}", ITEMS[i].key, self.settings.value(ITEMS[i].key));
                 Ok(Flow::Redraw(false))
             }
         }
@@ -3230,7 +3234,7 @@ impl App {
         let id = dl.id.clone();
         self.dl_at = Instant::now();
         self.dl_seen = Some(st.clone());
-        println!(
+        outln!(
             "download {id} {}/{} chapters, {} failed, {} pages{}",
             st.eps_done,
             st.eps_total,
@@ -3243,7 +3247,7 @@ impl App {
             if st.low_space {
                 // The ones waiting would stop at once too.
                 if !self.dl_queue.is_empty() {
-                    println!("download queue dropped ({} comics): low space", self.dl_queue.len());
+                    outln!("download queue dropped ({} comics): low space", self.dl_queue.len());
                     self.dl_queue.clear();
                 }
             } else {
@@ -3254,7 +3258,7 @@ impl App {
         let cached = st.finished && matches!(self.stack.last(), Some(View::List(l)) if matches!(l.src, Source::Cached));
         if cached {
             self.refresh_cached();
-            println!("cached list refreshed");
+            outln!("cached list refreshed");
         }
         // Out of space: said whatever is on screen (the download stopped for it).
         if st.finished && st.low_space {
@@ -3313,7 +3317,7 @@ impl App {
                     let before = v.items.len();
                     v.items.extend(got.items.into_iter().filter(|c| c.id.is_empty() || !seen.contains(&c.id)));
                     (v.page, v.pages) = (got.page.max(page), got.pages.max(page));
-                    println!("comments {id} page {page}/{} ({} more)", v.pages, v.items.len() - before);
+                    outln!("comments {id} page {page}/{} ({} more)", v.pages, v.items.len() - before);
                 }
             }
             if let Some(View::Comments(v)) = self.stack.last_mut() {
@@ -3445,7 +3449,7 @@ impl App {
             });
             pica_cli::last_ep_store(&self.dir, id).save(order as usize, 0, &title)?;
             self.add_recent(comic, orders.len());
-            println!("reading {id} chapter {order} ({} pages)", o.pages.len());
+            outln!("reading {id} chapter {order} ({} pages)", o.pages.len());
             let dls = self.take_downloads();
             let busy = || dls.busy();
             let ctx = crate::ReadCtx {
@@ -3469,7 +3473,7 @@ impl App {
                 // The other way round, for this comic; the same chapter again where it was.
                 Outcome::Direction => {
                     settings::set_book_dir(&self.dir, &key, !o.ltr)?;
-                    println!("direction {} for {key}", if o.ltr { "rtl" } else { "ltr" });
+                    outln!("direction {} for {key}", if o.ltr { "rtl" } else { "ltr" });
                     gen = crate::warm_reset();
                     from_start = false;
                 }
@@ -3511,17 +3515,17 @@ impl App {
             let (n, freed) =
                 pica_cli::trim_dir(&dir.join("cache").join("covers"), pica_cli::COVERS_MAX, pica_cli::COVERS_TO);
             if n > 0 {
-                println!("covers trimmed: {n} files, {}", pica_cli::human_bytes(freed));
+                outln!("covers trimmed: {n} files, {}", pica_cli::human_bytes(freed));
             }
             let (n, freed) = pica_cli::trim_reading_cache(&dir, pica_cli::CACHE_LIMITS[pica_cli::cache_limit(&dir)].2);
             if n > 0 {
-                println!("reading cache trimmed: {n} chapters, {}", pica_cli::human_bytes(freed));
+                outln!("reading cache trimmed: {n} chapters, {}", pica_cli::human_bytes(freed));
             }
         });
         // Downloads left under way last time (an exit or a crash in the middle): on again,
         // without the chapters already here.
         for (id, todo) in pica_cli::load_downloads(&self.dir) {
-            println!("download {id} resumed ({} chapters left)", todo.len());
+            outln!("download {id} resumed ({} chapters left)", todo.len());
             self.dl_queue.push_back((id, todo));
         }
         self.start_queued();
@@ -3550,7 +3554,7 @@ impl App {
             }
             let quiet = last_input.elapsed().min(awake_at.elapsed());
             if quiet >= idle {
-                println!("idle timeout ({}s)", idle.as_secs());
+                outln!("idle timeout ({}s)", idle.as_secs());
                 return Ok(());
             }
             // Short waits only while covers or the profile are on their way; a download is
@@ -3564,7 +3568,7 @@ impl App {
             };
             let evs = self.t.as_mut().ok_or("no touch")?.poll(wait).map_err(|e| e.to_string())?;
             if crate::REDRAW.swap(false, Ordering::Relaxed) {
-                println!("redraw (SIGUSR1)");
+                outln!("redraw (SIGUSR1)");
                 self.render();
                 self.shown = None;
                 self.present(true)?;
@@ -3640,8 +3644,8 @@ impl App {
                     continue;
                 }
                 match (&a, self.stack.last()) {
-                    (Act::Key(_), Some(View::Login(_))) => println!("tap Key"),
-                    _ => println!("tap {a:?}"),
+                    (Act::Key(_), Some(View::Login(_))) => outln!("tap Key"),
+                    _ => outln!("tap {a:?}"),
                 }
                 if let Some(r) = rect {
                     self.highlight(r)?;
@@ -3749,7 +3753,7 @@ pub fn run(dir: &Path, args: &[String]) -> Result<(), String> {
     let t3 = t0.elapsed();
     app.present(true)?;
     let ms = |d: Duration| d.as_secs_f64() * 1000.0;
-    println!(
+    outln!(
         "start: devices {:.0} ms, app {:.0} ms, drawn {:.0} ms, on screen {:.0} ms",
         ms(t1),
         ms(t2 - t1),
@@ -3825,9 +3829,9 @@ pub fn shot(dir: &Path, args: &[String]) -> Result<(), String> {
     }
     app.update_covers()?;
     ui::write_png(&app.canvas, out)?;
-    println!("{out}: {} 个可点区域", app.hits.len());
+    outln!("{out}: {} 个可点区域", app.hits.len());
     for (r, a) in &app.hits {
-        println!("  {a:?} @ {},{} {}x{}", r.x, r.y, r.w, r.h);
+        outln!("  {a:?} @ {},{} {}x{}", r.x, r.y, r.w, r.h);
     }
     Ok(())
 }

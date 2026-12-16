@@ -61,16 +61,13 @@ pub fn main(args: &[String]) -> Result<(), String> {
         "login" => login(&dir, rest),
         "logout" => {
             let _ = std::fs::remove_file(dir.join("token"));
-            println!("已删除令牌");
+            outln!("已删除令牌");
             Ok(())
         }
         "me" => me(&dir),
         "punch" => {
             let d = client(&dir, true)?.punch_in()?;
-            println!(
-                "打卡：{}",
-                d.get("res").and_then(|r| r.get("status")).and_then(|s| s.as_str()).unwrap_or("已提交")
-            );
+            outln!("打卡：{}", d.get("res").and_then(|r| r.get("status")).and_then(|s| s.as_str()).unwrap_or("已提交"));
             Ok(())
         }
         "search" => {
@@ -96,14 +93,14 @@ pub fn main(args: &[String]) -> Result<(), String> {
         "random" => show_listing(&dir, &client(&dir, true)?.random()?),
         "knights" => {
             for (i, u) in client(&dir, true)?.knights()?.comics.iter().enumerate() {
-                println!("{:3}. {} — {}  {}", i + 1, u.title, u.author, u.id);
+                outln!("{:3}. {} — {}  {}", i + 1, u.title, u.author, u.id);
             }
             Ok(())
         }
         // The shape of any GET reply, without its values (to check what a server sends).
         "shape" => {
             let path = rest.first().ok_or("用法：kpw6 pica shape 路径（比如 comics/random）")?;
-            println!("{}", shape(&client(&dir, true)?.call("GET", path, None)?, 0));
+            outln!("{}", shape(&client(&dir, true)?.call("GET", path, None)?, 0));
             Ok(())
         }
         "ui" => crate::pica_ui::run(&dir, rest),
@@ -114,7 +111,7 @@ pub fn main(args: &[String]) -> Result<(), String> {
             let id = resolve_comic(&dir, words.first().ok_or("用法：kpw6 pica comments 漫画 [--page N]")?)?;
             let c = client(&dir, true)?.comments(&id, page)?;
             for m in &c.items {
-                println!(
+                outln!(
                     "{}{} Lv.{} {} ♥{}：{}",
                     if m.top { "[置顶] " } else { "" },
                     m.user,
@@ -124,12 +121,12 @@ pub fn main(args: &[String]) -> Result<(), String> {
                     m.content.replace('\n', " / ")
                 );
             }
-            println!("第 {}/{} 页，共 {} 条（这页 {} 条）", c.page, c.pages, c.total, c.items.len());
+            outln!("第 {}/{} 页，共 {} 条（这页 {} 条）", c.page, c.pages, c.total, c.items.len());
             Ok(())
         }
         "cats" => {
             for (i, c) in client(&dir, true)?.categories()?.iter().enumerate() {
-                println!("{:3}. {c}", i + 1);
+                outln!("{:3}. {c}", i + 1);
             }
             Ok(())
         }
@@ -155,7 +152,7 @@ pub fn main(args: &[String]) -> Result<(), String> {
             if comic.uploader.0.is_empty() {
                 return Err("这本漫画没有上传者信息".into());
             }
-            println!("上传者：{}", comic.uploader.1);
+            outln!("上传者：{}", comic.uploader.1);
             show_listing(&dir, &c.comics_by("ca", &comic.uploader.0, page, &sort)?)
         }
         // Debugging: the raw JSON of a GET endpoint.
@@ -163,7 +160,7 @@ pub fn main(args: &[String]) -> Result<(), String> {
             let path = rest.first().ok_or("用法：kpw6 pica api 路径")?;
             let v = client(&dir, true)?.call("GET", path, None)?;
             let text = serde_json::to_string_pretty(&v).unwrap_or_default();
-            println!(
+            outln!(
                 "{}",
                 text.chars().take(rest.get(1).and_then(|n| n.parse().ok()).unwrap_or(4000)).collect::<String>()
             );
@@ -174,7 +171,7 @@ pub fn main(args: &[String]) -> Result<(), String> {
         "cache" => cache_cmd(&dir, rest),
         "net" => net(&dir, rest),
         _ => {
-            println!("{HELP}");
+            outln!("{HELP}");
             Ok(())
         }
     }
@@ -364,9 +361,9 @@ fn login(dir: &Path, rest: &[String]) -> Result<(), String> {
     let token = c.login(&email, &password)?;
     drop(password);
     save_token(dir, &token)?;
-    println!("登录成功，令牌已保存到 {}", dir.join("token").display());
+    outln!("登录成功，令牌已保存到 {}", dir.join("token").display());
     if let Some(s) = pica::token_expires_in(&token) {
-        println!("令牌约 {} 天后过期，过期后重新 login 即可", s / 86_400);
+        outln!("令牌约 {} 天后过期，过期后重新 login 即可", s / 86_400);
     }
     me(dir)
 }
@@ -375,7 +372,7 @@ fn me(dir: &Path) -> Result<(), String> {
     let u = client(dir, true)?.profile()?;
     let g =
         |k: &str| u.get(k).map(|v| v.as_str().map(String::from).unwrap_or_else(|| v.to_string())).unwrap_or_default();
-    println!(
+    outln!(
         "{}  Lv.{}  经验 {}  {}{}",
         g("name"),
         g("level"),
@@ -427,18 +424,18 @@ pub(crate) fn shape(v: &serde_json::Value, depth: usize) -> String {
 
 fn show_listing(dir: &Path, l: &Listing) -> Result<(), String> {
     if l.comics.is_empty() {
-        println!("（没有结果）");
+        outln!("（没有结果）");
         return Ok(());
     }
     for (i, c) in l.comics.iter().enumerate() {
-        println!("{:3}. {}", i + 1, line(c));
+        outln!("{:3}. {}", i + 1, line(c));
     }
     if l.pages > 1 {
-        println!("第 {}/{} 页，共 {} 本（--page N 翻页）", l.page, l.pages, l.total);
+        outln!("第 {}/{} 页，共 {} 本（--page N 翻页）", l.page, l.pages, l.total);
     }
     let text: String = l.comics.iter().map(|c| format!("{}\t{}\n", c.id, c.title.replace(['\t', '\n'], " "))).collect();
     save(&dir.join("list.txt"), &text)?;
-    println!("用序号或 id：kpw6 pica info 1 / kpw6 pica read 1");
+    outln!("用序号或 id：kpw6 pica info 1 / kpw6 pica read 1");
     Ok(())
 }
 
@@ -476,19 +473,19 @@ fn info(dir: &Path, rest: &[String]) -> Result<(), String> {
     let id = resolve_comic(dir, rest.first().ok_or("用法：kpw6 pica info 漫画")?)?;
     let c = client(dir, true)?;
     let (comic, raw) = c.comic(&id)?;
-    println!("{}", line(&comic));
+    outln!("{}", line(&comic));
     if !comic.categories.is_empty() {
-        println!("分类：{}", comic.categories.join("、"));
+        outln!("分类：{}", comic.categories.join("、"));
     }
     if let Some(d) = raw.get("description").and_then(|d| d.as_str()).filter(|d| !d.is_empty()) {
-        println!("简介：{}", d.replace('\n', " "));
+        outln!("简介：{}", d.replace('\n', " "));
     }
     let eps = c.eps(&id)?;
     let last = last_ep(dir, &id);
     for e in &eps {
-        println!("  {:4}  {}{}", e.order, e.title, if Some(e.order) == last { "   ← 上次读到" } else { "" });
+        outln!("  {:4}  {}{}", e.order, e.title, if Some(e.order) == last { "   ← 上次读到" } else { "" });
     }
-    println!("阅读：kpw6 pica read {id} 话号");
+    outln!("阅读：kpw6 pica read {id} 话号");
     Ok(())
 }
 
@@ -692,7 +689,7 @@ pub(crate) fn prefetch_chapter(
             }
         }
     }
-    println!("prefetched {id} chapter {order} ({got} pages)");
+    outln!("prefetched {id} chapter {order} ({got} pages)");
     pages.into_iter().next().filter(|p| matches!(p, Page::Remote(r) if book::cached_whole(&r.cache)))
 }
 
@@ -974,7 +971,7 @@ fn cache_cmd(dir: &Path, rest: &[String]) -> Result<(), String> {
     if let [rm, id] = rest {
         if rm == "rm" {
             remove_cached(dir, id)?;
-            println!("已删除 {id} 的缓存");
+            outln!("已删除 {id} 的缓存");
             return Ok(());
         }
     }
@@ -983,7 +980,7 @@ fn cache_cmd(dir: &Path, rest: &[String]) -> Result<(), String> {
     }
     let all = cached(dir);
     for c in &all {
-        println!(
+        outln!(
             "{}  {:>8}  完整 {}/{} 话  {}  {}",
             c.comic.id,
             human_bytes(c.bytes),
@@ -996,7 +993,7 @@ fn cache_cmd(dir: &Path, rest: &[String]) -> Result<(), String> {
     let total: u64 = all.iter().map(|c| c.bytes).sum();
     let free = free_bytes(dir).map(human_bytes).unwrap_or_else(|| "?".into());
     let covers = dir_bytes(&dir.join("cache").join("covers"));
-    println!(
+    outln!(
         "共 {} 本，{}（另有封面缓存 {}，上限 {}）；剩余空间 {free}",
         all.len(),
         human_bytes(total),
@@ -1004,7 +1001,7 @@ fn cache_cmd(dir: &Path, rest: &[String]) -> Result<(), String> {
         human_bytes(COVERS_MAX)
     );
     let read: u64 = all.iter().filter(|c| !c.kept).map(|c| c.bytes).sum();
-    println!("读过的（不是下载的）{}，上限 {}", human_bytes(read), CACHE_LIMITS[cache_limit(dir)].1);
+    outln!("读过的（不是下载的）{}，上限 {}", human_bytes(read), CACHE_LIMITS[cache_limit(dir)].1);
     Ok(())
 }
 
@@ -1068,7 +1065,7 @@ fn wait_for_wifi(stop: &AtomicBool) -> bool {
             return false;
         }
         if !said {
-            println!("download waiting for Wi-Fi");
+            outln!("download waiting for Wi-Fi");
             said = true;
         }
         std::thread::sleep(std::time::Duration::from_secs(2));
@@ -1122,7 +1119,7 @@ impl Download {
                     let order = match todo.pop_front() {
                         Some(o) => o,
                         None if !again && !failed_eps.is_empty() && !sp.load(Ordering::Relaxed) => {
-                            println!("download {idc}: {} chapters failed, once more", failed_eps.len());
+                            outln!("download {idc}: {} chapters failed, once more", failed_eps.len());
                             again = true;
                             todo.extend(failed_eps.drain(..));
                             continue;
@@ -1246,7 +1243,7 @@ fn read(dir: &Path, rest: &[String], sim: bool) -> Result<(), String> {
             format!("{e}；{}", Error::Auth("没有保存的令牌".into()))
         }
     })?;
-    println!("第 {order} 话 {title}，{} 页", list.len());
+    outln!("第 {order} 话 {title}，{} 页", list.len());
     let fetch: Arc<dyn Fetch> = Arc::new(Images(c));
     let pages = remote_pages(dir, &id, order, &list, fetch);
 
@@ -1301,7 +1298,7 @@ fn get(dir: &Path, rest: &[String]) -> Result<(), String> {
         let (title, list) = match chapter(Some(&c), dir, &id, order) {
             Ok(x) => x,
             Err(e) => {
-                println!("第 {order} 话：{e}");
+                outln!("第 {order} 话：{e}");
                 failed += 1;
                 continue;
             }
@@ -1326,13 +1323,13 @@ fn get(dir: &Path, rest: &[String]) -> Result<(), String> {
         });
         let (d, e) = (done.into_inner(), errs.into_inner());
         failed += (e > 0) as usize;
-        println!(
+        outln!(
             "第 {order} 话 {title}：{d}/{} 页{}",
             list.len(),
             if e > 0 { format!("，{e} 页失败（再运行一次会补下）") } else { String::new() }
         );
     }
-    println!("缓存目录：{}", dir.join("cache").join(&id).display());
+    outln!("缓存目录：{}", dir.join("cache").join(&id).display());
     if failed > 0 {
         Err(format!("{failed} 话没有下载完整"))
     } else {
@@ -1351,28 +1348,28 @@ fn net(dir: &Path, rest: &[String]) -> Result<(), String> {
             return Err("ip（分流）和 proxy 只能用一个：把另一个设成 off".into());
         }
         save(&dir.join("net.conf"), &net_text(&n))?;
-        print!("已保存：\n{}", net_text(&n));
+        out!("已保存：\n{}", net_text(&n));
         return Ok(());
     }
-    print!("当前设置：\n{}", net_text(&load_net(dir)?));
+    out!("当前设置：\n{}", net_text(&load_net(dir)?));
     let c = client(dir, false)?;
     match c.probe() {
-        Ok(m) => println!("API：{m}"),
-        Err(e) => println!("API：失败 —— {e}\n  可以试试 kpw6 pica net ip=1（或 ip=2），或者设置 proxy"),
+        Ok(m) => outln!("API：{m}"),
+        Err(e) => outln!("API：失败 —— {e}\n  可以试试 kpw6 pica net ip=1（或 ip=2），或者设置 proxy"),
     }
     for h in ["storage-b.picacomic.com", "s3.picacomic.com"] {
         match c.probe_image_host(h) {
-            Ok(code) => println!("图片服务器 {h}：可达（HTTP {code}）"),
-            Err(e) => println!("图片服务器 {h}：失败 —— {e}"),
+            Ok(code) => outln!("图片服务器 {h}：可达（HTTP {code}）"),
+            Err(e) => outln!("图片服务器 {h}：失败 —— {e}"),
         }
     }
     if c.logged_in() {
         match c.profile() {
-            Ok(_) => println!("登录：有效"),
-            Err(e) => println!("登录：{e}"),
+            Ok(_) => outln!("登录：有效"),
+            Err(e) => outln!("登录：{e}"),
         }
     } else {
-        println!("登录：还没有（kpw6 pica login 邮箱）");
+        outln!("登录：还没有（kpw6 pica login 邮箱）");
     }
     Ok(())
 }

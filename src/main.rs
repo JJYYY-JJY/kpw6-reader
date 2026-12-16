@@ -38,6 +38,8 @@
 //!                --webp-ref (decode WebP with pure-Rust image-webp instead of libwebp)
 //! Refresh opts:  --wfm NAME  --flash  --hwdither  --flash-every N  --ltr
 
+#![deny(clippy::print_stdout)] // stdout goes through out!/outln!, which never panic
+
 /// eprintln!, but the line goes out in one write: stderr is unbuffered, and eprintln! writes
 /// each piece of the line separately, so a line from another thread (or stdout, when both go
 /// to one file) could land in the middle of it.
@@ -50,6 +52,40 @@ macro_rules! elog {
         let line = format!("{}\n", format_args!($($t)*));
         let _ = std::io::stderr().lock().write_all(line.as_bytes());
     }};
+}
+
+/// println!, except that a failed write never panics. Plain println! panics on any stdout
+/// error, and with panic = "abort" that kills the reader over a log line. See `out_to`.
+macro_rules! outln {
+    () => {
+        $crate::out(format_args!("\n"))
+    };
+    ($($t:tt)*) => {
+        $crate::out(format_args!("{}\n", format_args!($($t)*)))
+    };
+}
+
+/// print!, with `outln!`'s handling of failed writes.
+macro_rules! out {
+    ($($t:tt)*) => {
+        $crate::out(format_args!($($t)*))
+    };
+}
+
+/// Writes to stdout for `out!`/`outln!`; ends the program when `out_to` says to.
+fn out(args: std::fmt::Arguments) {
+    if !out_to(&mut std::io::stdout().lock(), args) {
+        // What a SIGPIPE death reports (128 + 13), so `set -o pipefail` scripts see the same
+        // status as with cat or seq; nothing is printed, as nobody would read it.
+        std::process::exit(141);
+    }
+}
+
+/// Writes `args`; false when the reader of the pipe has gone (`kpw6 … | head`), as nothing
+/// more can be shown, and the caller should end. Any other error (a full disk under a log
+/// file, a dropped SSH tty) loses this line only.
+fn out_to(w: &mut dyn std::io::Write, args: std::fmt::Arguments) -> bool {
+    !matches!(w.write_fmt(args), Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe)
 }
 
 mod atomic;
@@ -444,7 +480,7 @@ fn main() {
     if cmd == "jpeginfo" {
         for f in &args[2..] {
             let r = std::fs::read(f).map_err(|e| e.to_string()).and_then(|d| img::decode::jpeg_info(&d));
-            println!("{f}: {}", r.unwrap_or_else(|e| format!("error: {e}")));
+            outln!("{f}: {}", r.unwrap_or_else(|e| format!("error: {e}")));
         }
         return;
     }
@@ -462,7 +498,7 @@ fn main() {
             let c = pinyin::candidates(py);
             let took = t.elapsed();
             let shown: Vec<String> = c.iter().take(12).map(|(s, n)| format!("{s}/{n}")).collect();
-            println!("{py}: {} candidates in {:.2} ms: {}", c.len(), took.as_secs_f64() * 1e3, shown.join(" "));
+            outln!("{py}: {} candidates in {:.2} ms: {}", c.len(), took.as_secs_f64() * 1e3, shown.join(" "));
         }
         return;
     }
@@ -488,7 +524,7 @@ fn main() {
         "touch" => cmd_touch(&opts),
         "flip" => cmd_flip(&opts),
         "cls" => cmd_cls(),
-        "selftest" => img::pipeline::selftest().map(|r| print!("{r}")),
+        "selftest" => img::pipeline::selftest().map(|r| out!("{r}")),
         "sim" => cmd_sim(&opts),
         "render" => cmd_render(&opts),
         _ => {
@@ -520,13 +556,19 @@ fn open_touch(o: &Opts) -> Result<TouchDevice, String> {
 
 fn cmd_info() -> Result<(), String> {
     let d = Display::open(true)?;
-    println!("{}", d.describe());
+    outln!("{}", d.describe());
     match TouchDevice::find(TOUCH_NAME) {
-        Ok(t) => println!(
+        Ok(t) => outln!(
             "touch {} '{}' x={}..{} y={}..{} monotonic_ts={}",
-            t.path, t.name, t.abs_x.minimum, t.abs_x.maximum, t.abs_y.minimum, t.abs_y.maximum, t.mono_ts
+            t.path,
+            t.name,
+            t.abs_x.minimum,
+            t.abs_x.maximum,
+            t.abs_y.minimum,
+            t.abs_y.maximum,
+            t.mono_ts
         ),
-        Err(e) => println!("touch: {e}"),
+        Err(e) => outln!("touch: {e}"),
     }
     Ok(())
 }
@@ -549,7 +591,7 @@ fn cmd_bench(o: &Opts) -> Result<(), String> {
             }
             std::hint::black_box(&g);
         }
-        println!(
+        outln!(
             "{} → {parts}× {}x{} best of {}: {}  peakRSS={}KB",
             f.name(),
             w,
@@ -563,7 +605,7 @@ fn cmd_bench(o: &Opts) -> Result<(), String> {
             // decoders and builds can be compared across machines.
             let g =
                 img::decode::decode_gray_with(&f.read()?, o.webp, o.color).map_err(|e| format!("{}: {e}", f.name()))?;
-            println!("  decoded {}x{} fnv1a={:016x}", g.w, g.h, fnv1a(&g.px));
+            outln!("  decoded {}x{} fnv1a={:016x}", g.w, g.h, fnv1a(&g.px));
         }
     }
     Ok(())
@@ -582,7 +624,7 @@ fn cmd_show(o: &Opts) -> Result<(), String> {
     d.show_centered(&g);
     t.lap("blit", &mut lap);
     let r = d.refresh(0, 0, 0, 0, wfm_by_name(&o.wfm).unwrap(), o.flash, o.hw_dither)?;
-    println!(
+    outln!(
         "{}  | {} flash={} submit={:.1}ms complete={:.1}ms  page={}x{} dark={}‰ peakRSS={}KB",
         t.report(),
         o.wfm,
@@ -609,7 +651,7 @@ fn cmd_sweep(o: &Opts) -> Result<(), String> {
     let regions = [("full", 0, 0, 0, 0), ("small", w * 3 / 8, h * 3 / 8, w / 4, h / 5)];
     let modes = ["GC16", "GL16", "REAGL", "REAGLD", "GCK16", "DU4", "DU", "A2", "DUNM", "AUTO"];
     let hold = Duration::from_secs_f64(o.hold.max(1.5));
-    println!("{:<6} {:<8} {:>6} {:>11} {:>13}", "area", "wfm", "flash", "submit(ms)", "complete(ms)");
+    outln!("{:<6} {:<8} {:>6} {:>11} {:>13}", "area", "wfm", "flash", "submit(ms)", "complete(ms)");
     for (area, x, y, rw, rh) in regions {
         for (i, m) in modes.iter().chain(["GC16"].iter()).enumerate() {
             let flash = i == modes.len(); // last pass: GC16 with flash
@@ -618,13 +660,13 @@ fn cmd_sweep(o: &Opts) -> Result<(), String> {
             d.refresh(0, 0, 0, 0, wfm_by_name("GC16").unwrap(), true, false)?;
             d.show_centered(&g);
             match d.refresh(x, y, rw, rh, wfm_by_name(m).unwrap(), flash, o.hw_dither) {
-                Ok(r) => println!("{area:<6} {m:<8} {flash:>6} {:>11.1} {:>13.1}", r.submit_ms, r.complete_ms),
-                Err(e) => println!("{area:<6} {m:<8} {flash:>6} error: {e}"),
+                Ok(r) => outln!("{area:<6} {m:<8} {flash:>6} {:>11.1} {:>13.1}", r.submit_ms, r.complete_ms),
+                Err(e) => outln!("{area:<6} {m:<8} {flash:>6} error: {e}"),
             }
             std::thread::sleep(hold);
         }
     }
-    println!("note: on MTK the kernel may upgrade large non-flash DU/GL16/GC16 updates to REAGL (day mode); REAGL/REAGLD are always sent as FULL");
+    outln!("note: on MTK the kernel may upgrade large non-flash DU/GL16/GC16 updates to REAGL (day mode); REAGL/REAGLD are always sent as FULL");
     Ok(())
 }
 
@@ -655,9 +697,17 @@ fn map_touch(t: &TouchDevice, d: &Display, ev: &hal::input::Touch) -> (usize, us
 fn cmd_touch(o: &Opts) -> Result<(), String> {
     let mut d = Display::open(false)?;
     let mut t = open_touch(o)?;
-    println!(
+    outln!(
         "touch {} '{}' x={}..{} y={}..{} grab={} monotonic_ts={} — tap around for {}s (corners help verify mapping)",
-        t.path, t.name, t.abs_x.minimum, t.abs_x.maximum, t.abs_y.minimum, t.abs_y.maximum, o.grab, t.mono_ts, o.secs
+        t.path,
+        t.name,
+        t.abs_x.minimum,
+        t.abs_x.maximum,
+        t.abs_y.minimum,
+        t.abs_y.maximum,
+        o.grab,
+        t.mono_ts,
+        o.secs
     );
     d.fill(0xFF);
     d.refresh(0, 0, 0, 0, wfm_by_name("GC16").unwrap(), true, false)?;
@@ -665,7 +715,7 @@ fn cmd_touch(o: &Opts) -> Result<(), String> {
     while Instant::now() < end {
         for ev in t.poll(Duration::from_millis(200)).map_err(|e| e.to_string())? {
             if ev.phase != Phase::Down {
-                println!("{:?} raw=({},{})", ev.phase, ev.x, ev.y);
+                outln!("{:?} raw=({},{})", ev.phase, ev.x, ev.y);
                 continue;
             }
             let (mx, my) = map_touch(&t, &d, &ev);
@@ -678,10 +728,7 @@ fn cmd_touch(o: &Opts) -> Result<(), String> {
             } else {
                 "n/a".into()
             };
-            println!(
-                "Down raw=({},{}) view=({mx},{my}) refresh={:.1}ms touch→complete={lat}",
-                ev.x, ev.y, r.complete_ms
-            );
+            outln!("Down raw=({},{}) view=({mx},{my}) refresh={:.1}ms touch→complete={lat}", ev.x, ev.y, r.complete_ms);
         }
     }
     Ok(())
@@ -698,7 +745,7 @@ fn cmd_render(o: &Opts) -> Result<(), String> {
             let suffix = if k == 0 { String::new() } else { char::from(b'a' + (k % 26) as u8).to_string() };
             let out = format!("{dir}/{:03}{suffix}.png", i + 1);
             ui::write_png(g, &out)?;
-            println!("{out}  {}", t.report());
+            outln!("{out}  {}", t.report());
         }
     }
     Ok(())
@@ -744,7 +791,7 @@ pub(crate) fn warm(page: &book::Page, w: usize, h: usize, o: &Opts, gen: u64) {
         Ok(g) if g.len() <= 4 => {
             let mut slot = WARM.lock().unwrap_or_else(|e| e.into_inner());
             if WARM_GEN.load(Ordering::Acquire) == gen {
-                println!("warm {} ({:.0} ms)", page.name(), t.elapsed().as_secs_f64() * 1e3);
+                outln!("warm {} ({:.0} ms)", page.name(), t.elapsed().as_secs_f64() * 1e3);
                 *slot = Some((key, g));
             }
         }
@@ -975,7 +1022,7 @@ impl<'a> Reader<'a> {
         self.since_flash = if flash { 0 } else { self.since_flash.saturating_add(1) };
         self.prev_dark = dark;
         let part = if pages.len() > 1 { format!(".{}", p.1 + 1) } else { String::new() };
-        println!("page {}{part}/{} [{hit}] ready={ready_ms:.1}ms refresh={refresh_ms:.1}ms flash={flash} dark={dark}‰ total={:.1}ms rss={}KB",
+        outln!("page {}{part}/{} [{hit}] ready={ready_ms:.1}ms refresh={refresh_ms:.1}ms flash={flash} dark={dark}‰ total={:.1}ms rss={}KB",
             p.0 + 1, o.pages.len(), t0.elapsed().as_secs_f64() * 1000.0, rss_kb());
         self.heading = fwd;
         self.cache.retain(|&k, _| Self::in_window(p.0, k, fwd));
@@ -1030,7 +1077,7 @@ impl Bookmark {
     fn start(&self, o: &Opts) -> Pos {
         match self.position(o) {
             Some(pos) => {
-                println!("resuming at file {}/{}", pos.0 + 1, o.pages.len());
+                outln!("resuming at file {}/{}", pos.0 + 1, o.pages.len());
                 pos
             }
             None => (0, 0),
@@ -1146,7 +1193,7 @@ fn flip_loop(d: &mut Display, t: &mut TouchDevice, o: &Opts, bm: &Bookmark, ctx:
         let evs = t.poll(wait).map_err(|e| e.to_string())?;
         working = r.tick(cur.0, heading);
         if REDRAW.swap(false, Ordering::Relaxed) {
-            println!("redraw (SIGUSR1)");
+            outln!("redraw (SIGUSR1)");
             r.show(d, cur, heading, true)?;
         }
         for ev in evs {
@@ -1174,7 +1221,7 @@ fn flip_loop(d: &mut Display, t: &mut TouchDevice, o: &Opts, bm: &Bookmark, ctx:
                     let t1 = Instant::now();
                     let g = z.render(w, h, o);
                     let ms = r.present_zoom(d, &g, false)?;
-                    println!(
+                    outln!(
                         "zoom pan to {:.0},{:.0} ({:.0} ms + refresh {ms:.0} ms)",
                         z.cx,
                         z.cy,
@@ -1182,7 +1229,7 @@ fn flip_loop(d: &mut Display, t: &mut TouchDevice, o: &Opts, bm: &Bookmark, ctx:
                     );
                 } else {
                     zoom = None;
-                    println!("zoom off");
+                    outln!("zoom off");
                     r.show(d, cur, heading, true)?;
                 }
                 continue;
@@ -1199,7 +1246,7 @@ fn flip_loop(d: &mut Display, t: &mut TouchDevice, o: &Opts, bm: &Bookmark, ctx:
                     Ok(mut z) => {
                         let g = z.render(w, h, o);
                         let ms = r.present_zoom(d, &g, true)?;
-                        println!(
+                        outln!(
                             "zoom {}.{} at {:.0},{:.0} ({:.0} ms + refresh {ms:.0} ms)",
                             z.file + 1,
                             z.part + 1,
@@ -1209,13 +1256,13 @@ fn flip_loop(d: &mut Display, t: &mut TouchDevice, o: &Opts, bm: &Bookmark, ctx:
                         );
                         zoom = Some(z);
                     }
-                    Err(e) => println!("zoom: {e}"),
+                    Err(e) => outln!("zoom: {e}"),
                 }
                 continue;
             }
             let swipe = dx.abs() > (w / 8) as i64 && dx.abs() > 2 * dy.abs();
             if !swipe && my < h / 10 && mx > w * 3 / 10 && mx < w * 7 / 10 {
-                println!("quit");
+                outln!("quit");
                 return Ok(Outcome::Quit);
             }
             // The middle of the page (between the turn zones): the menu.
@@ -1291,7 +1338,7 @@ fn flip_loop(d: &mut Display, t: &mut TouchDevice, o: &Opts, bm: &Bookmark, ctx:
             };
             let Some(target) = target else {
                 if fwd && ctx.stop_at_end {
-                    println!("end");
+                    outln!("end");
                     return Ok(Outcome::End);
                 }
                 continue;
@@ -1318,7 +1365,7 @@ fn flip_loop(d: &mut Display, t: &mut TouchDevice, o: &Opts, bm: &Bookmark, ctx:
             }
         }
     }
-    println!("idle timeout ({}s)", idle.as_secs());
+    outln!("idle timeout ({}s)", idle.as_secs());
     Ok(Outcome::Idle)
 }
 
@@ -1351,7 +1398,7 @@ fn drop_stale_taps(t: &mut TouchDevice, down_at: &mut Option<(usize, usize, Dura
     let stale = t.poll(Duration::ZERO).map_err(|e| e.to_string())?;
     let taps = stale.iter().filter(|e| matches!(e.phase, Phase::Up)).count() + usize::from(down_at.take().is_some());
     if taps > 0 {
-        println!("slow page: {taps} taps made meanwhile dropped");
+        outln!("slow page: {taps} taps made meanwhile dropped");
     }
     Ok(())
 }
@@ -1360,7 +1407,7 @@ fn drop_stale_taps(t: &mut TouchDevice, down_at: &mut Option<(usize, usize, Dura
 /// no flash; the page covers it when it comes), so a slow image server does not look like a
 /// tap that did nothing.
 fn show_loading(d: &mut Display, fonts: &mut Option<ui::Fonts>, file: usize) {
-    println!("page {} loading", file + 1);
+    outln!("page {} loading", file + 1);
     if fonts.is_none() {
         *fonts = ui::Fonts::load().map_err(|e| elog!("menu: {e}")).ok();
     }
@@ -1382,7 +1429,7 @@ fn show_loading(d: &mut Display, fonts: &mut Option<ui::Fonts>, file: usize) {
 /// Page file `file` (0-based) could not be shown: say so on the screen (or at least in the log).
 fn show_failed(d: &mut Display, fonts: &mut Option<ui::Fonts>, file: usize, e: &str) -> Result<(), String> {
     elog!("file {}: {e}", file + 1);
-    println!("page {} failed", file + 1);
+    outln!("page {} failed", file + 1);
     let e = &explain(e.to_string());
     if fonts.is_none() {
         *fonts = ui::Fonts::load().map_err(|e| elog!("menu: {e}")).ok();
@@ -1423,7 +1470,7 @@ fn screen_awake() -> bool {
 /// it is not showing (a tap on the screensaver must not turn a page under it).
 fn accept_tap(last_input: &mut Instant) -> bool {
     if last_input.elapsed() > Duration::from_secs(60) && !screen_awake() {
-        println!("tap ignored: screen is asleep");
+        outln!("tap ignored: screen is asleep");
         return false;
     }
     *last_input = Instant::now();
@@ -1470,7 +1517,7 @@ fn cmd_sim(o: &Opts) -> Result<(), String> {
         turns += 1;
         misses += (!before.0) as usize;
     }
-    println!("sim: {turns} turns, {misses} not already cached, waited {waited:.0}ms (worst {worst:.0}ms), {:.1}s, peakRSS={}KB",
+    outln!("sim: {turns} turns, {misses} not already cached, waited {waited:.0}ms (worst {worst:.0}ms), {:.1}s, peakRSS={}KB",
         t0.elapsed().as_secs_f64(), rss_kb());
     Ok(())
 }
@@ -1478,6 +1525,27 @@ fn cmd_sim(o: &Opts) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stdout_errors_end_only_on_a_closed_pipe() {
+        use std::io::{Error, ErrorKind, Write};
+        struct Failing(ErrorKind);
+        impl Write for Failing {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(Error::from(self.0))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut buf = Vec::new();
+        assert!(out_to(&mut buf, format_args!("{} {}\n", "page", 3)));
+        assert_eq!(buf, b"page 3\n");
+        assert!(!out_to(&mut Failing(ErrorKind::BrokenPipe), format_args!("x\n")));
+        for k in [ErrorKind::StorageFull, ErrorKind::Other] {
+            assert!(out_to(&mut Failing(k), format_args!("x\n")), "{k:?} must not end kpw6");
+        }
+    }
 
     #[test]
     fn gamma_must_be_finite_and_in_range() {
