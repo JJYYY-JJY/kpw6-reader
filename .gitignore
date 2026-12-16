@@ -4,3 +4,4 @@
 /dist/out/
 /testdata/generated/
 /.claude/worktrees/
+__pycache__/
