@@ -1511,6 +1511,11 @@ pub(crate) mod tests {
                             j(
                                 serde_json::json!({ "code": 200, "message": "success", "data": { "pages": { "docs": docs, "total": 2, "limit": 40, "page": 1, "pages": 1 }, "ep": { "title": "D" } } }),
                             )
+                        } else if path.starts_with("comics/eeeeeeeeeeeeeeeeeeeeeeee/order/") {
+                            // A chapter the server lists with no pages at all.
+                            j(
+                                serde_json::json!({ "code": 200, "message": "success", "data": { "pages": { "docs": [], "total": 0, "limit": 40, "page": 1, "pages": 1 }, "ep": { "title": "E" } } }),
+                            )
                         } else if let Some(rest) = path.strip_prefix("comics/bbbbbbbbbbbbbbbbbbbbbbbb/order/") {
                             // 2 images a chapter; chapter 1's second one fails the first time.
                             let order: u64 = rest.split('/').next().unwrap().parse().unwrap();
@@ -1742,6 +1747,23 @@ pub(crate) mod tests {
         assert_eq!(hits.iter().filter(|h| *h == "b1p0.jpg").count(), 1, "the page that came is not asked for again");
         assert_eq!(complete_eps(&dir, id), [1, 2].into_iter().collect());
         assert!(is_kept(&dir, id));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_empty_chapter_is_an_error_and_never_complete() {
+        let f = fake();
+        let dir = std::env::temp_dir().join(format!("kpw6-empty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let token = Client::new(net_for(&f), None).unwrap().login("me@example.com", "pw").unwrap();
+        let c = Client::new(net_for(&f), Some(token)).unwrap();
+        let id = "eeeeeeeeeeeeeeeeeeeeeeee";
+        let e = chapter(Some(&c), &dir, id, 1).unwrap_err();
+        assert!(e.contains("没有图片"), "{e}");
+        // Nothing saved for it, so it is neither read offline nor counted as downloaded.
+        assert!(!dir.join("cache").join(id).join("1").join("pages.tsv").exists());
+        assert!(chapter(None, &dir, id, 1).is_err());
+        assert!(complete_eps(&dir, id).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

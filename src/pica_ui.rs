@@ -3414,6 +3414,9 @@ impl App {
             let _ = push_rect(d, &self.canvas, r, "DU", false);
             let (title, list) = pica_cli::chapter(self.api().ok(), &self.dir, id, order)
                 .map_err(|e| chapter_error(e, self.api.logged_in()))?;
+            if list.is_empty() {
+                return Err(format!("第 {order} 话没有图片"));
+            }
             pica_cli::touch_chapter(&self.dir, id, order);
             let mut o = self.o.clone();
             o.files = vec![format!("pica:{id}:{order}")];
