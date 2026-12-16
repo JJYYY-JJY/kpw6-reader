@@ -6,7 +6,6 @@
 //! old one, so a crash or power loss leaves either the old or the new state, never a torn file.
 
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// Books remembered (oldest dropped first).
@@ -49,14 +48,8 @@ impl Progress {
         let others =
             self.lines().into_iter().filter(|l| l.split('\t').next() != Some(&self.key) && l.split('\t').count() == 4);
         let body: Vec<String> = std::iter::once(mine).chain(others).take(MAX_BOOKS).collect();
-        let tmp = self.path.with_extension("tmp");
-        let write = || -> std::io::Result<()> {
-            let mut f = fs::File::create(&tmp)?;
-            f.write_all((body.join("\n") + "\n").as_bytes())?;
-            f.sync_all()?;
-            fs::rename(&tmp, &self.path)
-        };
-        write().map_err(|e| format!("{}: {e}", self.path.display()))
+        crate::atomic::write(&self.path, (body.join("\n") + "\n").as_bytes())
+            .map_err(|e| format!("{}: {e}", self.path.display()))
     }
 }
 
@@ -123,5 +116,28 @@ mod tests {
         assert_eq!(resolve(&(1, 1, "p2".into()), &names), Some((1, 1)));
         assert_eq!(resolve(&(0, 0, "p3".into()), &names), Some((2, 0)));
         assert_eq!(resolve(&(9, 0, "gone".into()), &names), None);
+    }
+
+    /// Two books saving at once (a background chapter and the one read): both saves work.
+    #[test]
+    fn saves_at_once_all_work() {
+        let d = std::env::temp_dir().join(format!("kpw6-progress-race-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let path = d.join("last-ep.txt");
+        let failed: usize = std::thread::scope(|s| {
+            let hs: Vec<_> = (0..8)
+                .map(|t| {
+                    let p = Progress::new(&path, &[format!("/b{t}")]);
+                    s.spawn(move || (0..30).filter(|&i| p.save(i, 0, "p").is_err()).count())
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap()).sum()
+        });
+        assert_eq!(failed, 0, "saves failed");
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(!text.is_empty() && text.lines().all(|l| l.split('\t').count() == 4), "{text:?}");
+        assert_eq!(fs::read_dir(&d).unwrap().count(), 1, "temporary files left behind");
+        fs::remove_dir_all(&d).unwrap();
     }
 }

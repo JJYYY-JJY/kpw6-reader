@@ -11,7 +11,7 @@
 //!                reads offline; `kpw6 flip` also opens these directories directly
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::io::{BufRead, IsTerminal, Write};
+use std::io::{BufRead, IsTerminal};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -191,16 +191,9 @@ pub(crate) fn data_dir() -> PathBuf {
     home.join(".local/share/kpw6/pica")
 }
 
-/// Replace a small state file whole (temp file, fsync, rename).
+/// Replace a small state file whole (see `atomic::write`).
 pub(crate) fn save(path: &Path, text: &str) -> Result<(), String> {
-    let err = |e: std::io::Error| format!("{}: {e}", path.display());
-    if let Some(d) = path.parent() {
-        std::fs::create_dir_all(d).map_err(err)?;
-    }
-    let tmp = path.with_extension("tmp");
-    let mut f = std::fs::File::create(&tmp).map_err(err)?;
-    f.write_all(text.as_bytes()).and_then(|_| f.sync_all()).map_err(err)?;
-    std::fs::rename(&tmp, path).map_err(err)
+    crate::atomic::write(path, text.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// The settings in net.conf alone: what a change is made to and saved from ($KPW6_PICA_API is
@@ -1764,6 +1757,28 @@ pub(crate) mod tests {
         assert!(!dir.join("cache").join(id).join("1").join("pages.tsv").exists());
         assert!(chapter(None, &dir, id, 1).is_err());
         assert!(complete_eps(&dir, id).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Several writers saving the same file at once (opening a chapter while it is prefetched and
+    /// downloaded): every save works, and the file ends up as one of them, whole.
+    #[test]
+    fn saves_of_one_file_at_once_all_work() {
+        let dir = std::env::temp_dir().join(format!("kpw6-save-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("cache").join("x").join("1").join("pages.tsv");
+        let texts: Vec<String> =
+            (0..8).map(|t| format!("title\tT{t}\n{}", "0001.jpg\thttp://a/1\n".repeat(50))).collect();
+        let failed: usize = std::thread::scope(|s| {
+            let hs: Vec<_> =
+                texts.iter().map(|t| s.spawn(|| (0..30).filter(|_| save(&path, t).is_err()).count())).collect();
+            hs.into_iter().map(|h| h.join().unwrap()).sum()
+        });
+        assert_eq!(failed, 0, "saves failed");
+        assert!(texts.contains(&std::fs::read_to_string(&path).unwrap()));
+        let left: Vec<_> =
+            std::fs::read_dir(path.parent().unwrap()).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(left, ["pages.tsv"], "temporary files left behind");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

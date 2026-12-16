@@ -86,7 +86,7 @@ pub fn set_book_dir(dir: &Path, key: &str, ltr: bool) -> Result<(), String> {
         .collect();
     lines.push(format!("{key}\t{}", if ltr { "ltr" } else { "rtl" }));
     let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
-    std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))
+    crate::atomic::write(&path, text.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 pub struct Settings {
@@ -120,15 +120,12 @@ impl Settings {
         ITEMS[i].choices[self.sel[i]].1
     }
 
-    /// Next choice of item `i`, saved at once (write to a temporary file, then rename).
+    /// Next choice of item `i`, saved at once (see `atomic::write`).
     pub fn cycle(&mut self, i: usize) -> Result<(), String> {
         self.sel[i] = (self.sel[i] + 1) % ITEMS[i].choices.len();
         let body: String =
             ITEMS.iter().zip(&self.sel).map(|(it, &j)| format!("{}={}\n", it.key, it.choices[j].0)).collect();
-        let tmp = self.path.with_extension("tmp");
-        std::fs::write(&tmp, body)
-            .and_then(|_| std::fs::rename(&tmp, &self.path))
-            .map_err(|e| format!("{}: {e}", self.path.display()))
+        crate::atomic::write(&self.path, body.as_bytes()).map_err(|e| format!("{}: {e}", self.path.display()))
     }
 
     pub fn apply(&self, o: &mut Opts) {

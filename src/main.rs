@@ -52,6 +52,7 @@ macro_rules! elog {
     }};
 }
 
+mod atomic;
 mod book;
 mod calib;
 mod hal;
