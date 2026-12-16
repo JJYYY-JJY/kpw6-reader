@@ -739,13 +739,7 @@ impl App {
             } else {
                 "name"
             },
-            blocked: std::fs::read_to_string(dir.join("blocked.txt"))
-                .unwrap_or_default()
-                .lines()
-                .map(str::trim)
-                .filter(|l| !l.is_empty())
-                .map(String::from)
-                .collect(),
+            blocked: word_lines(&dir.join("blocked.txt")).into_iter().collect(),
             book_dirs: settings::BookDirs::default(),
             api,
             covers: Covers::new(dir.join("cache").join("covers"), fetch.clone()),
@@ -1482,13 +1476,7 @@ impl App {
     }
 
     fn search_history(&self) -> Vec<String> {
-        std::fs::read_to_string(self.dir.join("search.txt"))
-            .unwrap_or_default()
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .map(String::from)
-            .collect()
+        word_lines(&self.dir.join("search.txt"))
     }
 
     /// Search for `kw` (remembered first, newest on top, 12 kept).
@@ -2224,9 +2212,10 @@ impl App {
         let at = crate::progress::Progress::new(Path::new(&self.state), &[format!("pica:{id}:{order}")])
             .load()
             .map(|s| s.0 + 1);
-        let pages = std::fs::read_to_string(self.dir.join("cache").join(id).join(order.to_string()).join("pages.tsv"))
-            .map(|t| t.lines().skip(1).filter(|l| l.contains('\t')).count())
-            .unwrap_or(0);
+        let pages =
+            crate::atomic::read_text(&self.dir.join("cache").join(id).join(order.to_string()).join("pages.tsv"))
+                .map(|t| t.lines().skip(1).filter(|l| l.contains('\t')).count())
+                .unwrap_or(0);
         match at {
             Some(p) if pages > 0 => format!("继续阅读 · 第 {order} 话 · {}/{pages} 页", p.min(pages)),
             Some(p) => format!("继续阅读 · 第 {order} 话 · 第 {p} 页"),
@@ -2344,7 +2333,7 @@ impl App {
 
     /// A list saved by `open_list`, and the header text that says it is (when it was saved).
     fn saved_list(path: &Path, title: &str) -> Option<(Listing, String)> {
-        let comics = comics_from_tsv(&std::fs::read_to_string(path).ok()?);
+        let comics = comics_from_tsv(&crate::atomic::read_text(path).ok()?);
         let when =
             std::fs::metadata(path).and_then(|m| m.modified()).ok().map(crate::menu::day_time).unwrap_or_default();
         outln!("list {title} offline ({} comics, saved {when})", comics.len());
@@ -2628,8 +2617,8 @@ impl App {
                 let _ = pica_cli::save(&path, &names.join("\n"));
                 Ok(names)
             }
-            Err(e) => match std::fs::read_to_string(&path) {
-                Ok(t) if !t.trim().is_empty() => Ok(t.lines().map(String::from).collect()),
+            Err(e) => match word_lines(&path) {
+                names if !names.is_empty() => Ok(names),
                 _ => Err(e),
             },
         }
@@ -2658,11 +2647,11 @@ impl App {
                 (comic, raw, eps, false)
             }
             Err(e) => {
-                let raw: serde_json::Value = std::fs::read_to_string(cdir.join("comic.json"))
+                let raw: serde_json::Value = crate::atomic::read_text(&cdir.join("comic.json"))
                     .ok()
                     .and_then(|t| serde_json::from_str(&t).ok())
                     .ok_or(e.clone())?;
-                let eps: Vec<Ep> = std::fs::read_to_string(cdir.join("eps.tsv"))
+                let eps: Vec<Ep> = crate::atomic::read_text(&cdir.join("eps.tsv"))
                     .unwrap_or_default()
                     .lines()
                     .filter_map(|l| {
@@ -3789,6 +3778,18 @@ fn comic_tsv(c: &Comic) -> String {
     )
 }
 
+/// The non-empty lines of a small list file (blocked categories, searches, categories), trimmed.
+/// A line with a damaged byte (a flash or FAT error) is left out; the others stay.
+fn word_lines(path: &Path) -> Vec<String> {
+    crate::atomic::read_text(path)
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.contains('\u{FFFD}'))
+        .map(String::from)
+        .collect()
+}
+
 /// The comics of `comic_tsv` lines (older files have only the first four or five fields).
 fn comics_from_tsv(text: &str) -> Vec<Comic> {
     text.lines()
@@ -4356,6 +4357,29 @@ mod tests {
         assert_eq!(a.news(), 2);
         a.add_recent(&comic(1), 10);
         assert_eq!(a.news(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A damaged byte in blocked.txt or search.txt costs that line only: the other blocked
+    /// categories stay hidden, the other searches stay, and the next save drops the bad line.
+    #[test]
+    fn a_damaged_line_in_blocked_or_searches_loses_only_itself() {
+        let dir = std::env::temp_dir().join(format!("kpw6-words-bad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("blocked.txt"),
+            "分类1\n分\u{7c7b}2\n".as_bytes().iter().chain(b"x\xff\n").copied().collect::<Vec<u8>>(),
+        )
+        .unwrap();
+        std::fs::write(dir.join("search.txt"), b"one\nt\xfeo\nthree\n").unwrap();
+        let mut a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
+        assert_eq!(a.blocked.iter().map(String::as_str).collect::<Vec<_>>(), ["分类1", "分类2"]);
+        assert_eq!(a.search_history(), ["one", "three"]);
+        a.no_covers = true;
+        a.stack.push(View::Cats { names: vec!["分类3".into()], screen: 0, block: true });
+        a.act(Act::Block("分类3".into())).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("blocked.txt")).unwrap(), "分类1\n分类2\n分类3\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
