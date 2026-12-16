@@ -723,7 +723,7 @@ impl App {
             None if Path::new("/mnt/us/kpw6").is_dir() => crate::DEFAULT_STATE.to_string(),
             None => dir.join("progress.txt").to_string_lossy().into_owned(),
         };
-        Ok(App {
+        let mut app = App {
             dir: dir.to_path_buf(),
             state,
             o,
@@ -771,7 +771,17 @@ impl App {
             cover_dirty: None,
             dl_at: Instant::now(),
             dl_rect: None,
-        })
+        };
+        // A net.conf the app cannot fully use (edited by hand): opened without those lines,
+        // and said on top of the first screen.
+        let bad = pica_cli::net_problems(dir);
+        if !bad.is_empty() {
+            app.stack.push(View::Message(format!(
+                "net.conf 里有用不了的设置，这次先跳过了：\n\n{}\n\n可以在 设置 里重新选，或在电脑上改 net.conf。",
+                bad.join("\n")
+            )));
+        }
+        Ok(app)
     }
 
     fn w(&self) -> usize {
@@ -1148,7 +1158,7 @@ impl App {
             y += rh;
         }
         // Network (net.conf): image quality, the line to the server.
-        let net = pica_cli::load_net(&self.dir).unwrap_or_default();
+        let net = pica_cli::load_net(&self.dir);
         for (i, (key, label, choices)) in pica_cli::NET_ITEMS.iter().enumerate() {
             let r = Rect::new(PAD, y, w - 2 * PAD, rh);
             let ty = r.y + (rh - self.line_h(T_BTN)) / 2 + 4;
@@ -2112,7 +2122,9 @@ impl App {
         let email = v.email.trim().to_string();
         let pass = std::mem::take(&mut v.pass);
         self.busy("正在登录…");
-        let got = pica_cli::load_net(&self.dir).and_then(|n| Ok(Client::new(n, None)?.login(&email, &pass)?));
+        let got = Client::new(pica_cli::load_net(&self.dir), None)
+            .and_then(|c| c.login(&email, &pass))
+            .map_err(|e| e.to_string());
         drop(pass);
         let token = match got {
             Ok(t) => t,
@@ -4123,6 +4135,24 @@ mod tests {
         a.resume_downloads();
         assert!(a.dl.is_none() && a.dl_queue.is_empty());
         assert!(!tsv.exists(), "stale downloads.tsv left behind");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_damaged_net_conf_still_opens_and_says_so() {
+        if Fonts::for_test().is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("kpw6-pica-net-bad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("net.conf"), "proxy=socks5://127.0.0.1:1080\nip=1\nquality=best\n").unwrap();
+        let a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
+        match a.stack.last() {
+            Some(View::Message(m)) => assert!(m.contains("net.conf") && m.contains("best"), "{m}"),
+            _ => panic!("not said"),
+        }
+        assert!(matches!(a.stack.first(), Some(View::Home)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

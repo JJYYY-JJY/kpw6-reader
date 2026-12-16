@@ -202,24 +202,55 @@ pub(crate) fn save(path: &Path, text: &str) -> Result<(), String> {
 
 /// The settings in net.conf alone: what a change is made to and saved from ($KPW6_PICA_API is
 /// for this run only and never goes into the file).
-fn load_net_file(dir: &Path) -> Result<Net, String> {
-    let mut net = Net::default();
-    if let Ok(text) = std::fs::read_to_string(dir.join("net.conf")) {
-        for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
-            let (k, v) = line.split_once('=').ok_or(format!("net.conf: 看不懂这一行：{line}"))?;
-            set_net(&mut net, k.trim(), v.trim())?;
-        }
+///
+/// A line that cannot be used (edited by hand on the Kindle's USB drive, say) is skipped, so
+/// the app still opens and downloaded comics still read; each one is logged.
+fn load_net_file(dir: &Path) -> Net {
+    let (net, bad) = read_net_file(dir);
+    for b in &bad {
+        elog!("{b}（跳过）");
     }
-    Ok(net)
+    net
+}
+
+/// net.conf's settings, and what in it could not be used (each skipped).
+fn read_net_file(dir: &Path) -> (Net, Vec<String>) {
+    let mut net = Net::default();
+    let mut bad = Vec::new();
+    match crate::atomic::read_text(&dir.join("net.conf")) {
+        Ok(text) => {
+            for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+                let r = line
+                    .split_once('=')
+                    .ok_or(format!("看不懂这一行：{line}"))
+                    .and_then(|(k, v)| set_net(&mut net, k.trim(), v.trim()));
+                if let Err(e) = r {
+                    bad.push(format!("net.conf: {e}"));
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => bad.push(format!("net.conf: {e}")),
+    }
+    if net.ip.is_some() && net.proxy.is_some() {
+        bad.push("net.conf: ip（分流）和 proxy 只能用一个，先不用 ip".into());
+        net.ip = None;
+    }
+    (net, bad)
+}
+
+/// What in net.conf cannot be used (and is skipped), for the app to say once.
+pub(crate) fn net_problems(dir: &Path) -> Vec<String> {
+    read_net_file(dir).1
 }
 
 /// The network settings in effect: net.conf, with $KPW6_PICA_API over its api.
-pub(crate) fn load_net(dir: &Path) -> Result<Net, String> {
-    let mut net = load_net_file(dir)?;
+pub(crate) fn load_net(dir: &Path) -> Net {
+    let mut net = load_net_file(dir);
     if let Some(api) = std::env::var_os("KPW6_PICA_API") {
         net.api = api.to_string_lossy().into_owned();
     }
-    Ok(net)
+    net
 }
 
 /// The network settings the settings screen cycles through: (key, [(value, shown)]).
@@ -245,7 +276,7 @@ pub(crate) fn net_value(net: &Net, key: &str) -> String {
 /// Network setting `key` set to the next of its choices, saved; returns the net.conf text.
 pub(crate) fn cycle_net(dir: &Path, key: &str) -> Result<Net, String> {
     let (_, _, choices) = NET_ITEMS.iter().find(|i| i.0 == key).ok_or("没有这个网络设置")?;
-    let mut n = load_net_file(dir)?;
+    let mut n = load_net_file(dir);
     if key == "ip" && n.proxy.is_some() {
         return Err("已经设置了代理（proxy），线路用不上；要改请在命令行：kpw6 pica net proxy=off".into());
     }
@@ -253,7 +284,7 @@ pub(crate) fn cycle_net(dir: &Path, key: &str) -> Result<Net, String> {
     let k = choices.iter().position(|c| c.0 == now).map_or(0, |k| (k + 1) % choices.len());
     set_net(&mut n, key, choices[k].0)?;
     save(&dir.join("net.conf"), &net_text(&n))?;
-    load_net(dir)
+    Ok(load_net(dir))
 }
 
 fn set_net(net: &mut Net, k: &str, v: &str) -> Result<(), String> {
@@ -270,6 +301,8 @@ fn set_net(net: &mut Net, k: &str, v: &str) -> Result<(), String> {
             net.proxy = if off {
                 None
             } else if ["http://", "https://", "socks5://", "socks4://", "socks4a://"].iter().any(|p| v.starts_with(p)) {
+                // One the HTTP client would turn down would stop every request, so not here.
+                ureq::Proxy::new(v).map_err(|e| format!("代理地址 {v} 用不了：{e}"))?;
                 Some(v.to_string())
             } else {
                 return Err(format!("proxy 要以 http:// 或 socks5:// 开头，不是 {v}"));
@@ -314,7 +347,7 @@ pub(crate) fn client(dir: &Path, need_login: bool) -> Result<Client, String> {
     if need_login && token.is_none() {
         return Err(Error::Auth("没有保存的令牌".into()).to_string());
     }
-    Ok(Client::new(load_net(dir)?, token)?)
+    Ok(Client::new(load_net(dir), token)?)
 }
 
 fn read_password() -> Result<String, String> {
@@ -364,7 +397,7 @@ fn login(dir: &Path, rest: &[String]) -> Result<(), String> {
         return Err("邮箱为空".into());
     }
     let password = read_password()?;
-    let c = Client::new(load_net(dir)?, None)?;
+    let c = Client::new(load_net(dir), None)?;
     let token = c.login(&email, &password)?;
     drop(password);
     save_token(dir, &token)?;
@@ -1320,7 +1353,7 @@ fn get(dir: &Path, rest: &[String]) -> Result<(), String> {
     } else {
         vec![parse_ep(which).ok_or("话号要是正整数、A-B 或 all")?]
     };
-    let net = load_net(dir)?;
+    let net = load_net(dir);
     let token = std::fs::read_to_string(dir.join("token")).ok().map(|t| t.trim().to_string());
     let fetch: Arc<dyn Fetch> = Arc::new(Images(Client::new(net, token)?));
     // Downloaded on purpose, like 下载全部: the reading-cache limit leaves it.
@@ -1371,7 +1404,7 @@ fn get(dir: &Path, rest: &[String]) -> Result<(), String> {
 
 fn net(dir: &Path, rest: &[String]) -> Result<(), String> {
     if !rest.is_empty() {
-        let mut n = load_net_file(dir)?;
+        let mut n = load_net_file(dir);
         for kv in rest {
             let (k, v) = kv.split_once('=').ok_or(format!("要写成 键=值，不是 {kv}"))?;
             set_net(&mut n, k, v)?;
@@ -1383,7 +1416,10 @@ fn net(dir: &Path, rest: &[String]) -> Result<(), String> {
         out!("已保存：\n{}", net_text(&n));
         return Ok(());
     }
-    out!("当前设置：\n{}", net_text(&load_net(dir)?));
+    for b in net_problems(dir) {
+        outln!("{b}（跳过）");
+    }
+    out!("当前设置：\n{}", net_text(&load_net(dir)));
     let c = client(dir, false)?;
     match c.probe() {
         Ok(m) => outln!("API：{m}"),
@@ -1921,6 +1957,34 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_damaged_net_conf_loses_only_its_bad_lines() {
+        let dir = std::env::temp_dir().join(format!("kpw6-net-bad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut text =
+            b"quality=low\nthis is not a setting\nquality=best\ncolour=red\nproxy=socks5://127.0.0.1:1080\nip=1\n"
+                .to_vec();
+        text.extend_from_slice(b"\xff\xfe=1\n");
+        std::fs::write(dir.join("net.conf"), &text).unwrap();
+        let n = load_net(&dir);
+        assert_eq!((n.quality.as_str(), n.proxy.as_deref(), n.ip), ("low", Some("socks5://127.0.0.1:1080"), None));
+        let bad = net_problems(&dir);
+        assert_eq!(bad.len(), 5, "{bad:?}");
+        assert!(bad.iter().all(|b| b.starts_with("net.conf: ")), "{bad:?}");
+        // Usable: requests can be made with what is left.
+        assert!(client(&dir, false).is_ok());
+        // A change from the settings screen saves what is usable, so the file is whole again.
+        cycle_net(&dir, "quality").unwrap();
+        assert!(net_problems(&dir).is_empty(), "{:?}", net_problems(&dir));
+        assert_eq!(load_net(&dir).proxy.as_deref(), Some("socks5://127.0.0.1:1080"));
+        // A proxy the HTTP client cannot use is turned down when it is set.
+        let mut n = Net::default();
+        assert!(set_net(&mut n, "proxy", "http://").is_err());
+        assert!(set_net(&mut n, "proxy", "socks5://127.0.0.1:1080").is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn reading_cache_limit_spares_downloads() {
         let dir = std::env::temp_dir().join(format!("kpw6-readcache-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1993,7 +2057,7 @@ pub(crate) mod tests {
         let dir = std::env::temp_dir().join(format!("kpw6-pica-net-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         save(&dir.join("net.conf"), &net_text(&n)).unwrap();
-        let back = load_net_file(&dir).unwrap();
+        let back = load_net_file(&dir);
         assert_eq!(
             (back.proxy, back.quality, back.ip, back.api.as_str()),
             (n.proxy.clone(), n.quality.clone(), None, pica::API)
@@ -2003,7 +2067,7 @@ pub(crate) mod tests {
         set_net(&mut n, "api", "http://127.0.0.1:8765").unwrap();
         save(&dir.join("net.conf"), &net_text(&n)).unwrap();
         cycle_net(&dir, "quality").unwrap();
-        let back = load_net_file(&dir).unwrap();
+        let back = load_net_file(&dir);
         assert_eq!((back.api.as_str(), back.quality.as_str()), ("http://127.0.0.1:8765/", "medium"));
         save(&dir.join("list.txt"), "aaaaaaaaaaaaaaaaaaaaaaaa\tA\nbbbbbbbbbbbbbbbbbbbbbbbb\tB\n").unwrap();
         assert_eq!(resolve_comic(&dir, "2").unwrap(), "bbbbbbbbbbbbbbbbbbbbbbbb");
