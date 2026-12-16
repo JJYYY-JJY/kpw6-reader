@@ -3144,6 +3144,8 @@ impl App {
                         std::thread::sleep(Duration::from_millis(100));
                     }
                 }
+                // The download stopped here was holding up the queue (even if the delete fails).
+                self.start_queued();
                 self.busy("正在删除…");
                 pica_cli::remove_cached(&self.dir, &id)?;
                 println!("deleted cache {id}");
@@ -4044,6 +4046,51 @@ mod tests {
                 assert!(apart, "{act:?} {r:?} overlaps {b:?} {q:?}");
             }
         }
+    }
+
+    /// Deleting the comic being downloaded moves the queue on: the next comic starts.
+    #[test]
+    fn deleting_the_running_download_starts_the_next_one() {
+        if Fonts::load().is_err() {
+            return;
+        }
+        let f = crate::pica_cli::tests::fake();
+        let dir = std::env::temp_dir().join(format!("kpw6-dl-delete-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("net.conf"), format!("api={}\n", f.api)).unwrap();
+        std::fs::write(dir.join("token"), "TOKEN123").unwrap();
+        let mut a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
+        a.no_covers = true;
+        let (running, queued) = ("aaaaaaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbbbbbbbbbb");
+        let cdir = dir.join("cache").join(running).join("1");
+        std::fs::create_dir_all(&cdir).unwrap();
+        std::fs::write(cdir.join("0001.jpg"), [0u8; 100]).unwrap();
+        a.dl = Some(pica_cli::Download {
+            id: running.into(),
+            orders: vec![1],
+            status: Arc::new(std::sync::Mutex::new(DlStatus { finished: true, ..Default::default() })),
+            stop: Default::default(),
+        });
+        a.dl_queue.push_back((queued.into(), vec![1]));
+        a.act(Act::Cached).unwrap();
+        let i = match a.stack.last() {
+            Some(View::List(l)) => l.items.iter().position(|c| c.id == running).unwrap(),
+            _ => panic!("not a list"),
+        };
+        a.act(Act::Delete(i)).unwrap();
+        a.act(Act::Delete(i)).unwrap();
+        a.update_download().unwrap();
+        assert_eq!(a.dl.as_ref().map(|d| d.id.as_str()), Some(queued), "the queued comic did not start");
+        assert!(a.dl_queue.is_empty());
+        // Let it end before the folder goes.
+        let dl = a.dl.take().unwrap();
+        dl.stop.store(true, Ordering::Relaxed);
+        let end = Instant::now() + Duration::from_secs(30);
+        while !dl.status().finished && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
