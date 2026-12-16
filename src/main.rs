@@ -29,7 +29,7 @@
 //! and archive pages are read in natural order (p2 before p10).
 //!
 //! Pipeline opts: --dither fs|bn|bayer|none  --filter auto|tent|box|cubic (auto: cubic when
-//!                enlarging over 1.15×, else tent)  --gamma G  --no-crop  --no-split
+//!                enlarging over 1.15×, else tent)  --gamma G (0.2..5)  --no-crop  --no-split
 //!                --no-strip (long strips are otherwise cut into screens at the screen's width)
 //!                --no-levels (keep a scan's gray paper/ink)  --sharpen A (default 0.5, 0 = off)
 //!                --luma (colour pages as plain luma, not contrast-keeping gray)
@@ -182,7 +182,13 @@ fn parse(args: &[String]) -> Result<Opts, String> {
                     v => return Err(format!("unknown filter {v}")),
                 }
             }
-            "--gamma" => o.gamma = val(&mut it, a)?.parse().map_err(|_| "bad --gamma")?,
+            "--gamma" => {
+                o.gamma = val(&mut it, a)?.parse().map_err(|_| "bad --gamma")?;
+                // contains() is false for NaN, so this also refuses nan and ±inf.
+                if !(0.2..=5.0).contains(&o.gamma) {
+                    return Err("--gamma must be 0.2..5".into());
+                }
+            }
             "--no-crop" => o.crop = false,
             "--no-levels" => o.levels = false,
             "--luma" => o.color = false,
@@ -1472,6 +1478,17 @@ fn cmd_sim(o: &Opts) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gamma_must_be_finite_and_in_range() {
+        let gamma = |v: &str| parse(&["--gamma".into(), v.into()]).map(|o| o.gamma);
+        for ok in ["0.2", "0.85", "1", "2.5", "5"] {
+            assert_eq!(gamma(ok), Ok(ok.parse().unwrap()), "{ok}");
+        }
+        for bad in ["nan", "NaN", "inf", "-inf", "-1", "0", "0.1", "5.5", "1e9", "x"] {
+            assert!(gamma(bad).is_err(), "{bad} was accepted");
+        }
+    }
 
     /// Mean of a gray image.
     fn mean(g: &Gray) -> f64 {
