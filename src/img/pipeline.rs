@@ -94,9 +94,9 @@ pub fn rotate_ccw(g: &Gray) -> Gray {
         for bx in (0..w).step_by(B) {
             for y in by..(by + B).min(h) {
                 let row = &g.px[y * w..(y + 1) * w];
-                for x in bx..(bx + B).min(w) {
+                for (x, &p) in (bx..).zip(&row[bx..(bx + B).min(w)]) {
                     // (x, y) goes to (y, w - 1 - x).
-                    out.px[(w - 1 - x) * h + y] = row[x];
+                    out.px[(w - 1 - x) * h + y] = p;
                 }
             }
         }
@@ -509,7 +509,7 @@ pub fn tone_lut(black: u8, white: u8, gamma: f32) -> [u8; 256] {
 /// tent downscale). Rows are blurred horizontally into a 3-row ring before they are overwritten.
 pub fn sharpen(img: &mut Gray, amount: f32) {
     let (w, h) = (img.w, img.h);
-    if !(amount > 0.0) || w < 3 || h < 3 {
+    if amount.is_nan() || amount <= 0.0 || w < 3 || h < 3 {
         return;
     }
     // In 1/16, so a·(v − blur) ≤ 64·255 stays inside i16 (8 Neon lanes).
@@ -852,7 +852,7 @@ mod reference {
         for y in 0..img.h {
             let row = img.row(y);
             let out = &mut mid[y * dw..(y + 1) * dw];
-            for x in 0..dw {
+            for (x, px) in out.iter_mut().enumerate() {
                 let s = tx.start[x] as usize;
                 let o = tx.off[x] as usize;
                 let n = tx.len[x] as usize;
@@ -860,7 +860,7 @@ mod reference {
                 for k in 0..n {
                     acc += row[s + k] as i32 * tx.w[o + k];
                 }
-                out[x] = ((acc + (1 << (WSHIFT - 7))) >> (WSHIFT - 6)).clamp(0, 255 << 6) as u16;
+                *px = ((acc + (1 << (WSHIFT - 7))) >> (WSHIFT - 6)).clamp(0, 255 << 6) as u16;
             }
         }
         // Vertical pass, row-oriented so the inner loop runs over contiguous memory (vectorizable).
@@ -1169,8 +1169,8 @@ mod tests {
             h[(232 + d) as usize] += 2000 * wgt;
             h[(40 + d) as usize] += 300 * wgt;
         }
-        for v in 60..200 {
-            h[v] += 600;
+        for v in &mut h[60..200] {
+            *v += 600;
         }
         let (b, w) = auto_levels(&h, false);
         assert!(b == 32 && (222..=228).contains(&w), "{b} {w}");
@@ -1182,9 +1182,7 @@ mod tests {
         assert_eq!(auto_levels(&h, false), (0, 255));
         // No paper peak (a colour page of mid tones): white stays.
         let mut h = [0u32; 256];
-        for v in 60..200 {
-            h[v] = 1000;
-        }
+        h[60..200].fill(1000);
         assert_eq!(auto_levels(&h, false).1, 255);
         // The fast stretch agrees with the LUT within one level.
         for (b, w) in [(0u8, 250u8), (32, 225), (20, 160), (0, 128)] {

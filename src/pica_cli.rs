@@ -226,7 +226,9 @@ pub(crate) fn load_net(dir: &Path) -> Result<Net, String> {
 }
 
 /// The network settings the settings screen cycles through: (key, [(value, shown)]).
-pub(crate) const NET_ITEMS: [(&str, &str, &[(&str, &str)]); 2] = [
+/// (key, label, [(value, shown)]) of one network setting.
+pub(crate) type NetItem = (&'static str, &'static str, &'static [(&'static str, &'static str)]);
+pub(crate) const NET_ITEMS: [NetItem; 2] = [
     ("quality", "图片质量", &[("original", "原图"), ("high", "高"), ("medium", "中"), ("low", "低（省流量、省空间）")]),
     ("ip", "线路", &[("off", "直连"), ("1", "分流 1"), ("2", "分流 2")]),
 ];
@@ -946,7 +948,7 @@ pub(crate) fn cached(dir: &Path) -> Vec<Cached> {
             })
         })
         .collect();
-    out.sort_by(|a, b| b.at.cmp(&a.at));
+    out.sort_by_key(|e| std::cmp::Reverse(e.at));
     out
 }
 

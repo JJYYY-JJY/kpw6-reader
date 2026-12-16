@@ -364,7 +364,7 @@ fn find_updates(c: &pica::Client, recent: &[Comic]) -> Result<Vec<Comic>, String
             (was > 0 && c.eps > was).then(|| (c.eps - was, c))
         })
         .collect();
-    up.sort_by(|a, b| b.0.cmp(&a.0));
+    up.sort_by_key(|u| std::cmp::Reverse(u.0));
     println!("updates: {} of {n} favourites", up.len());
     Ok(up.into_iter().map(|u| u.1).collect())
 }
@@ -396,7 +396,7 @@ fn local_dir_key(book: &Path) -> String {
 
 /// Start the next queued comic while no download runs (one that cannot start is skipped).
 /// Whether one was started.
-fn start_next(dir: &Path, dl: &mut Option<Download>, queue: &mut VecDeque<(String, Vec<u64>)>) -> bool {
+fn start_next(dir: &Path, dl: &mut Option<Download>, queue: &mut VecDeque<QueuedDownload>) -> bool {
     while dl.is_none() {
         let Some((id, todo)) = queue.pop_front() else { return false };
         match Download::start(dir, &id, todo.clone()) {
@@ -414,9 +414,13 @@ fn start_next(dir: &Path, dl: &mut Option<Download>, queue: &mut VecDeque<(Strin
 /// The downloads while the reader is open: the reader asks `busy` (on each tap, and at least
 /// every 30 s while it is true), which also starts the next queued comic when one is done, so
 /// a queue keeps going through a long read and the reader stays awake until it is through.
+/// A comic waiting to be downloaded: its id and the chapters wanted.
+type QueuedDownload = (String, Vec<u64>);
+
 struct ReaderDownloads {
     dir: PathBuf,
-    cell: RefCell<(Option<Download>, VecDeque<(String, Vec<u64>)>)>,
+    /// The running download, and the queue: (comic id, chapters).
+    cell: RefCell<(Option<Download>, VecDeque<QueuedDownload>)>,
     /// Those that ended meanwhile (App deals with them once the reader is closed).
     ended: RefCell<Vec<(String, pica_cli::DlStatus)>>,
 }
@@ -661,7 +665,7 @@ struct App {
     /// The whole-comic download running in the background, if any.
     dl: Option<Download>,
     /// Whole-comic downloads asked for while another ran: started in turn (id, chapters).
-    dl_queue: VecDeque<(String, Vec<u64>)>,
+    dl_queue: VecDeque<QueuedDownload>,
     dl_seen: Option<DlStatus>,
     /// An action tapped once that does something hard to undo on the second tap (退出 while
     /// downloading, 清空 最近阅读); any other tap in between takes it back.
@@ -780,6 +784,7 @@ impl App {
     }
 
     /// Wrapped text (paragraphs split at '\n'); returns the height used.
+    #[allow(clippy::too_many_arguments)] // position, style and limits of one text block
     fn para(&mut self, x: usize, y: usize, size: f32, color: u8, s: &str, max_w: usize, max_lines: usize) -> usize {
         let lines = self.wrap_para(size, s, max_w, max_lines);
         let lh = self.line_h(size);

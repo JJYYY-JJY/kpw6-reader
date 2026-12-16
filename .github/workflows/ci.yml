@@ -53,9 +53,8 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      # Warnings are reported but do not fail the job yet (the code has a few style lints);
-      # clippy errors (deny-by-default lints, e.g. likely bugs) do fail it.
-      - run: cargo clippy --locked --all-targets
+      # Any clippy warning fails the job.
+      - run: cargo clippy --locked --all-targets -- -D warnings
 
   kindle-build:
     name: kindle-build

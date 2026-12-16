@@ -82,9 +82,7 @@ impl Display {
                 fbink_close(fd);
                 Err(m)
             };
-            let mut cfg = FBInkConfig::default();
-            cfg.is_verbose = verbose;
-            cfg.is_quiet = !verbose;
+            let cfg = FBInkConfig { is_verbose: verbose, is_quiet: !verbose, ..Default::default() };
             let rv = fbink_init(fd, &cfg);
             if rv < 0 {
                 return fail(format!("fbink_init: {rv} ({})", os_err()));
@@ -203,6 +201,7 @@ impl Display {
     /// REAGL/REAGLD are always sent as FULL updates (they do not flash; FBInk: "REAGL should
     /// always be paired with FULL"). NB: in day mode the MTK kernel itself upgrades large
     /// (> 1/3 width × 1/4 height) PARTIAL DU/GL16/GC16 updates to REAGL.
+    #[allow(clippy::too_many_arguments)] // one argument per FBInk refresh parameter
     pub fn refresh(
         &self,
         x: usize,
@@ -221,11 +220,13 @@ impl Display {
         if w < 2 || h < 2 {
             return Err(format!("refresh rect {w}x{h} too small"));
         }
-        let mut cfg = FBInkConfig::default();
-        cfg.wfm_mode = wfm;
-        cfg.is_flashing = flash || wfm == WFM_REAGL || wfm == WFM_REAGLD;
-        cfg.is_quiet = true;
-        cfg.dithering_mode = if hw_dither { HWD_ORDERED } else { HWD_PASSTHROUGH };
+        let cfg = FBInkConfig {
+            wfm_mode: wfm,
+            is_flashing: flash || wfm == WFM_REAGL || wfm == WFM_REAGLD,
+            is_quiet: true,
+            dithering_mode: if hw_dither { HWD_ORDERED } else { HWD_PASSTHROUGH },
+            ..Default::default()
+        };
         let t0 = Instant::now();
         // SAFETY: plain FFI; fd is open for the lifetime of self.
         unsafe {

@@ -722,7 +722,9 @@ mod tests {
     fn books_say_which_way_they_read() {
         let d = tmpdir("direction");
         let container = br#"<container><rootfiles><rootfile full-path="c.opf"/></rootfiles></container>"#;
-        let cases: [(&str, Vec<(&str, &[u8], bool)>, Option<bool>); 7] = [
+        // (file name, [(entry, contents, stored)], right to left?)
+        type Case<'a> = (&'a str, Vec<(&'a str, &'a [u8], bool)>, Option<bool>);
+        let cases: [Case; 7] = [
             (
                 "rtl.epub",
                 vec![
