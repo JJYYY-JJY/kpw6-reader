@@ -1005,7 +1005,24 @@ fn cache_cmd(dir: &Path, rest: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-const WIFI_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
+/// How a whole-comic download sees the Kindle's Wi-Fi: whether it is down, how long to wait for
+/// it, how often to look (tests use their own).
+#[derive(Clone)]
+pub(crate) struct Wifi {
+    pub down: Arc<dyn Fn() -> bool + Send + Sync>,
+    pub wait: std::time::Duration,
+    pub poll: std::time::Duration,
+}
+
+impl Default for Wifi {
+    fn default() -> Self {
+        Wifi {
+            down: Arc::new(pica::wifi_down),
+            wait: std::time::Duration::from_secs(600),
+            poll: std::time::Duration::from_secs(2),
+        }
+    }
+}
 
 /// The downloads under way (the running one first, then the queue): "id TAB 1,2,3" a line,
 /// written as they change, so an exit or a crash in the middle goes on at the next start.
@@ -1055,20 +1072,20 @@ pub(crate) fn load_downloads(dir: &Path) -> Vec<(String, Vec<u64>)> {
     out
 }
 
-/// While the Kindle's Wi-Fi is down, wait (checking every 2 s) for it, or for `stop`. False:
-/// still down after WIFI_WAIT.
-fn wait_for_wifi(stop: &AtomicBool) -> bool {
+/// While the Kindle's Wi-Fi is down, wait (looking every `wifi.poll`) for it, or for `stop`.
+/// False: still down after `wifi.wait`.
+fn wait_for_wifi(stop: &AtomicBool, wifi: &Wifi) -> bool {
     let t0 = std::time::Instant::now();
     let mut said = false;
-    while pica::wifi_down() && !stop.load(Ordering::Relaxed) {
-        if t0.elapsed() >= WIFI_WAIT {
+    while (wifi.down)() && !stop.load(Ordering::Relaxed) {
+        if t0.elapsed() >= wifi.wait {
             return false;
         }
         if !said {
             outln!("download waiting for Wi-Fi");
             said = true;
         }
-        std::thread::sleep(std::time::Duration::from_secs(2));
+        std::thread::sleep(wifi.poll);
     }
     true
 }
@@ -1098,6 +1115,10 @@ pub(crate) struct Download {
 
 impl Download {
     pub fn start(dir: &Path, id: &str, orders: Vec<u64>) -> Result<Download, String> {
+        Download::start_with(dir, id, orders, Wifi::default())
+    }
+
+    pub fn start_with(dir: &Path, id: &str, orders: Vec<u64>, wifi: Wifi) -> Result<Download, String> {
         let c = client(dir, true)?;
         mark_kept(dir, id);
         let fetch: Arc<dyn Fetch> = Arc::new(Images(client(dir, true)?));
@@ -1132,8 +1153,8 @@ impl Download {
                     // Wi-Fi off (calls fail at once now, with no retries): wait for it to come
                     // back rather than failing every chapter left; off for 10 minutes: they fail
                     // and the download ends (a tap on 下载全部 goes on later).
-                    if !wait_for_wifi(&sp) {
-                        elog!("download {idc}: no Wi-Fi for {} s, stopping", WIFI_WAIT.as_secs());
+                    if !wait_for_wifi(&sp, &wifi) {
+                        elog!("download {idc}: no Wi-Fi for {} s, stopping", wifi.wait.as_secs());
                         // (On the second try they are counted already.)
                         let left = if again { 0 } else { todo.len() + 1 };
                         bump(&|s| s.eps_failed += left);
@@ -1152,7 +1173,7 @@ impl Download {
                         Err(e) => {
                             elog!("download {idc} chapter {order}: {e}");
                             // Wi-Fi went while asking: once more when it is back.
-                            if pica::wifi_down() && retried != Some(order) {
+                            if (wifi.down)() && retried != Some(order) {
                                 retried = Some(order);
                                 todo.push_front(order);
                                 continue;
@@ -1165,6 +1186,9 @@ impl Download {
                         }
                     };
                     let pages = remote_pages(&dir, &idc, order, &list, fetch.clone());
+                    // A chapter tried before (put back for Wi-Fi, or the end-of-download pass): the
+                    // pages that came then are counted already.
+                    let tried = again || retried == Some(order);
                     let (next, errs) = (AtomicUsize::new(0), AtomicUsize::new(0));
                     std::thread::scope(|s| {
                         for _ in 0..2 {
@@ -1176,9 +1200,7 @@ impl Download {
                                     return;
                                 };
                                 match r.ensure_cached() {
-                                    // (The second time round, the pages that came the first time
-                                    // are counted already.)
-                                    Ok(got) if !again || got.is_some() => bump(&|s| s.pages += 1),
+                                    Ok(got) if !tried || got.is_some() => bump(&|s| s.pages += 1),
                                     Ok(_) => {}
                                     Err(e) => {
                                         elog!("download: {e}");
@@ -1193,7 +1215,7 @@ impl Download {
                     }
                     let failed = errs.into_inner() > 0;
                     // Wi-Fi went during it: the missing pages once more when it is back.
-                    if failed && pica::wifi_down() && retried != Some(order) {
+                    if failed && (wifi.down)() && retried != Some(order) {
                         retried = Some(order);
                         todo.push_front(order);
                         continue;
@@ -1740,6 +1762,83 @@ pub(crate) mod tests {
         assert_eq!(hits.iter().filter(|h| *h == "b1p0.jpg").count(), 1, "the page that came is not asked for again");
         assert_eq!(complete_eps(&dir, id), [1, 2].into_iter().collect());
         assert!(is_kept(&dir, id));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A logged-in cache dir for comic bbbb… against the fake server.
+    fn dl_dir(f: &Fake, name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("kpw6-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("token"), "TOKEN123").unwrap();
+        std::fs::write(dir.join("net.conf"), format!("api = {}\n", f.api)).unwrap();
+        dir
+    }
+
+    /// Wi-Fi that is down on the probe calls (counted from 1) that `down` picks.
+    fn test_wifi(down: fn(usize) -> bool, wait_ms: u64) -> Wifi {
+        let n = AtomicUsize::new(0);
+        Wifi {
+            down: Arc::new(move || down(n.fetch_add(1, Ordering::SeqCst) + 1)),
+            wait: std::time::Duration::from_millis(wait_ms),
+            poll: std::time::Duration::from_millis(5),
+        }
+    }
+
+    fn finish(d: &Download, secs: u64) -> DlStatus {
+        let t0 = std::time::Instant::now();
+        while !d.status().finished {
+            assert!(t0.elapsed() < std::time::Duration::from_secs(secs), "download did not finish");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        d.status()
+    }
+
+    #[test]
+    fn a_wifi_drop_puts_the_chapter_back_and_counts_each_page_once() {
+        let f = fake();
+        let dir = dl_dir(&f, "wifi-drop");
+        let id = "bbbbbbbbbbbbbbbbbbbbbbbb";
+        // Chapter 1: up before it (call 1), its flaky page fails and Wi-Fi is down then (2),
+        // still down while it waits (3), back (4): it is tried again at once.
+        let d = Download::start_with(&dir, id, vec![1, 2], test_wifi(|n| n == 2 || n == 3, 60_000)).unwrap();
+        let st = finish(&d, 20);
+        assert_eq!((st.eps_done, st.eps_failed, st.eps_total, st.pages), (2, 0, 2, 4));
+        let hits = f.image_hits.lock().unwrap().clone();
+        assert_eq!(hits.iter().filter(|h| h.starts_with("flaky")).count(), 2, "{hits:?}");
+        assert_eq!(hits.iter().filter(|h| *h == "b1p0.jpg").count(), 1, "the page that came is not asked for again");
+        // Tried again as soon as Wi-Fi was back, not left for the end.
+        let last = |n: &str| hits.iter().rposition(|h| h == n).unwrap();
+        assert!(last("flaky-b1p1.jpg") < last("b2p0.jpg"), "{hits:?}");
+        assert_eq!(complete_eps(&dir, id), [1, 2].into_iter().collect());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn no_wifi_for_the_whole_wait_fails_the_rest_and_fetches_nothing() {
+        let f = fake();
+        let dir = dl_dir(&f, "wifi-gone");
+        let id = "bbbbbbbbbbbbbbbbbbbbbbbb";
+        let d = Download::start_with(&dir, id, vec![1, 2, 3], test_wifi(|_| true, 50)).unwrap();
+        let st = finish(&d, 20);
+        assert_eq!((st.eps_done, st.eps_failed, st.eps_total, st.pages, st.low_space), (0, 3, 3, 0, false));
+        assert!(f.image_hits.lock().unwrap().is_empty());
+        assert!(complete_eps(&dir, id).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_stop_while_waiting_for_wifi_ends_it_with_nothing_failed() {
+        let f = fake();
+        let dir = dl_dir(&f, "wifi-stop");
+        let id = "bbbbbbbbbbbbbbbbbbbbbbbb";
+        let d = Download::start_with(&dir, id, vec![1, 2], test_wifi(|_| true, 60_000)).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(!d.status().finished, "it waits for Wi-Fi");
+        d.stop.store(true, Ordering::Relaxed);
+        let st = finish(&d, 5);
+        assert_eq!((st.eps_done, st.eps_failed, st.pages), (0, 0, 0));
+        assert!(f.image_hits.lock().unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
