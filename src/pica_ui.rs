@@ -2238,7 +2238,7 @@ impl App {
     /// through (50 pages of 我的收藏), because 追更 and the lists' 更新 N 话 go by the chapter counts
     /// kept there: reading 100 other comics must not make a favourite read long ago drop off 追更.
     const RECENT_SHOWN: usize = 100;
-    const RECENT_KEPT: usize = 1000;
+    const RECENT_KEPT: usize = pica_cli::COMICS_KEPT;
 
     fn add_recent(&self, c: &Comic, eps: usize) {
         let mut text = comic_tsv(&Comic { eps: eps as u64, ..c.clone() });
