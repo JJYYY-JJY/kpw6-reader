@@ -648,6 +648,8 @@ struct App {
     punched: Option<bool>,
     /// Categories whose comics the lists leave out (屏蔽分类, blocked.txt).
     blocked: BTreeSet<String>,
+    /// Page directions picked while reading (see settings::BookDirs).
+    book_dirs: settings::BookDirs,
     /// How the local shelf is ordered: "name" or "recent" (shelf-sort.txt).
     shelf_sort: &'static str,
     profile_rx: Option<mpsc::Receiver<(String, Option<bool>)>>,
@@ -734,6 +736,7 @@ impl App {
                 .filter(|l| !l.is_empty())
                 .map(String::from)
                 .collect(),
+            book_dirs: settings::BookDirs::default(),
             api,
             covers: Covers::new(dir.join("cache").join("covers"), fetch.clone()),
             fetch,
@@ -2538,7 +2541,7 @@ impl App {
             o.from_start = from_start;
             // Its folder's direction when one was picked, else what the book says it is.
             let key = local_dir_key(&b.path);
-            if let Some(ltr) = settings::book_dir(&self.dir, &key).or_else(|| book::direction(&b.path)) {
+            if let Some(ltr) = self.book_dirs.get(&self.dir, &key).or_else(|| book::direction(&b.path)) {
                 o.ltr = ltr;
             }
             // The next book's first page made ahead, so reading on into it needs no decoding;
@@ -2572,7 +2575,7 @@ impl App {
             match out? {
                 // The other way round, for this folder; the same book again where it was.
                 Outcome::Direction => {
-                    settings::set_book_dir(&self.dir, &key, !o.ltr)?;
+                    self.book_dirs.set(&self.dir, &key, !o.ltr);
                     outln!("direction {} for {key}", if o.ltr { "rtl" } else { "ltr" });
                     gen = crate::warm_reset();
                     from_start = false;
@@ -3429,7 +3432,7 @@ impl App {
             o.pages = pica_cli::remote_pages(&self.dir, id, order, &list, self.fetch.clone());
             o.from_start = from_start;
             let key = format!("pica:{id}");
-            if let Some(ltr) = settings::book_dir(&self.dir, &key) {
+            if let Some(ltr) = self.book_dirs.get(&self.dir, &key) {
                 o.ltr = ltr;
             }
             let bm = crate::Bookmark::new(&o, Some(self.state.as_str()));
@@ -3475,7 +3478,7 @@ impl App {
                 Outcome::Idle => return Ok(Flow::Exit),
                 // The other way round, for this comic; the same chapter again where it was.
                 Outcome::Direction => {
-                    settings::set_book_dir(&self.dir, &key, !o.ltr)?;
+                    self.book_dirs.set(&self.dir, &key, !o.ltr);
                     outln!("direction {} for {key}", if o.ltr { "rtl" } else { "ltr" });
                     gen = crate::warm_reset();
                     from_start = false;
