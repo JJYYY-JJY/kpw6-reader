@@ -584,7 +584,9 @@ fn page_file_ok(f: &str) -> bool {
 /// One page line of a pages.tsv: (file name, URL), if both look like what `chapter` writes.
 fn page_entry(line: &str) -> Option<(String, String)> {
     let (f, u) = line.split_once('\t')?;
-    let url_ok = (u.starts_with("https://") || u.starts_with("http://")) && !u.chars().any(char::is_control);
+    // A damaged byte (read as U+FFFD) makes the line unusable: the list is fetched again.
+    let url_ok = (u.starts_with("https://") || u.starts_with("http://"))
+        && !u.chars().any(|c| c.is_control() || c == '\u{FFFD}');
     (page_file_ok(f) && url_ok).then(|| (f.to_string(), u.to_string()))
 }
 
@@ -598,7 +600,8 @@ pub(crate) fn chapter(
 ) -> Result<(String, Vec<(String, String)>), String> {
     let cdir = dir.join("cache").join(id).join(order.to_string());
     let manifest = cdir.join("pages.tsv");
-    if let Ok(text) = std::fs::read_to_string(&manifest) {
+    // Read lossily: a damaged byte in the title line must not cost a chapter that reads offline.
+    if let Ok(text) = crate::atomic::read_text(&manifest) {
         let mut lines = text.lines();
         let title = lines.next().and_then(|l| l.strip_prefix("title\t")).unwrap_or_default().to_string();
         // A list with any line that is not a page entry is not used (it is fetched again).
@@ -746,7 +749,7 @@ pub(crate) fn complete_eps(dir: &Path, id: &str) -> HashSet<u64> {
         .filter_map(|e| e.file_name().to_str().and_then(|n| n.parse::<u64>().ok()))
         .filter(|order| {
             let edir = cdir.join(order.to_string());
-            let Ok(text) = std::fs::read_to_string(edir.join("pages.tsv")) else { return false };
+            let Ok(text) = crate::atomic::read_text(&edir.join("pages.tsv")) else { return false };
             let Some(files) = text.lines().skip(1).map(page_entry).collect::<Option<Vec<_>>>() else { return false };
             !files.is_empty() && files.iter().all(|(f, _)| book::cached_whole(&edir.join(f)))
         })
@@ -970,7 +973,7 @@ pub(crate) fn cached(dir: &Path) -> Vec<Cached> {
         .filter_map(|e| {
             let id = e.file_name().to_str()?.to_string();
             let cdir = e.path();
-            let comic = std::fs::read_to_string(cdir.join("comic.json"))
+            let comic = crate::atomic::read_text(&cdir.join("comic.json"))
                 .ok()
                 .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
                 .map(|v| pica::comic_from(&v))
@@ -986,7 +989,7 @@ pub(crate) fn cached(dir: &Path) -> Vec<Cached> {
             if chapters.is_empty() && !cdir.join("comic.json").is_file() && !cdir.join("eps.tsv").is_file() {
                 return None;
             }
-            let listed = std::fs::read_to_string(cdir.join("eps.tsv")).map(|t| t.lines().count()).unwrap_or(0);
+            let listed = crate::atomic::read_text(&cdir.join("eps.tsv")).map(|t| t.lines().count()).unwrap_or(0);
             let mtime = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
             let at = chapters.iter().filter_map(|p| mtime(p)).chain(mtime(&cdir)).max()?;
             Some(Cached {
@@ -1959,6 +1962,28 @@ pub(crate) mod tests {
         assert!(!dir.join(DOWNLOADS).exists() && load_downloads(&dir).is_empty());
         save_downloads(&dir, "");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A damaged byte in a downloaded chapter's page list: in the title line it costs nothing (the
+    /// chapter still reads offline and counts as complete); in a URL the list is not trusted.
+    #[test]
+    fn a_damaged_byte_in_a_page_list() {
+        let dir = std::env::temp_dir().join(format!("kpw6-pages-bad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let id = "eeeeeeeeeeeeeeeeeeeeeeee";
+        let edir = dir.join("cache").join(id).join("1");
+        std::fs::create_dir_all(&edir).unwrap();
+        std::fs::write(edir.join("0001.jpg"), [0xff, 0xd8, 0xff, 0xe0, 0, 0, 0xff, 0xd9]).unwrap();
+        let mut raw = b"title\t\xe7\xac\xac1\xff\n".to_vec();
+        raw.extend_from_slice(b"0001.jpg\thttp://a/static/1.jpg\n");
+        std::fs::write(edir.join("pages.tsv"), &raw).unwrap();
+        let (title, pages) = chapter(None, &dir, id, 1).unwrap();
+        assert_eq!((title.as_str(), pages.len()), ("第1\u{FFFD}", 1));
+        assert!(complete_eps(&dir, id).contains(&1));
+        std::fs::write(edir.join("pages.tsv"), b"title\tT\n0001.jpg\thttp://a/st\xffatic/1.jpg\n").unwrap();
+        assert!(chapter(None, &dir, id, 1).is_err());
+        assert!(!complete_eps(&dir, id).contains(&1));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The chapter last read of a comic read long ago, then 300 others: still known (for
