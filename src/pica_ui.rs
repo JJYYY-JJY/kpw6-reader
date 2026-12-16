@@ -2170,7 +2170,7 @@ impl App {
 
     /// Recently read comics, newest first (id, title, author, cover URL per line).
     fn recent(&self) -> Vec<Comic> {
-        comics_from_tsv(&std::fs::read_to_string(self.recent_path()).unwrap_or_default())
+        comics_from_tsv(&crate::atomic::read_text(&self.recent_path()).unwrap_or_default())
     }
 
     /// The book of the local shelf read last, when it was read after any comic (and is still

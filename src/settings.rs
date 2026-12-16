@@ -63,7 +63,7 @@ pub fn choices(key: &str) -> &'static [(&'static str, &'static str)] {
 /// The page direction picked for one comic or folder (book-dirs.tsv, "key TAB ltr|rtl"), over
 /// the 翻页 setting: Some(true) left to right.
 pub fn book_dir(dir: &Path, key: &str) -> Option<bool> {
-    let text = std::fs::read_to_string(dir.join("book-dirs.tsv")).ok()?;
+    let text = crate::atomic::read_text(&dir.join("book-dirs.tsv")).ok()?;
     let v = text
         .lines()
         .rev()
@@ -78,7 +78,7 @@ pub fn book_dir(dir: &Path, key: &str) -> Option<bool> {
 pub fn set_book_dir(dir: &Path, key: &str, ltr: bool) -> Result<(), String> {
     let key = key.replace(['\t', '\n'], " ");
     let path = dir.join("book-dirs.tsv");
-    let mut lines: Vec<String> = std::fs::read_to_string(&path)
+    let mut lines: Vec<String> = crate::atomic::read_text(&path)
         .unwrap_or_default()
         .lines()
         .filter(|l| l.split_once('\t').is_none_or(|(k, _)| k != key))
@@ -100,7 +100,7 @@ impl Settings {
     pub fn load(dir: &Path) -> Self {
         let path = dir.join("settings.txt");
         let mut sel = vec![0; ITEMS.len()];
-        for line in std::fs::read_to_string(&path).unwrap_or_default().lines() {
+        for line in crate::atomic::read_text(&path).unwrap_or_default().lines() {
             let Some((k, v)) = line.split_once('=') else { continue };
             if let Some(i) = ITEMS.iter().position(|it| it.key == k.trim()) {
                 if let Some(j) = ITEMS[i].choices.iter().position(|c| c.0 == v.trim()) {
@@ -170,6 +170,28 @@ mod tests {
             (Some(false), Some(false), None)
         );
         assert_eq!(std::fs::read_to_string(dir.join("book-dirs.tsv")).unwrap().lines().count(), 2, "one line per key");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_damaged_line_loses_only_itself() {
+        let dir = std::env::temp_dir().join(format!("kpw6-settings-bad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        set_book_dir(&dir, "pica:a", true).unwrap();
+        let mut raw = std::fs::read(dir.join("book-dirs.tsv")).unwrap();
+        raw.extend_from_slice(b"pica:\xff\tltr\n");
+        std::fs::write(dir.join("book-dirs.tsv"), raw).unwrap();
+        set_book_dir(&dir, "pica:b", false).unwrap();
+        assert_eq!((book_dir(&dir, "pica:a"), book_dir(&dir, "pica:b")), (Some(true), Some(false)));
+
+        let mut s = Settings::load(&dir);
+        let last = ITEMS.len() - 1;
+        s.cycle(last).unwrap();
+        let mut raw = std::fs::read(dir.join("settings.txt")).unwrap();
+        raw.splice(0..0, b"\xff\xfe=1\n".iter().copied());
+        std::fs::write(dir.join("settings.txt"), raw).unwrap();
+        assert_eq!(Settings::load(&dir).sel[last], 1, "the other settings still load");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

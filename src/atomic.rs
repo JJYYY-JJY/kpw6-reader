@@ -11,6 +11,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// Makes every temporary name in this process its own.
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// A state file as text. A byte that is not UTF-8 (a flash or FAT error, a bad copy) becomes
+/// U+FFFD instead of failing the whole read, so it costs the line it is in, which the parsers
+/// skip, and not every line at the next save.
+pub fn read_text(path: &Path) -> std::io::Result<String> {
+    let raw = fs::read(path)?;
+    Ok(String::from_utf8(raw).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
+}
+
 /// Replace `path` with `data` (its directory is made if missing).
 ///
 /// The temporary file is `.NAME.N.PID.tmp`: the process id comes last, which is what
