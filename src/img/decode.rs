@@ -26,8 +26,15 @@ pub enum WebpDecoder {
 
 const MAX_DIM: usize = 16384;
 /// ~40 Mpx: a 40 MB Luma buffer plus crop/resample copies stays well inside the ~370 MB that is
-/// free on a 1 GB, swapless PW6 with the framework still running.
+/// free on a 1 GB, swapless PW6 with the framework still running. That is one byte a pixel;
+/// colour routes hold more and are capped by `MAX_BYTES` as well.
 const MAX_PIXELS: u64 = 40 << 20;
+/// Cap on what one decode holds at once on a colour route (PNG, libwebp's RGB(A), image-webp):
+/// the full-size RGB(A) buffer at 3–4 bytes a pixel, the decoder's own frame and animation
+/// canvas where it keeps them, and the gray result. Up to three decodes run together (two
+/// prefetches, main.rs `MAX_JOBS`, and the page on screen), and 3 × 100 MB still fits in the
+/// ~370 MB free. A 1800×2560 page needs about 18–60 MB, depending on the route.
+const MAX_BYTES: u64 = 100 << 20;
 /// Cap on libjpeg's whole-image buffers. Only progressive (and multi-scan) files need one: every
 /// coefficient of every component at 2 bytes, e.g. 72 MB for a 24 Mpx 4:2:0 page. Larger files
 /// fail with an error instead of pushing the swapless Kindle into the OOM killer.
@@ -42,6 +49,18 @@ fn check_size(kind: &str, w: u64, h: u64) -> Result<(), String> {
     }
     if w == 0 || h == 0 || w * h > MAX_PIXELS {
         return Err(format!("{kind}: {w}x{h} is empty or larger than {} Mpx", MAX_PIXELS >> 20));
+    }
+    Ok(())
+}
+
+/// `bytes`: what decoding a `w`x`h` image this way holds at its peak (see `MAX_BYTES`).
+fn check_bytes(kind: &str, w: usize, h: usize, bytes: u64) -> Result<(), String> {
+    if bytes > MAX_BYTES {
+        return Err(format!(
+            "{kind}: {w}x{h} needs about {} MB to decode in colour, over the {} MB cap",
+            bytes.div_ceil(1 << 20),
+            MAX_BYTES >> 20
+        ));
     }
     Ok(())
 }
@@ -404,6 +423,9 @@ fn decode_webp_libwebp(data: &[u8], chroma: Option<&mut Vec<u8>>) -> Result<Fast
     } else {
         let alpha = vp8x_alpha_flag(data).unwrap_or(info.has_alpha);
         let bpp = if alpha { 4 } else { 3 };
+        // RGB(A), the gray result, and the chroma at a quarter size, two bytes each.
+        let n = (info.w * info.h) as u64;
+        check_bytes("webp", info.w, info.h, n * bpp as u64 + n + if chroma.is_some() { n / 2 } else { 0 })?;
         webp::decode_rgb(data, &info, alpha).map(|rgb| {
             if let Some(c) = chroma {
                 *c = rgb_chroma(&rgb, info.w * bpp, info.w, info.h, bpp);
@@ -513,7 +535,12 @@ fn decode_png(data: &[u8], color: bool) -> Result<(Gray, Vec<u8>), String> {
     let mut r = dec.read_info().map_err(|e| format!("png: {e}"))?;
     let (w, h) = (r.info().width as usize, r.info().height as usize);
     check_size("png", w as u64, h as u64)?;
-    let mut buf = vec![0u8; r.output_buffer_size().ok_or("png: too large")?];
+    let size = r.output_buffer_size().ok_or("png: too large")?;
+    // The 8-bit rows, the gray result, and for colour the chroma (see `rgb_chroma`). A gray PNG
+    // stays within the pixel cap's budget; RGB(A) holds up to four times as much.
+    let n = (w * h) as u64;
+    check_bytes("png", w, h, size as u64 + n + if color { n / 2 } else { 0 })?;
+    let mut buf = vec![0u8; size];
     let fi = r.next_frame(&mut buf).map_err(|e| format!("png decode: {e}"))?;
     let bpp = match fi.color_type {
         png::ColorType::Grayscale => 1,
@@ -546,7 +573,12 @@ fn decode_webp_generic(data: &[u8]) -> Result<Gray, String> {
     let (w, h) = dec.dimensions();
     check_size("webp", w as u64, h as u64)?;
     let bpp = if dec.has_alpha() { 4 } else { 3 };
-    let mut rgb = vec![0u8; dec.output_buffer_size().ok_or("webp: too large")?];
+    let size = dec.output_buffer_size().ok_or("webp: too large")?;
+    // Our RGB(A) buffer and the gray result, plus image-webp's own frame (up to RGBA) and, for an
+    // animation, its RGBA canvas.
+    let n = w as u64 * h as u64;
+    check_bytes("webp", w as usize, h as usize, size as u64 + n + 4 * n + if dec.is_animated() { 4 * n } else { 0 })?;
+    let mut rgb = vec![0u8; size];
     dec.read_image(&mut rgb).map_err(|e| format!("webp decode: {e:?}"))?;
     Ok(Gray { w: w as usize, h: h as usize, px: rgb_to_gray(&rgb, bpp) })
 }
@@ -1306,6 +1338,40 @@ mod webp_tests {
         assert!(e.contains("larger than"), "{e}");
     }
 
+    /// A 1x1 lossless WebP whose VP8L header claims `w`x`h` (with alpha).
+    fn lossless_claiming(w: u32, h: u32) -> Vec<u8> {
+        let mut data = encode(&[0, 0, 0, 255], 1, 1, true, None);
+        let at = data.windows(4).position(|c| c == b"VP8L").unwrap() + 8;
+        assert_eq!(data[at], 0x2f);
+        // 14 bits width-1, 14 bits height-1, alpha bit, 3 version bits (0), little-endian.
+        let bits = (w - 1) | (h - 1) << 14 | 1 << 28;
+        data[at + 1..at + 5].copy_from_slice(&bits.to_le_bytes());
+        data
+    }
+
+    #[test]
+    fn colour_buffers_are_capped_in_bytes() {
+        // Under the pixel cap (28 Mpx), but several bytes per pixel in colour: refused before
+        // any image-sized buffer, by both decoders, still and animated.
+        for data in [lossless_claiming(6400, 4400), animated(6400, 4400)] {
+            for dec in [WebpDecoder::Libwebp, WebpDecoder::ImageWebp] {
+                let e = decode_gray_with(&data, dec, true).err().unwrap_or_default();
+                assert!(e.contains("MB cap"), "{dec:?}: {e}");
+            }
+        }
+        // A page of ordinary size still decodes on every route.
+        let data = animated(1800, 2560);
+        for dec in [WebpDecoder::Libwebp, WebpDecoder::ImageWebp] {
+            let g = decode_gray_with(&data, dec, true).unwrap();
+            assert_eq!((g.w, g.h), (1800, 2560), "{dec:?}");
+        }
+        let px = synth(1800, 2560, true, 3);
+        let data = encode(&px, 1800, 2560, true, None);
+        for dec in [WebpDecoder::Libwebp, WebpDecoder::ImageWebp] {
+            assert!(decode_gray_with(&data, dec, true).is_ok(), "{dec:?}");
+        }
+    }
+
     #[test]
     fn y_to_gray_matches_reference_formula() {
         for y in 0..=255u8 {
@@ -1350,5 +1416,42 @@ mod png_tests {
             let _ = decode_gray(&d[..cut]);
         }
         assert!(decode_gray(&d[..30]).is_err());
+    }
+
+    /// `data` with its IHDR claiming `w`x`h` (CRC fixed up; the pixel data stays as it was).
+    fn claiming(mut data: Vec<u8>, w: u32, h: u32) -> Vec<u8> {
+        assert_eq!(&data[12..16], b"IHDR");
+        data[16..20].copy_from_slice(&w.to_be_bytes());
+        data[20..24].copy_from_slice(&h.to_be_bytes());
+        let mut crc = !0u32;
+        for &b in &data[12..29] {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 { 0xEDB8_8320 ^ (crc >> 1) } else { crc >> 1 };
+            }
+        }
+        data[29..33].copy_from_slice(&(!crc).to_be_bytes());
+        data
+    }
+
+    #[test]
+    fn colour_buffers_are_capped_in_bytes() {
+        use png::{BitDepth::*, ColorType::*};
+        // 28 Mpx is under the pixel cap, but RGBA is 4 bytes a pixel before it is gray: refused
+        // before the buffer is allocated. Gray at that size is still read (and here fails on the
+        // short data, not the cap).
+        let rgba = claiming(encode(&[0; 4], 1, 1, Rgba, Eight), 6400, 4400);
+        for color in [false, true] {
+            let e = decode_gray_with(&rgba, WebpDecoder::Libwebp, color).err().unwrap_or_default();
+            assert!(e.contains("MB cap"), "{e}");
+        }
+        let gray = claiming(encode(&[0], 1, 1, Grayscale, Eight), 6400, 4400);
+        let e = decode_gray(&gray).err().unwrap_or_default();
+        assert!(!e.contains("MB cap") && !e.is_empty(), "{e}");
+        // An ordinary colour page decodes.
+        let (w, h) = (1800, 2560);
+        let px: Vec<u8> = (0..w * h * 4).map(|i| (i * 7 % 251) as u8).collect();
+        let g = decode_gray_with(&encode(&px, w as u32, h as u32, Rgba, Eight), WebpDecoder::Libwebp, true).unwrap();
+        assert_eq!((g.w, g.h), (w, h));
     }
 }
