@@ -244,7 +244,10 @@ fn decode_jpeg_page(
     let mut chroma = if has_chroma { vec![128u8; cw * oh.div_ceil(2)] } else { vec![] };
     let finish = |px: Vec<u8>, chroma: Vec<u8>| (Gray { w: ow, h: oh, px }, chroma);
     let unit = dec.split_rows();
-    let split = (oh as f64 * SPLIT_TOP) as usize / unit.max(1) * unit;
+    // With chroma, the lower decoder also starts on an even row (the chroma plane is at half
+    // height); a 4:4:4 file decoded at an odd M/8 has an odd row unit.
+    let step = if has_chroma && unit % 2 == 1 { unit * 2 } else { unit };
+    let split = (oh as f64 * SPLIT_TOP) as usize / step.max(1) * step;
     if unit == 0 || hdr.arith != 0 || ow * oh < split_min || split == 0 || split >= oh {
         dec.decode_rows(&mut px, &mut chroma, 0, oh)?;
         return Ok(finish(px, chroma));
@@ -1014,6 +1017,38 @@ mod tests {
         evil.extend_from_slice(&[0xFF, 0xD9]);
         let e = err(decode_gray(&evil));
         assert!(e.contains("scans"), "{e}");
+    }
+
+    #[test]
+    fn many_scans_of_a_big_image_are_cut_off() {
+        // 480 repeats stay under the plain scan limit, but on a 16384x2560 frame each one walks
+        // ~655k blocks: over a second of work on the host (several on the Kindle) from 80 KB.
+        let data = with_size(fixture("proggray.jpg"), 16384, 2560);
+        let sos = (2..data.len() - 1).rev().find(|&i| data[i] == 0xFF && data[i + 1] == 0xDA).unwrap();
+        let eoi = data.len() - 2;
+        let mut evil = data[..eoi].to_vec();
+        for _ in 0..480 {
+            evil.extend_from_slice(&data[sos..eoi]);
+        }
+        evil.extend_from_slice(&[0xFF, 0xD9]);
+        let t = std::time::Instant::now();
+        let e = err(decode_gray(&evil));
+        assert!(e.contains("scans"), "{e}");
+        assert!(t.elapsed().as_millis() < 300, "{:?}", t.elapsed());
+        // A normal progressive file of the same size still decodes.
+        assert!(decode_gray(&data).is_ok());
+    }
+
+    #[test]
+    fn odd_row_units_split_on_even_rows_with_chroma() {
+        // 4:4:4 decoded at M/8 for odd M has an odd iMCU row height; the chroma plane is at half
+        // height, so the lower decoder must start on an even row.
+        let data = fixture("rgb444.jpg");
+        for m in [1, 3, 5, 7] {
+            let one = decode_jpeg_with(&data, |_, _| m, JPEG_MAX_MEMORY, usize::MAX, true).unwrap();
+            let two = decode_jpeg_with(&data, |_, _| m, JPEG_MAX_MEMORY, 0, true).unwrap();
+            assert!(one.px == two.px, "m={m}");
+        }
     }
 
     #[test]
