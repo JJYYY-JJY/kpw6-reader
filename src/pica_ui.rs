@@ -2635,7 +2635,7 @@ impl App {
                 if eps.is_empty() {
                     return Err(e);
                 }
-                (pica::comic_from(&raw), raw, eps, true)
+                (Comic { id: id.to_string(), ..pica::comic_from(&raw) }, raw, eps, true)
             }
         };
         let desc = raw.get("description").and_then(|d| d.as_str()).unwrap_or_default().trim().to_string();
@@ -3698,7 +3698,8 @@ fn comics_from_tsv(text: &str) -> Vec<Comic> {
         .filter_map(|l| {
             let f: Vec<&str> = l.split('\t').collect();
             let num = |i: usize| f.get(i).and_then(|n| n.parse().ok()).unwrap_or(0);
-            (f.len() >= 4 && f[0].len() == 24).then(|| Comic {
+            let id_ok = f[0].len() == 24 && f[0].bytes().all(|b| b.is_ascii_hexdigit());
+            (f.len() >= 4 && id_ok).then(|| Comic {
                 id: f[0].into(),
                 title: f[1].into(),
                 author: f[2].into(),
@@ -4477,6 +4478,11 @@ mod tests {
         assert_eq!(hide_blocked(&["全彩".to_string()].into(), &Source::Rank("H24"), &mut back), 3);
         let old = comics_from_tsv("aaaaaaaaaaaaaaaaaaaaaaaa\tT\tA\t\t3\n");
         assert!(old.len() == 1 && old[0].categories.is_empty());
+        // A saved line whose id is not 24 hex digits (it names a cover file) is dropped.
+        let odd = comics_from_tsv(
+            "/tmp/aaaaaaaaaaaaaaaaaaa\tT\tA\t\n../../../aaaaaaaaaaaaaaa\tT\tA\t\nzzzzzzzzzzzzzzzzzzzzzzzz\tT\tA\t\n",
+        );
+        assert!(odd.is_empty(), "{odd:?}");
         let lists = a.dir.join("cache").join("lists");
         std::fs::create_dir_all(&lists).unwrap();
         std::fs::write(lists.join("fav.tsv"), &saved).unwrap();
