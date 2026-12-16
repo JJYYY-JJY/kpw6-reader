@@ -303,13 +303,17 @@ fn epub_order(path: &Path, entries: &[Entry]) -> Option<Vec<String>> {
         }
         let Some(doc) = read(href) else { continue };
         let dir = parent_of(href);
-        let refs = tags(&doc, "img").into_iter().filter_map(|t| attr(t, "src"));
-        let refs = refs
-            .chain(tags(&doc, "image").into_iter().filter_map(|t| attr(t, "xlink:href").or_else(|| attr(t, "href"))));
-        // In document order (an <img> and an SVG <image> could both be there).
-        let mut found: Vec<(usize, String)> =
-            refs.map(|r| (doc.find(r.as_str()).unwrap_or(usize::MAX), join_href(&dir, &r))).collect();
-        found.sort();
+        let refs = tags_at(&doc, "img").into_iter().filter_map(|(at, t)| Some((at, attr(t, "src")?)));
+        let refs = refs.chain(
+            tags_at(&doc, "image")
+                .into_iter()
+                .filter_map(|(at, t)| Some((at, attr(t, "xlink:href").or_else(|| attr(t, "href"))?))),
+        );
+        // In document order, by where each tag starts (an <img> and an SVG <image> could both be
+        // there), not by where its address is first written: that may be in a title or an alt
+        // first, and an escaped `&amp;` is never found as written.
+        let mut found: Vec<(usize, String)> = refs.map(|(at, r)| (at, join_href(&dir, &r))).collect();
+        found.sort_by_key(|f| f.0);
         out.extend(found.into_iter().map(|f| f.1).filter(|n| is_image(n)));
     }
     let mut seen = std::collections::HashSet::new();
@@ -319,6 +323,11 @@ fn epub_order(path: &Path, entries: &[Entry]) -> Option<Vec<String>> {
 
 /// The inside of every `<name ...>` tag (its attributes), in document order.
 fn tags<'a>(xml: &'a str, name: &str) -> Vec<&'a str> {
+    tags_at(xml, name).into_iter().map(|t| t.1).collect()
+}
+
+/// As [`tags`], with the byte offset where each tag starts.
+fn tags_at<'a>(xml: &'a str, name: &str) -> Vec<(usize, &'a str)> {
     let open = format!("<{name}");
     let mut out = Vec::new();
     let mut at = 0;
@@ -330,7 +339,7 @@ fn tags<'a>(xml: &'a str, name: &str) -> Vec<&'a str> {
             continue;
         }
         let Some(e) = xml[s..].find('>') else { break };
-        out.push(&xml[s..s + e]);
+        out.push((s - open.len(), &xml[s..s + e]));
         at = s + e;
     }
     out
@@ -795,6 +804,34 @@ mod tests {
         assert_eq!(join_href("OEBPS/Text", "../Images/a%20b.jpg#f"), "OEBPS/Images/a b.jpg");
         assert_eq!(join_href("", "/x/./y.png"), "x/y.png");
         assert_eq!(attr(r#" id="a" xlink:href='q&amp;r' href="h""#, "href").as_deref(), Some("h"));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn epub_images_keep_the_order_of_their_tags() {
+        let d = tmpdir("epub-order");
+        let container = br#"<container><rootfiles><rootfile full-path="c.opf"/></rootfiles></container>"#;
+        let opf = br#"<package><manifest><item id="p" href="p.xhtml" media-type="application/xhtml+xml"/></manifest>
+            <spine><itemref idref="p"/></spine></package>"#;
+        // "two.jpg" is named in the title and an alt before its own tag; "a&b.jpg" is escaped in
+        // its src. The tags read a&b, one, two, three.
+        let page = br#"<html><head><title>two.jpg</title></head><body>
+            <img src="a&amp;b.jpg"/><img alt="two.jpg" src="one.jpg"/>
+            <svg><image xlink:href="two.jpg"/></svg><img src="three.jpg"/></body></html>"#;
+        let z = zip(&[
+            ("META-INF/container.xml", container, false),
+            ("c.opf", opf, false),
+            ("p.xhtml", page, false),
+            ("one.jpg", b"one", false),
+            ("two.jpg", b"two", false),
+            ("three.jpg", b"three", false),
+            ("a&b.jpg", b"ab", false),
+        ]);
+        let p = d.join("book.epub");
+        std::fs::write(&p, &z).unwrap();
+        let read: Vec<Vec<u8>> =
+            open(&[p.to_string_lossy().into_owned()]).unwrap().iter().map(|p| p.read().unwrap()).collect();
+        assert_eq!(read, [&b"ab"[..], b"one", b"two", b"three"]);
         std::fs::remove_dir_all(&d).unwrap();
     }
 
