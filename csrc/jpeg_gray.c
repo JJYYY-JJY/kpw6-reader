@@ -39,6 +39,11 @@
  * coefficient buffer, so a small hostile file can take minutes. libjpeg.txt recommends a limit;
  * real encoders emit about 10. */
 #define KJ_MAX_SCANS  500
+/* The work is scans x blocks, so a big frame also gets a budget in block-scans: 32M is about
+ * 0.15 s on the host and allows 16 scans of a 40 Mpx 4:4:4 page (2M blocks), and about 64 of a
+ * 10 Mpx one; encoders write about 10. 480 scans of a 16384x2560 gray frame (655k blocks) took
+ * 1.2 s. */
+#define KJ_MAX_SCAN_BLOCKS  (32u << 20)
 
 enum kj_mode {
   KJ_DIRECT,   /* one 8-bit gray component: rows go straight into the caller's buffer */
@@ -107,8 +112,20 @@ static void kj_progress(j_common_ptr cinfo)
   j_decompress_ptr d = (j_decompress_ptr)cinfo;
   kj_error_mgr *err = (kj_error_mgr *)cinfo->err;
 
+  unsigned long long blocks = 0;
+  int ci;
+
   if (d->input_scan_number > KJ_MAX_SCANS) {
     snprintf(err->msg, sizeof(err->msg), "more than %d scans", KJ_MAX_SCANS);
+    longjmp(err->jump, 1);
+  }
+  if (d->input_scan_number <= 1 || !d->comp_info)
+    return;
+  for (ci = 0; ci < d->num_components; ci++)
+    blocks += (unsigned long long)d->comp_info[ci].width_in_blocks * d->comp_info[ci].height_in_blocks;
+  if (blocks * (unsigned long long)d->input_scan_number > KJ_MAX_SCAN_BLOCKS) {
+    snprintf(err->msg, sizeof(err->msg), "%d scans of %llu blocks is too much work", d->input_scan_number,
+             blocks);
     longjmp(err->jump, 1);
   }
 }
