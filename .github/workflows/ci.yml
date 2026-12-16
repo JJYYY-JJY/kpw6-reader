@@ -45,6 +45,42 @@ jobs:
         env:
           KPW6_REQUIRE_FONTS: "1"
 
+  # The test suite on the Kindle's architecture: 32-bit armv7 (usize is 4 bytes, the 16-byte
+  # input_event, the NEON kernels of simd.c, libjpeg-turbo and libwebp), built with the same
+  # zig toolchain as kindle-build and run under qemu user-mode emulation.
+  armv7-test:
+    name: armv7-test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: armv7-unknown-linux-musleabihf
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install ziglang==0.17.1
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild@0.25.0
+      # qemu-arm runs the static musl test binary; it sees the host's fonts like a native run.
+      - run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-user fonts-noto-cjk fonts-dejavu-core
+      - run: cargo-zigbuild test --locked --target armv7-unknown-linux-musleabihf
+        env:
+          CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_RUNNER: qemu-arm
+          KPW6_REQUIRE_FONTS: "1"
+
+  # The scripts that run on the Kindle (busybox sh, so POSIX sh only).
+  shellcheck:
+    name: shellcheck
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: shellcheck --version && shellcheck -s sh dist/*.sh
+
   clippy:
     name: clippy
     runs-on: ubuntu-latest

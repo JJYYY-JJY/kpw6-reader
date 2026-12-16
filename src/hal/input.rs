@@ -100,15 +100,33 @@ pub struct TouchDevice {
     pub abs_y: AbsInfo,
     /// Event timestamps are CLOCK_MONOTONIC (EVIOCSCLOCKID succeeded); otherwise CLOCK_REALTIME.
     pub mono_ts: bool,
+    contacts: Contacts,
+    taps: Option<File>, // $KPW6_TAP_FIFO
+    tap_buf: Vec<u8>,
+}
+
+/// The multitouch state machine (protocol B): slots in, the primary contact's transitions out.
+/// Kept apart from the device so it can be tested without one.
+struct Contacts {
     nslots: usize,
     slots: [Slot; MAX_SLOTS],
     cur: usize,             // slot addressed by the last ABS_MT_SLOT
     primary: Option<usize>, // the one contact we report
     primary_moved: bool,
-    wait_all_up: bool,  // primary lifted while others were down: ignore until all are up
-    dropping: bool,     // SYN_DROPPED seen: discard until the next SYN_REPORT, then resync
-    taps: Option<File>, // $KPW6_TAP_FIFO
-    tap_buf: Vec<u8>,
+    wait_all_up: bool, // primary lifted while others were down: ignore until all are up
+    dropping: bool,    // SYN_DROPPED seen: discard until the next SYN_REPORT, then resync
+}
+
+/// One raw `struct input_event` record (`EV_SIZE` bytes, native layout): type, code, value
+/// and the kernel's timestamp.
+fn parse_event(rec: &[u8]) -> (u16, u16, i32, Duration) {
+    let sec = usize::from_ne_bytes(rec[..TV].try_into().unwrap()) as u64;
+    let usec = usize::from_ne_bytes(rec[TV..2 * TV].try_into().unwrap()).min(999_999) as u32;
+    let e = &rec[2 * TV..];
+    let ty = u16::from_ne_bytes([e[0], e[1]]);
+    let code = u16::from_ne_bytes([e[2], e[3]]);
+    let value = i32::from_ne_bytes([e[4], e[5], e[6], e[7]]);
+    (ty, code, value, Duration::new(sec, usec * 1000))
 }
 
 /// Parse one tap-FIFO line into touches (view coordinates).
@@ -215,45 +233,14 @@ impl TouchDevice {
             abs_x,
             abs_y,
             mono_ts,
-            nslots,
-            slots: [Slot { id: -1, x: 0, y: 0 }; MAX_SLOTS],
-            cur: 0,
-            primary: None,
-            primary_moved: false,
-            wait_all_up: false,
-            dropping: false,
+            contacts: Contacts::new(nslots),
             taps: open_taps(),
             tap_buf: Vec::new(),
         };
-        t.resync()?;
+        t.contacts.resync_from(fd)?;
         // A finger already on the glass at startup is not a fresh Down: wait for all-up.
-        t.wait_all_up = t.slots[..t.nslots].iter().any(|s| s.id >= 0);
+        t.contacts.wait_all_up = t.contacts.any_down();
         Ok(t)
-    }
-
-    /// Re-read the kernel's per-slot state (startup, and after SYN_DROPPED). The kernel only sends
-    /// ABS_MT_* values that differ from what it stored, so a fresh reader must seed from here.
-    fn resync(&mut self) -> io::Result<()> {
-        let fd = self.file.as_raw_fd();
-        self.cur = ioctl_abs(fd, ABS_MT_SLOT)?.value.clamp(0, self.nslots as i32 - 1) as usize;
-        for (code, which) in [(ABS_MT_TRACKING_ID, 0), (ABS_MT_POSITION_X, 1), (ABS_MT_POSITION_Y, 2)] {
-            let mut buf = [0i32; 1 + MAX_SLOTS];
-            buf[0] = code as i32;
-            let len = 4 * (1 + self.nslots);
-            // SAFETY: buf holds `len` bytes: u32 code followed by nslots s32 values.
-            let r = unsafe { libc::ioctl(fd, eviocgmtslots(len) as _, buf.as_mut_ptr()) };
-            if r < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            for (s, &v) in self.slots[..self.nslots].iter_mut().zip(&buf[1..=self.nslots]) {
-                match which {
-                    0 => s.id = v,
-                    1 => s.x = v,
-                    _ => s.y = v,
-                }
-            }
-        }
-        Ok(())
     }
 
     /// Exclusive grab: the framework stops receiving touches until ungrab or until our fd closes
@@ -287,15 +274,10 @@ impl TouchDevice {
             match self.file.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
+                    let fd = self.file.as_raw_fd();
                     for rec in buf[..n].chunks_exact(EV_SIZE) {
-                        let sec = usize::from_ne_bytes(rec[..TV].try_into().unwrap()) as u64;
-                        let usec = usize::from_ne_bytes(rec[TV..2 * TV].try_into().unwrap()).min(999_999) as u32;
-                        let e = &rec[2 * TV..];
-                        let ty = u16::from_ne_bytes([e[0], e[1]]);
-                        let code = u16::from_ne_bytes([e[2], e[3]]);
-                        let value = i32::from_ne_bytes([e[4], e[5], e[6], e[7]]);
-                        let ts = Duration::new(sec, usec * 1000);
-                        self.feed(ty, code, value, ts, &mut out)?;
+                        let (ty, code, value, ts) = parse_event(rec);
+                        self.contacts.feed(ty, code, value, ts, &mut out, |c| c.resync_from(fd))?;
                     }
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
@@ -324,12 +306,72 @@ impl TouchDevice {
             }
         }
     }
+}
 
-    fn feed(&mut self, ty: u16, code: u16, value: i32, ts: Duration, out: &mut Vec<Touch>) -> io::Result<()> {
+impl Drop for TouchDevice {
+    fn drop(&mut self) {
+        if self.grabbed {
+            let _ = self.grab(false);
+        }
+    }
+}
+
+impl Contacts {
+    fn new(nslots: usize) -> Self {
+        Contacts {
+            nslots: nslots.clamp(1, MAX_SLOTS),
+            slots: [Slot { id: -1, x: 0, y: 0 }; MAX_SLOTS],
+            cur: 0,
+            primary: None,
+            primary_moved: false,
+            wait_all_up: false,
+            dropping: false,
+        }
+    }
+
+    fn any_down(&self) -> bool {
+        self.slots[..self.nslots].iter().any(|s| s.id >= 0)
+    }
+
+    /// Re-read the kernel's per-slot state (startup, and after SYN_DROPPED). The kernel only sends
+    /// ABS_MT_* values that differ from what it stored, so a fresh reader must seed from here.
+    fn resync_from(&mut self, fd: i32) -> io::Result<()> {
+        self.cur = ioctl_abs(fd, ABS_MT_SLOT)?.value.clamp(0, self.nslots as i32 - 1) as usize;
+        for (code, which) in [(ABS_MT_TRACKING_ID, 0), (ABS_MT_POSITION_X, 1), (ABS_MT_POSITION_Y, 2)] {
+            let mut buf = [0i32; 1 + MAX_SLOTS];
+            buf[0] = code as i32;
+            let len = 4 * (1 + self.nslots);
+            // SAFETY: buf holds `len` bytes: u32 code followed by nslots s32 values.
+            let r = unsafe { libc::ioctl(fd, eviocgmtslots(len) as _, buf.as_mut_ptr()) };
+            if r < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            for (s, &v) in self.slots[..self.nslots].iter_mut().zip(&buf[1..=self.nslots]) {
+                match which {
+                    0 => s.id = v,
+                    1 => s.x = v,
+                    _ => s.y = v,
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// One event; transitions of the primary contact go to `out`. `resync` re-reads the kernel's
+    /// slot state after SYN_DROPPED (`resync_from` on a device).
+    fn feed(
+        &mut self,
+        ty: u16,
+        code: u16,
+        value: i32,
+        ts: Duration,
+        out: &mut Vec<Touch>,
+        resync: impl FnOnce(&mut Self) -> io::Result<()>,
+    ) -> io::Result<()> {
         if self.dropping {
             if (ty, code) == (EV_SYN, SYN_REPORT) {
                 self.dropping = false;
-                self.resync()?;
+                resync(self)?;
                 self.primary_moved = false;
                 // Whatever happened in the gap is lost: end the current contact cleanly, if any.
                 if let Some(p) = self.primary {
@@ -386,14 +428,6 @@ impl TouchDevice {
     }
 }
 
-impl Drop for TouchDevice {
-    fn drop(&mut self) {
-        if self.grabbed {
-            let _ = self.grab(false);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -417,5 +451,147 @@ mod tests {
         for bad in ["", "tap 1", "tap a b", "poke 1 2", "swipe 1 2 3", "hold 1 2", "hold 1 2 -5"] {
             assert!(parse_tap(bad, ts).is_none(), "{bad}");
         }
+    }
+
+    /// The kernel's record is two `unsigned long`s and 8 bytes: 16 bytes on the Kindle's 32-bit
+    /// userspace, 24 on a 64-bit host. Built field by field as the kernel lays it out.
+    #[test]
+    fn input_event_layout() {
+        assert_eq!(EV_SIZE, if cfg!(target_pointer_width = "32") { 16 } else { 24 });
+        let mut rec = Vec::new();
+        rec.extend_from_slice(&1_234usize.to_ne_bytes());
+        rec.extend_from_slice(&567_890usize.to_ne_bytes());
+        rec.extend_from_slice(&EV_ABS.to_ne_bytes());
+        rec.extend_from_slice(&ABS_MT_POSITION_X.to_ne_bytes());
+        rec.extend_from_slice(&(-7i32).to_ne_bytes());
+        assert_eq!(rec.len(), EV_SIZE);
+        let (ty, code, value, ts) = parse_event(&rec);
+        assert_eq!((ty, code, value), (EV_ABS, ABS_MT_POSITION_X, -7));
+        assert_eq!(ts, Duration::new(1_234, 567_890_000));
+    }
+
+    /// Feeds `(type, code, value)` events and returns the phases and positions reported. A
+    /// SYN_DROPPED resync sets the slots to `kernel` (tracking id, x, y per slot).
+    fn run(c: &mut Contacts, events: &[(u16, u16, i32)], kernel: &[(i32, i32, i32)]) -> Vec<(Phase, i32, i32)> {
+        let mut out = Vec::new();
+        for &(ty, code, value) in events {
+            c.feed(ty, code, value, Duration::ZERO, &mut out, |c| {
+                for (s, &(id, x, y)) in c.slots.iter_mut().zip(kernel) {
+                    *s = Slot { id, x, y };
+                }
+                Ok(())
+            })
+            .unwrap();
+        }
+        out.iter().map(|t| (t.phase, t.x, t.y)).collect()
+    }
+
+    const SYN: (u16, u16, i32) = (EV_SYN, SYN_REPORT, 0);
+    fn slot(n: i32) -> (u16, u16, i32) {
+        (EV_ABS, ABS_MT_SLOT, n)
+    }
+    fn id(n: i32) -> (u16, u16, i32) {
+        (EV_ABS, ABS_MT_TRACKING_ID, n)
+    }
+    fn x(v: i32) -> (u16, u16, i32) {
+        (EV_ABS, ABS_MT_POSITION_X, v)
+    }
+    fn y(v: i32) -> (u16, u16, i32) {
+        (EV_ABS, ABS_MT_POSITION_Y, v)
+    }
+
+    #[test]
+    fn one_finger_down_move_up() {
+        let mut c = Contacts::new(5);
+        let ev = [slot(0), id(10), x(100), y(200), SYN, x(110), SYN, y(220), SYN, id(-1), SYN];
+        assert_eq!(
+            run(&mut c, &ev, &[]),
+            [(Phase::Down, 100, 200), (Phase::Move, 110, 200), (Phase::Move, 110, 220), (Phase::Up, 110, 220)]
+        );
+    }
+
+    #[test]
+    fn a_second_finger_is_ignored() {
+        let mut c = Contacts::new(5);
+        let ev = [
+            slot(0),
+            id(1),
+            x(100),
+            y(100),
+            SYN,
+            slot(1),
+            id(2),
+            x(500),
+            y(500),
+            SYN, // second finger down: nothing
+            x(520),
+            SYN, // second finger moves: nothing
+            slot(0),
+            x(130),
+            SYN, // primary moves
+            slot(1),
+            id(-1),
+            SYN, // second finger up: nothing
+            slot(0),
+            id(-1),
+            SYN,
+        ];
+        assert_eq!(run(&mut c, &ev, &[]), [(Phase::Down, 100, 100), (Phase::Move, 130, 100), (Phase::Up, 130, 100)]);
+    }
+
+    #[test]
+    fn primary_lifted_while_another_is_down_waits_for_all_up() {
+        let mut c = Contacts::new(5);
+        let ev = [
+            slot(0),
+            id(1),
+            x(100),
+            y(100),
+            SYN,
+            slot(1),
+            id(2),
+            x(500),
+            y(500),
+            SYN,
+            slot(0),
+            id(-1),
+            SYN, // primary up while slot 1 is still down: Up, then nothing from slot 1
+            slot(1),
+            x(560),
+            SYN,
+            id(-1),
+            SYN, // all up
+            slot(2),
+            id(3),
+            x(300),
+            y(400),
+            SYN, // a fresh touch is a Down again
+            id(-1),
+            SYN,
+        ];
+        assert_eq!(
+            run(&mut c, &ev, &[]),
+            [(Phase::Down, 100, 100), (Phase::Up, 100, 100), (Phase::Down, 300, 400), (Phase::Up, 300, 400)]
+        );
+    }
+
+    #[test]
+    fn dropped_events_resync_from_the_kernel() {
+        // Contact lifted while events were dropped: one Up at the last known place, from the resync.
+        let mut c = Contacts::new(5);
+        let ev = [slot(0), id(1), x(100), y(100), SYN, (EV_SYN, SYN_DROPPED, 0), x(900), id(-1), SYN];
+        assert_eq!(run(&mut c, &ev, &[(-1, 150, 160)]), [(Phase::Down, 100, 100), (Phase::Up, 150, 160)]);
+        // Still down after the gap: no Up, and it goes on moving from the kernel's position.
+        let mut c = Contacts::new(5);
+        let ev = [slot(0), id(1), x(100), y(100), SYN, (EV_SYN, SYN_DROPPED, 0), SYN, x(170), SYN, id(-1), SYN];
+        assert_eq!(
+            run(&mut c, &ev, &[(1, 150, 160)]),
+            [(Phase::Down, 100, 100), (Phase::Move, 170, 160), (Phase::Up, 170, 160)]
+        );
+        // Primary gone but another finger down after the gap: Up, then wait for all-up.
+        let mut c = Contacts::new(5);
+        let ev = [slot(0), id(1), x(100), y(100), SYN, (EV_SYN, SYN_DROPPED, 0), SYN, slot(1), x(40), SYN];
+        assert_eq!(run(&mut c, &ev, &[(-1, 100, 100), (7, 30, 30)]), [(Phase::Down, 100, 100), (Phase::Up, 100, 100)]);
+        assert!(c.wait_all_up);
     }
 }
