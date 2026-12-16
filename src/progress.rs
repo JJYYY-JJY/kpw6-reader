@@ -20,6 +20,7 @@ fn online(key: &str) -> bool {
 pub struct Progress {
     path: PathBuf,
     key: String,
+    keep: usize,
 }
 
 /// A saved position: (file index, page within the file, file's page name).
@@ -32,7 +33,12 @@ impl Progress {
             .map(|a| fs::canonicalize(a).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| a.clone()))
             .collect::<Vec<_>>()
             .join("|");
-        Progress { path: path.to_path_buf(), key: clean(&key) }
+        Progress { path: path.to_path_buf(), key: clean(&key), keep: MAX_BOOKS }
+    }
+
+    /// Remember `n` of each kind in this file instead of `MAX_BOOKS`.
+    pub fn keeping(self, n: usize) -> Self {
+        Progress { keep: n.max(1), ..self }
     }
 
     fn lines(&self) -> Vec<String> {
@@ -59,7 +65,7 @@ impl Progress {
             .filter(|l| {
                 let n = &mut kept[online(l.split('\t').next().unwrap_or_default()) as usize];
                 *n += 1;
-                *n <= MAX_BOOKS
+                *n <= self.keep
             })
             .collect();
         crate::atomic::write(&self.path, (body.join("\n") + "\n").as_bytes())
@@ -181,6 +187,24 @@ mod tests {
         assert_eq!(local.load(), None);
         assert_eq!(chapter(31).load(), Some((9, 0, "0010.jpg".into())));
         assert_eq!(keys(&path).len(), 2 * MAX_BOOKS);
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A file can keep more than `MAX_BOOKS` (the chapter last read of each comic keeps as many
+    /// comics as 追更 looks through).
+    #[test]
+    fn a_file_can_keep_more() {
+        let d = std::env::temp_dir().join(format!("kpw6-progress-keep-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let path = d.join("last-ep.txt");
+        let comic = |i: usize| Progress::new(&path, &[format!("pica:{i}")]).keeping(MAX_BOOKS + 50);
+        for i in 0..MAX_BOOKS + 60 {
+            comic(i).save(i + 1, 0, "").unwrap();
+        }
+        assert_eq!(keys(&path).len(), MAX_BOOKS + 50);
+        assert_eq!(comic(9).load(), None);
+        assert_eq!(comic(10).load(), Some((11, 0, String::new())));
         fs::remove_dir_all(&d).unwrap();
     }
 

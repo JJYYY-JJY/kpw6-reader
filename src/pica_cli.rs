@@ -529,13 +529,18 @@ fn info(dir: &Path, rest: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Comics remembered in recent.tsv (with their chapter counts, for 追更) and in last-ep.txt (the
+/// chapter last read, which also keeps that chapter when the reading cache is trimmed): as many as
+/// 追更 looks through, 50 pages of 我的收藏.
+pub(crate) const COMICS_KEPT: usize = 1000;
+
 pub(crate) fn last_ep_store(dir: &Path, id: &str) -> Progress {
-    Progress::new(&dir.join("last-ep.txt"), &[format!("pica:{id}")])
+    Progress::new(&dir.join("last-ep.txt"), &[format!("pica:{id}")]).keeping(COMICS_KEPT)
 }
 
 /// The chapter last opened of every comic read (comic id → chapter).
 pub(crate) fn last_eps(dir: &Path) -> HashMap<String, u64> {
-    std::fs::read_to_string(dir.join("last-ep.txt"))
+    crate::atomic::read_text(&dir.join("last-ep.txt"))
         .unwrap_or_default()
         .lines()
         .filter_map(|l| {
@@ -1954,6 +1959,28 @@ pub(crate) mod tests {
         assert!(!dir.join(DOWNLOADS).exists() && load_downloads(&dir).is_empty());
         save_downloads(&dir, "");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The chapter last read of a comic read long ago, then 300 others: still known (for
+    /// 继续阅读 · 第 N 话, and to keep that chapter when the reading cache is trimmed).
+    #[test]
+    fn the_last_chapter_of_a_comic_read_long_ago_is_kept() {
+        let dir = std::env::temp_dir().join(format!("kpw6-last-ep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        last_ep_store(&dir, "old").save(7, 0, "").unwrap();
+        let newer: String = (0..300).rev().map(|i| format!("pica:c{i}\t2\t0\t\n")).collect();
+        let text = std::fs::read_to_string(dir.join("last-ep.txt")).unwrap();
+        std::fs::write(dir.join("last-ep.txt"), newer + &text).unwrap();
+        last_ep_store(&dir, "new").save(1, 0, "").unwrap();
+        assert_eq!(last_ep(&dir, "old"), Some(7));
+        assert_eq!(last_eps(&dir).len(), 302);
+        // A damaged byte costs its own line only.
+        let mut raw = std::fs::read(dir.join("last-ep.txt")).unwrap();
+        raw.extend_from_slice(b"pica:x\xff\t3\t0\t\n");
+        std::fs::write(dir.join("last-ep.txt"), raw).unwrap();
+        assert_eq!(last_eps(&dir).get("old"), Some(&7));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
