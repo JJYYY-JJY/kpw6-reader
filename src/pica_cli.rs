@@ -38,6 +38,7 @@ kpw6 pica cats                    分类列表
 kpw6 pica cat 分类名 [--page N] [--sort …]   某个分类的漫画
 kpw6 pica tag 标签 [--page N] [--sort …]     某个标签的漫画
 kpw6 pica author 作者 [--page N] [--sort …]  某个作者的漫画
+kpw6 pica uploader 漫画 [--page N] [--sort …] 上传这本的人上传的漫画
 kpw6 pica info 漫画               详情和章节列表
 kpw6 pica comments 漫画 [--page N]  评论（每页 20 条，第 1 页先列置顶的）
 kpw6 pica read 漫画 [话] [阅读器选项]   在线阅读（默认上次读到的那话，没有就第 1 话）；
@@ -126,6 +127,18 @@ pub fn main(args: &[String]) -> Result<(), String> {
                 _ => "a",
             };
             show_listing(&dir, &client(&dir, true)?.comics_by(kind, &name, page, &sort)?)
+        }
+        // The comics of whoever uploaded this one.
+        "uploader" => {
+            let (page, sort, words) = page_opt(rest)?;
+            let id = resolve_comic(&dir, words.first().ok_or("用法：kpw6 pica uploader 漫画 [--page N]")?)?;
+            let c = client(&dir, true)?;
+            let (comic, _) = c.comic(&id)?;
+            if comic.uploader.0.is_empty() {
+                return Err("这本漫画没有上传者信息".into());
+            }
+            println!("上传者：{}", comic.uploader.1);
+            show_listing(&dir, &c.comics_by("ca", &comic.uploader.0, page, &sort)?)
         }
         // Debugging: the raw JSON of a GET endpoint.
         "api" => {

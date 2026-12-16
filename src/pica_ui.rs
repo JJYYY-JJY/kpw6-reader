@@ -82,6 +82,8 @@ enum Act {
     EpsOrder,
     /// 随机本子.
     Random,
+    /// The comics of whoever uploaded the comic on screen.
+    Uploader,
     /// 屏蔽分类: choose; hide or show one.
     BlockCats,
     Block(String),
@@ -1421,6 +1423,14 @@ impl App {
             }
             y += lh + 14;
         }
+        // Who uploaded it (a link to their other uploads), online only.
+        if !c.uploader.0.is_empty() && !v.offline {
+            let lh = self.line_h(T_META);
+            let lw = self.text(tx, y, T_META, BLACK, &format!("上传：{}", c.uploader.1), tw);
+            ui::fill(&mut self.canvas, Rect::new(tx, y + lh - 2, lw, 2), GRAY);
+            self.hits.push((Rect::new(tx, y.saturating_sub(12), lw.max(160), lh + 24), Act::Uploader));
+            y += lh + 14;
+        }
         let mut meta = vec![format!("{} 话", v.eps.len().max(c.eps as usize))];
         if c.pages > 0 {
             meta.push(format!("{} 页", c.pages));
@@ -2230,6 +2240,10 @@ impl App {
                 self.open_list(&format!("作者 · {a}"), Source::By("a", a))
             }
             Act::Tag(t) => self.open_list(&format!("标签 · {t}"), Source::By("t", t)),
+            Act::Uploader => {
+                let (id, name) = self.top_comic()?.uploader.clone();
+                self.open_list(&format!("上传者 · {name}"), Source::By("ca", id))
+            }
             Act::Shelf => self.open_shelf(&shelf::root(), "本地漫画"),
             Act::Random => self.open_list("随机本子", Source::Random),
             Act::BlockCats => {
@@ -2936,6 +2950,7 @@ mod tests {
             tags: vec!["标签一".into(), "標籤二".into()],
             fav: Some(i % 2 == 1),
             thumb: String::new(),
+            uploader: Default::default(),
         }
     }
 

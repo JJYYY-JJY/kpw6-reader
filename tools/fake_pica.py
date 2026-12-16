@@ -64,6 +64,12 @@ def comic(n, base):
     }
 
 
+def creator(n):
+    """Who uploaded comic n: three uploaders, comics 3, 6, 9, 12 by the first (only in details,
+    as on the real server)."""
+    return {"_id": "ab" + format(n % 3, "022x"), "name": f"上传者{n % 3}", "level": 5}
+
+
 def comments_total(n):
     # Comic 7: two pages of comments (and one pinned); the others a few, comic 2 none.
     return {7: 27, 2: 0}.get(n, n % 4 + 1)
@@ -233,6 +239,9 @@ class Handler(BaseHTTPRequestHandler):
         if p.path == "comics/leaderboard":
             off = {"H24": 0, "D7": 3, "D30": 6}.get(q.get("tt", ["H24"])[0], 0)
             return self.ok({"comics": [comic((i + off) % 12 + 1, self.base) for i in range(9)]})
+        if p.path == "comics" and "ca" in q:
+            docs = [comic(i, self.base) for i in range(1, 13) if creator(i)["_id"] == q["ca"][0]]
+            return self.ok({"comics": paged(sort_docs(docs, q.get("s", ["dd"])[0]), page, 20)})
         if p.path == "comics" and not ("c" in q or "t" in q or "a" in q):
             docs = [comic(i, self.base) for i in range(12, 0, -1)]
             return self.ok({"comics": paged(sort_docs(docs, q.get("s", ["dd"])[0]), page, 20)})
@@ -252,7 +261,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(400, b'{"code":400,"error":"1014","message":"comic not found"}')
             c = comic(n, self.base)
             if len(parts) == 2:
-                return self.ok({"comic": dict(c, isFavourite=c["_id"] in FAVS, isLiked=c["_id"] in LIKED)})
+                return self.ok({"comic": dict(c, isFavourite=c["_id"] in FAVS, isLiked=c["_id"] in LIKED, _creator=creator(n))})
             if parts[2:] == ["comments"]:
                 # Newest first, 20 a page (page as a string, as the real server sends it); the
                 # pinned one comes separately (and in the list too).

@@ -303,6 +303,13 @@ def main():
             app.tap_act("Author", "list")
             app.shot("author")
             app.tap_act("Back", "comic")
+            # Whoever uploaded comic 7 also uploaded 1, 4 and 10.
+            app.tap_act("Uploader", "list")
+            opened = sorted(k for k in app.hits() if k.startswith("Open("))
+            if opened != ["Open(0)", "Open(1)", "Open(2)", "Open(3)"]:
+                raise Fail(f"uploader's comics: {opened}")
+            app.shot("uploader")
+            app.tap_act("Back", "comic")
             tag = next((k for k in app.hits() if k.startswith("Tag(")), None)
             if not tag:
                 raise Fail(f"no tag chips; have {sorted(app.hits())}")

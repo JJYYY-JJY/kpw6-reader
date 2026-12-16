@@ -145,6 +145,8 @@ pub struct Comic {
     pub fav: Option<bool>,
     /// Cover image URL ("" when the listing has none).
     pub thumb: String,
+    /// Who uploaded it: (user id, name); only in a comic's details, empty otherwise.
+    pub uploader: (String, String),
 }
 
 /// One page of a paged listing.
@@ -221,6 +223,7 @@ pub fn comic_from(v: &Value) -> Comic {
         tags: strings(v, "tags"),
         fav: v.get("isFavourite").and_then(Value::as_bool),
         thumb: v.get("thumb").map(|t| (s(t, "fileServer"), s(t, "path"))).filter(|(f, p)| !f.is_empty() && !p.is_empty()).map(|(f, p)| image_url(&f, &p)).unwrap_or_default(),
+        uploader: v.get("_creator").map(|c| (s(c, "_id"), s(c, "name"))).filter(|(id, _)| check_id(id).is_ok()).unwrap_or_default(),
     }
 }
 
@@ -519,10 +522,16 @@ impl Client {
 
     /// Comics filtered by `kind`: c (category), t (tag) or a (author), in `sort` order (SORTS);
     /// all comics when `kind` is empty.
+    /// `kind`: "c" category, "t" tag, "a" author, "ca" uploader (a user id), "" none.
     pub fn comics_by(&self, kind: &str, value: &str, page: u64, sort: &str) -> Result<Listing> {
         let filter = match kind {
             "" => String::new(),
             "c" | "t" | "a" => format!("&{kind}={}", url_encode(value)),
+            // An uploader, by user id.
+            "ca" => {
+                check_id(value)?;
+                format!("&ca={value}")
+            }
             _ => return Err(other(format!("不认识的筛选 {kind}"))),
         };
         listing_from(&self.call("GET", &format!("comics?page={page}{filter}&s={}", check_sort(sort)?), None)?)
@@ -786,6 +795,11 @@ mod tests {
         let r = listing_from(&json!({ "comics": [{ "_id": "x", "title": "R", "totalLikes": 5 }] })).unwrap();
         assert_eq!((r.comics.len(), r.comics[0].likes), (1, 5));
         assert!(check_id("5822a6e3ad7ede654696e482").is_ok());
+        // Details name the uploader (a user id that looks like one, or nothing).
+        let c = comic_from(&json!({ "_id": "x", "_creator": { "_id": "58b2a8b04f5b2a1bd5fbd8b0", "name": "U" } }));
+        assert_eq!(c.uploader, ("58b2a8b04f5b2a1bd5fbd8b0".to_string(), "U".to_string()));
+        assert_eq!(comic_from(&json!({ "_creator": { "_id": "../x", "name": "U" } })).uploader, Default::default());
+        assert_eq!(r.comics[0].uploader, Default::default());
         assert!(check_id("../users/profile").is_err());
         assert!(pinned_host("picaapi.picacomic.com") && pinned_host("picacomic.com") && !pinned_host("evilpicacomic.com"));
         assert_eq!(host_of("https://s3.picacomic.com:443/static/x"), "s3.picacomic.com");
