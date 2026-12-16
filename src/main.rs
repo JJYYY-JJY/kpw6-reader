@@ -478,9 +478,23 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let cmd = args.get(1).map(String::as_str).unwrap_or("help");
     if cmd == "jpeginfo" {
+        if args.len() < 3 {
+            elog!("usage: kpw6 jpeginfo FILE...");
+            std::process::exit(2);
+        }
+        let mut failed = false;
         for f in &args[2..] {
-            let r = std::fs::read(f).map_err(|e| e.to_string()).and_then(|d| img::decode::jpeg_info(&d));
-            outln!("{f}: {}", r.unwrap_or_else(|e| format!("error: {e}")));
+            match std::fs::read(f).map_err(|e| e.to_string()).and_then(|d| img::decode::jpeg_info(&d)) {
+                Ok(i) => outln!("{f}: {i}"),
+                Err(e) => {
+                    outln!("{f}: error: {e}");
+                    failed = true;
+                }
+            }
+        }
+        // Each file said on its own line; any that could not be read: not 0, for scripts.
+        if failed {
+            std::process::exit(1);
         }
         return;
     }
@@ -537,6 +551,11 @@ fn main() {
                     .collect::<Vec<_>>()
                     .join("\n")
             );
+            // Help asked for is fine; a command that is not there (a typo) is a usage error.
+            if !matches!(cmd, "help" | "-h" | "--help") {
+                elog!("error: no such command: {cmd}");
+                std::process::exit(2);
+            }
             Ok(())
         }
     };
