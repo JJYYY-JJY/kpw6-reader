@@ -3447,7 +3447,10 @@ impl App {
                     }
                 }
             });
-            pica_cli::last_ep_store(&self.dir, id).save(order as usize, 0, &title)?;
+            // Not worth refusing the chapter over: a full Kindle still reads what is cached.
+            if let Err(e) = pica_cli::last_ep_store(&self.dir, id).save(order as usize, 0, &title) {
+                elog!("last chapter not saved: {e}");
+            }
             self.add_recent(comic, orders.len());
             outln!("reading {id} chapter {order} ({} pages)", o.pages.len());
             let dls = self.take_downloads();

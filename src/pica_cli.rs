@@ -1268,7 +1268,10 @@ fn read(dir: &Path, rest: &[String], sim: bool) -> Result<(), String> {
             .map_or(0, |p| p.0)
     };
     let _ = background(&o.pages, from, 2);
-    last_ep_store(dir, &id).save(order as usize, 0, &title)?;
+    // Not worth refusing the chapter over: a full Kindle still reads what is cached.
+    if let Err(e) = last_ep_store(dir, &id).save(order as usize, 0, &title) {
+        elog!("last chapter not saved: {e}");
+    }
     if sim {
         crate::cmd_sim(&o)
     } else {

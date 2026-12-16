@@ -54,6 +54,12 @@ for f in "$ep"/0*; do
 done
 { pica cache && has "完整 1/"; } || fail "cache lists the chapter as complete"
 
+# Reading a cached chapter while nothing can be saved (a full Kindle): last-ep.txt and the
+# reading position fail to save (each is a directory here), and the chapter still reads through.
+mkdir "$T/data/last-ep.txt" "$T/data/sim-progress.txt"
+{ pica sim 1 1 --script ffff --pause-ms 0 --refresh-ms 1 && has "sim: 4 turns" && has "not saved"; } || fail "a chapter reads when nothing can be saved"
+rmdir "$T/data/last-ep.txt" "$T/data/sim-progress.txt"
+
 # The disk filling up mid-chapter: writes over 200 KB fail (EFBIG, through the same write path
 # as ENOSPC). The pages that fit are whole, nothing half-written or temporary is left, and the
 # next run fetches the rest.
