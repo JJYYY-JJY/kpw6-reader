@@ -199,7 +199,8 @@ fn decode_jpeg_page(
     // Optimised Huffman tables with a single chroma DC and AC symbol: the encoder saw a gray
     // image, so there is no colour to find (and decoding chroma would cost ~30% more).
     let gray_tables = hdr.chroma_dc_syms == 1 && hdr.chroma_ac_syms == 1;
-    let (ow, oh, has_chroma) = dec.start(m, color && !gray_tables)?;
+    let color = color && !gray_tables;
+    let (ow, oh, has_chroma) = dec.start(m, color)?;
     let mut px = vec![0u8; ow * oh];
     let cw = ow.div_ceil(2) * 2;
     let mut chroma = if has_chroma { vec![128u8; cw * oh.div_ceil(2)] } else { vec![] };
@@ -662,7 +663,7 @@ mod tests {
     fn chroma_mode_keeps_luma_and_splits_alike() {
         // Gray content in colour files: the chroma route must give exactly the luma route's
         // pixels (no weights are chosen), whole or split across two decoders.
-        for name in ["huff.jpg", "prog420.jpg", "restart.jpg", "rgb.jpg", "gray.jpg", "cmyk.jpg"] {
+        for name in ["huff.jpg", "prog420.jpg", "restart.jpg", "rgb.jpg", "gray.jpg", "cmyk.jpg", "optgray.jpg"] {
             let data = fixture(name);
             let luma = decode_jpeg_with(&data, |_, _| 8, JPEG_MAX_MEMORY, usize::MAX, false).unwrap();
             for split in [usize::MAX, 0] {

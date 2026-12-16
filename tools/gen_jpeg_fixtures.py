@@ -102,6 +102,9 @@ def main():
     gray.save(OUT / "proggray.jpg", progressive=True, **q)
     src.convert("CMYK").save(OUT / "cmyk.jpg", **q)  # PIL writes Adobe-style inverted CMYK
     smooth().convert("RGB").save(OUT / "smooth.jpg", quality=95, subsampling=2)
+    # Gray pixels in an RGB file with optimised Huffman tables: one chroma DC and one AC symbol,
+    # which the decoder takes as "no colour here" (and skips the chroma).
+    gray.convert("RGB").save(OUT / "optgray.jpg", subsampling=2, optimize=True, **q)
 
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
