@@ -1130,6 +1130,16 @@ mod tests {
         }
     }
 
+    /// `kpw6 selftest` as a test: on armv7 (the qemu CI job) the NEON resample and quantize
+    /// kernels must match their scalar oracles bit for bit. Elsewhere there is no NEON to check.
+    #[cfg(target_arch = "arm")]
+    #[test]
+    fn neon_kernels_match_scalar() {
+        assert!(simd_neon(), "built for armv7 without NEON");
+        let r = selftest().unwrap_or_else(|e| panic!("{e}"));
+        assert!(r.lines().filter(|l| l.starts_with("ok ")).count() > 50, "{r}");
+    }
+
     #[test]
     fn fit_keeps_aspect() {
         assert_eq!(fit(1800, 2560, 1264, 1680), (1181, 1680));

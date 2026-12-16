@@ -1034,7 +1034,10 @@ mod tests {
         let t = std::time::Instant::now();
         let e = err(decode_gray(&evil));
         assert!(e.contains("scans"), "{e}");
-        assert!(t.elapsed().as_millis() < 300, "{:?}", t.elapsed());
+        // On the host only: under qemu (the armv7 CI job) time means nothing.
+        if cfg!(not(target_arch = "arm")) {
+            assert!(t.elapsed().as_millis() < 300, "{:?}", t.elapsed());
+        }
         // A normal progressive file of the same size still decodes.
         assert!(decode_gray(&data).is_ok());
     }

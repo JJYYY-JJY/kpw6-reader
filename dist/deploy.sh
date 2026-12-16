@@ -5,8 +5,11 @@ set -eu
 cd "$(dirname "$0")/.."
 HOST=${KINDLE_HOST:-kindle}
 DEST=/mnt/us/kpw6
+# The remote commands are built here on purpose: $DEST and the paths are ours, not the Kindle's.
+# shellcheck disable=SC2029
 put() { ssh "$HOST" "cat > '$2' && chmod +x '$2' 2>/dev/null; true" < "$1"; echo "  $1 -> $2"; }
 
+# shellcheck disable=SC2029
 ssh "$HOST" "mkdir -p $DEST/pages"
 BIN=target/armv7-unknown-linux-musleabihf/release/kpw6
 [ -f "$BIN" ] && put "$BIN" "$DEST/kpw6" || echo "  (no binary yet: $BIN)"
