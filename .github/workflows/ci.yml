@@ -68,6 +68,9 @@ jobs:
           tool: cargo-zigbuild@0.25.0
       # qemu-arm runs the static musl test binary; it sees the host's fonts like a native run.
       - run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-user fonts-noto-cjk fonts-dejavu-core
+      # Lint the build we ship too: code under cfg(target_arch = "arm") or a 32-bit
+      # pointer width is never seen by the host clippy job.
+      - run: rustup component add clippy && cargo-zigbuild clippy --locked --all-targets --target armv7-unknown-linux-musleabihf -- -D warnings
       - run: cargo-zigbuild test --locked --target armv7-unknown-linux-musleabihf
         env:
           CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_RUNNER: qemu-arm
