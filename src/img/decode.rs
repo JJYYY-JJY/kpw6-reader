@@ -1031,15 +1031,20 @@ mod tests {
             evil.extend_from_slice(&data[sos..eoi]);
         }
         evil.extend_from_slice(&[0xFF, 0xD9]);
+        // A normal progressive file of the same size still decodes; its time is the yardstick.
+        let t = std::time::Instant::now();
+        assert!(decode_gray(&data).is_ok());
+        let normal = t.elapsed();
         let t = std::time::Instant::now();
         let e = err(decode_gray(&evil));
+        let cut = t.elapsed();
         assert!(e.contains("scans"), "{e}");
-        // On the host only: under qemu (the armv7 CI job) time means nothing.
+        // Relative, so a slow or busy machine slows both alike: the cut-off costs about 2x a
+        // normal decode, while without it the repeats cost 12x or more. On the host only:
+        // under qemu (the armv7 CI job) time means nothing.
         if cfg!(not(target_arch = "arm")) {
-            assert!(t.elapsed().as_millis() < 300, "{:?}", t.elapsed());
+            assert!(cut < normal * 5, "cut off after {cut:?}, a normal decode takes {normal:?}");
         }
-        // A normal progressive file of the same size still decodes.
-        assert!(decode_gray(&data).is_ok());
     }
 
     #[test]
