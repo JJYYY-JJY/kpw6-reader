@@ -8,8 +8,14 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Books remembered (oldest dropped first).
+/// Books remembered (oldest dropped first), of each kind: chapters read online ("pica:…" keys,
+/// one per chapter) and books on the Kindle. Counted apart, so reading a long series online does
+/// not push the local books' places out.
 const MAX_BOOKS: usize = 200;
+
+fn online(key: &str) -> bool {
+    key.starts_with("pica:")
+}
 
 pub struct Progress {
     path: PathBuf,
@@ -47,7 +53,15 @@ impl Progress {
         let mine = format!("{}\t{file}\t{page}\t{}", self.key, clean(name));
         let others =
             self.lines().into_iter().filter(|l| l.split('\t').next() != Some(&self.key) && l.split('\t').count() == 4);
-        let body: Vec<String> = std::iter::once(mine).chain(others).take(MAX_BOOKS).collect();
+        let mut kept = [0usize; 2];
+        let body: Vec<String> = std::iter::once(mine)
+            .chain(others)
+            .filter(|l| {
+                let n = &mut kept[online(l.split('\t').next().unwrap_or_default()) as usize];
+                *n += 1;
+                *n <= MAX_BOOKS
+            })
+            .collect();
         crate::atomic::write(&self.path, (body.join("\n") + "\n").as_bytes())
             .map_err(|e| format!("{}: {e}", self.path.display()))
     }
@@ -138,6 +152,35 @@ mod tests {
         Progress::new(&path, &["/books/d.cbz".into()]).save(0, 0, "p1").unwrap();
         assert_eq!((a.load(), b.load()), (Some((3, 1, "p4".into())), Some((7, 0, "p8".into()))));
         assert_eq!(keys(&path).len(), 4);
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Chapters read online and books on the Kindle are counted apart: a long series read online
+    /// keeps the local books' places, and old chapters still fall off.
+    #[test]
+    fn online_chapters_do_not_push_local_books_out() {
+        let d = std::env::temp_dir().join(format!("kpw6-progress-kinds-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let path = d.join("progress.txt");
+        let local = Progress::new(&path, &["/books/a.cbz".into()]);
+        local.save(4, 0, "p5").unwrap();
+        let chapter = |i: usize| Progress::new(&path, &[format!("pica:{:024x}:{i}", 7)]);
+        for i in 1..=MAX_BOOKS + 30 {
+            chapter(i).save(9, 0, "0010.jpg").unwrap();
+        }
+        assert_eq!(local.load(), Some((4, 0, "p5".into())));
+        assert_eq!(chapter(30).load(), None);
+        assert_eq!(chapter(31).load(), Some((9, 0, "0010.jpg".into())));
+        assert_eq!(keys(&path).len(), MAX_BOOKS + 1);
+        assert!(latest(&path).unwrap().ends_with(&format!(":{}", MAX_BOOKS + 30)));
+        // Local books still fall off after MAX_BOOKS of their own.
+        for i in 0..MAX_BOOKS {
+            Progress::new(&path, &[format!("/books/v{i}.cbz")]).save(0, 0, "p").unwrap();
+        }
+        assert_eq!(local.load(), None);
+        assert_eq!(chapter(31).load(), Some((9, 0, "0010.jpg".into())));
+        assert_eq!(keys(&path).len(), 2 * MAX_BOOKS);
         fs::remove_dir_all(&d).unwrap();
     }
 
