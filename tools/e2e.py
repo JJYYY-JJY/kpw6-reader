@@ -650,7 +650,11 @@ def main():
             app.tap_act("Download", "comic")
             app.wait(r"^download c0+1 stopped$", after=at)
             app.tap_act("Back", "list")
+            at = app.mark()
             app.tap_act("Back", "home")
+            # Home's 追更 says how many have new chapters.
+            app.wait(r"^updates on home: 1$", after=at)
+            app.shot("home-updates")
             at = app.mark()
             app.tap_act('Rank("H24")', "list")
             app.wait(r"^new chapters c00000000000000000000001 \+5$", after=at)

@@ -330,6 +330,37 @@ fn user_line(u: &serde_json::Value) -> String {
     format!("{}  Lv.{}", g("name"), g("level"))
 }
 
+/// 追更: the comics of 我的收藏 with more chapters now than when last read (`recent`: the
+/// counts then), the most new first. All the pages of favourites, 4 at a time (at most 50).
+fn find_updates(c: &pica::Client, recent: &[Comic]) -> Result<Vec<Comic>, String> {
+    let first = c.favourites(1, "dd").map_err(err)?;
+    let mut all = first.comics;
+    let rest: Vec<u64> = (2..=first.pages.min(50)).collect();
+    for batch in rest.chunks(4) {
+        let got: Vec<_> = std::thread::scope(|s| {
+            let hs: Vec<_> = batch.iter().map(|&p| s.spawn(move || c.favourites(p, "dd"))).collect();
+            hs.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(pica::other("线程崩了")))).collect()
+        });
+        for r in got {
+            all.extend(r.map_err(err)?.comics);
+        }
+    }
+    let mut ids = HashSet::new();
+    all.retain(|c| ids.insert(c.id.clone()));
+    let n = all.len();
+    let seen: HashMap<&str, u64> = recent.iter().map(|c| (c.id.as_str(), c.eps)).collect();
+    let mut up: Vec<(u64, Comic)> = all
+        .into_iter()
+        .filter_map(|c| {
+            let was = *seen.get(c.id.as_str())?;
+            (was > 0 && c.eps > was).then(|| (c.eps - was, c))
+        })
+        .collect();
+    up.sort_by(|a, b| b.0.cmp(&a.0));
+    println!("updates: {} of {n} favourites", up.len());
+    Ok(up.into_iter().map(|u| u.1).collect())
+}
+
 fn err(e: pica::Error) -> String {
     match e {
         pica::Error::Auth(_) => LOGIN_HINT.into(),
@@ -608,6 +639,9 @@ struct App {
     dl_at: Instant,
     /// Where the comic screen's download button is (updated in place as the download goes).
     dl_rect: Option<Rect>,
+    /// The comics of 追更 as last looked (at the start, or the list opened): id, chapters now.
+    updates: RefCell<Option<HashMap<String, u64>>>,
+    updates_rx: Option<mpsc::Receiver<Vec<Comic>>>,
 }
 
 impl App {
@@ -661,6 +695,8 @@ impl App {
             prev_dark: 0,
             low_space: None,
             dl_saved: String::new(),
+            updates: RefCell::new(None),
+            updates_rx: None,
             settings,
             dl: None,
             dl_queue: VecDeque::new(),
@@ -938,7 +974,12 @@ impl App {
             y += 200 + 40;
         }
         let third = (bw - 2 * 30) / 3;
-        for (i, (label, act)) in [("我的收藏", Act::Fav), ("追更", Act::Updates), ("搜索", Act::Search)].into_iter().enumerate() {
+        let news = self.news();
+        if news > 0 {
+            println!("updates on home: {news}");
+        }
+        let upd = if news > 0 { format!("追更 · {news}") } else { "追更".to_string() };
+        for (i, (label, act)) in [("我的收藏", Act::Fav), (upd.as_str(), Act::Updates), ("搜索", Act::Search)].into_iter().enumerate() {
             self.button(Rect::new(PAD + i * (third + 30), y, third, 150), label, T_BTN, Some(act), false);
         }
         y += 150 + 40;
@@ -2051,34 +2092,18 @@ impl App {
             .collect()
     }
 
+    /// For 追更 · N at home: the comics of 追更 still not read since they got new chapters.
+    fn news(&self) -> usize {
+        self.updates.borrow().as_ref().map_or(0, |up| {
+            let seen: HashMap<String, u64> = self.recent().into_iter().map(|c| (c.id, c.eps)).collect();
+            up.iter().filter(|(id, eps)| seen.get(*id).is_some_and(|was| was < *eps)).count()
+        })
+    }
+
     fn fav_updates(&self) -> Result<Vec<Comic>, String> {
-        let c = self.api()?;
-        let first = c.favourites(1, "dd").map_err(err)?;
-        let mut all = first.comics;
-        let rest: Vec<u64> = (2..=first.pages.min(50)).collect();
-        for batch in rest.chunks(4) {
-            let got: Vec<_> = std::thread::scope(|s| {
-                let hs: Vec<_> = batch.iter().map(|&p| s.spawn(move || c.favourites(p, "dd"))).collect();
-                hs.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(pica::other("线程崩了")))).collect()
-            });
-            for r in got {
-                all.extend(r.map_err(err)?.comics);
-            }
-        }
-        let mut ids = HashSet::new();
-        all.retain(|c| ids.insert(c.id.clone()));
-        let n = all.len();
-        let seen: HashMap<String, u64> = self.recent().into_iter().map(|c| (c.id, c.eps)).collect();
-        let mut up: Vec<(u64, Comic)> = all
-            .into_iter()
-            .filter_map(|c| {
-                let was = *seen.get(&c.id)?;
-                (was > 0 && c.eps > was).then(|| (c.eps - was, c))
-            })
-            .collect();
-        up.sort_by(|a, b| b.0.cmp(&a.0));
-        println!("updates: {} of {n} favourites", up.len());
-        Ok(up.into_iter().map(|u| u.1).collect())
+        let up = find_updates(self.api()?, &self.recent())?;
+        *self.updates.borrow_mut() = Some(up.iter().map(|c| (c.id.clone(), c.eps)).collect());
+        Ok(up)
     }
 
     /// Where the first page of a list is kept for reading it offline (favourites, rankings,
@@ -3112,6 +3137,17 @@ impl App {
         }
         self.start_queued();
         self.save_downloads();
+        // 追更 looked at once in the background, for the count on 追更 at home.
+        if self.api.logged_in() && !pica::wifi_down() {
+            let (tx, rx) = mpsc::channel();
+            let (c, recent) = (pica_cli::client(&self.dir, false), self.recent());
+            std::thread::spawn(move || {
+                if let Ok(up) = c.and_then(|c| find_updates(&c, &recent)) {
+                    let _ = tx.send(up);
+                }
+            });
+            self.updates_rx = Some(rx);
+        }
         let idle = Duration::from_secs(self.o.secs.max(60));
         let mut last_input = Instant::now();
         let mut down: Option<(usize, usize, Duration)> = None;
@@ -3130,7 +3166,7 @@ impl App {
             }
             // Short waits only while covers or the profile are on their way; a download is
             // looked at every second; otherwise sleep until a tap, a signal or the idle timeout.
-            let wait = if self.profile_rx.is_some() || self.covers.busy() {
+            let wait = if self.profile_rx.is_some() || self.updates_rx.is_some() || self.covers.busy() {
                 Duration::from_millis(100)
             } else if self.dl.is_some() {
                 Duration::from_secs(1)
@@ -3160,6 +3196,18 @@ impl App {
                     self.render();
                     self.present(false)?;
                 }
+            }
+            match self.updates_rx.as_ref().map(|rx| rx.try_recv()) {
+                Some(Ok(up)) => {
+                    self.updates_rx = None;
+                    *self.updates.borrow_mut() = Some(up.iter().map(|c| (c.id.clone(), c.eps)).collect());
+                    if matches!(self.stack.last(), Some(View::Home)) {
+                        self.render();
+                        self.present(false)?;
+                    }
+                }
+                Some(Err(mpsc::TryRecvError::Disconnected)) => self.updates_rx = None,
+                _ => {}
             }
             self.update_covers()?;
             self.update_download()?;
@@ -3602,6 +3650,11 @@ mod tests {
         // All on their way: nothing more to tap.
         a.render();
         assert!(!a.hits.iter().any(|(_, x)| *x == Act::DownloadUpdates));
+        // 追更 · N at home: 2 with new chapters; one read up to date, 1.
+        *a.updates.borrow_mut() = Some([(comic(1).id, 10), (comic(2).id, 6)].into_iter().collect());
+        assert_eq!(a.news(), 2);
+        a.add_recent(&comic(1), 10);
+        assert_eq!(a.news(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
