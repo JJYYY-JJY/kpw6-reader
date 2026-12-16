@@ -13,7 +13,7 @@
 use std::io::{BufRead, IsTerminal, Write};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -701,10 +701,24 @@ pub(crate) const KEEP: &str = "keep";
 /// The limits for pages read online (cache-limit.txt): stored value, label, bytes (0: none).
 pub(crate) const CACHE_LIMITS: [(&str, &str, u64); 4] = [("1g", "1 GB", 1 << 30), ("2g", "2 GB", 2 << 30), ("500m", "500 MB", 500 << 20), ("off", "不限", 0)];
 
-/// The reading-cache limit chosen (index into CACHE_LIMITS; 1 GB unless set).
+/// In a comic's cache folder: chapters of it were read online (the reader opened them), so the
+/// reading-cache limit may delete them, unless KEEP is there too. A comic with neither (put there
+/// some other way) is never trimmed.
+pub(crate) const ONLINE: &str = "online";
+
+/// The reading-cache limit chosen (index into CACHE_LIMITS; 1 GB unless set; 不限 when the
+/// file is there but cannot be read).
 pub(crate) fn cache_limit(dir: &Path) -> usize {
-    let v = std::fs::read_to_string(dir.join("cache-limit.txt")).unwrap_or_default();
-    CACHE_LIMITS.iter().position(|l| l.0 == v.trim()).unwrap_or(0)
+    match std::fs::read_to_string(dir.join("cache-limit.txt")) {
+        Ok(v) => CACHE_LIMITS.iter().position(|l| l.0 == v.trim()).unwrap_or(0),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(_) => CACHE_LIMITS.len() - 1,
+    }
+}
+
+/// Comic `id` was downloaded on purpose (see KEEP).
+pub(crate) fn is_kept(dir: &Path, id: &str) -> bool {
+    dir.join("cache").join(id).join(KEEP).exists()
 }
 
 pub(crate) fn set_cache_limit(dir: &Path, i: usize) -> Result<(), String> {
@@ -722,17 +736,23 @@ pub(crate) fn mark_kept(dir: &Path, id: &str) {
 /// Chapter `order` of comic `id` was just opened: the reading-cache limit deletes the chapters
 /// opened longest ago first (the folder's time says when).
 pub(crate) fn touch_chapter(dir: &Path, id: &str, order: u64) {
-    let p = dir.join("cache").join(id).join(order.to_string());
-    if let Ok(f) = std::fs::File::open(&p) {
+    let cdir = dir.join("cache").join(id);
+    if let Ok(f) = std::fs::File::open(cdir.join(order.to_string())) {
         let _ = f.set_modified(std::time::SystemTime::now());
+    }
+    let online = cdir.join(ONLINE);
+    if !online.exists() {
+        let _ = std::fs::write(online, b"");
     }
 }
 
-/// Keep the chapters read online (comics not downloaded on purpose) under `max` bytes: past
+/// Keep the chapters read online (comics marked ONLINE and not KEEP) under `max` bytes: past
 /// it, delete whole chapters, opened longest ago first, until 3/4 of it is left. The chapter
-/// each comic was left at stays. The first time (cache/.kept-v1 missing), everything already
-/// in the cache counts as downloaded: what was there before this limit existed is not touched.
-/// Chapters deleted and bytes freed.
+/// each comic was left at stays, and so does one opened (or added to) since the scan. The
+/// first time (cache/.kept-v1 missing), everything already in the cache counts as downloaded:
+/// what was there before this limit existed is not touched. When something cannot be read
+/// (which comic is kept, where each was left), nothing is deleted. Chapters deleted and bytes
+/// freed.
 pub(crate) fn trim_reading_cache(dir: &Path, max: u64) -> (usize, u64) {
     let root = dir.join("cache");
     let Ok(rd) = std::fs::read_dir(&root) else { return (0, 0) };
@@ -753,10 +773,15 @@ pub(crate) fn trim_reading_cache(dir: &Path, max: u64) -> (usize, u64) {
     if max == 0 {
         return (0, 0);
     }
+    let left_file = dir.join("last-ep.txt");
+    if left_file.exists() && std::fs::read_to_string(&left_file).is_err() {
+        return (0, 0);
+    }
     let left_at = last_eps(dir);
     let mut chapters: Vec<(std::time::SystemTime, u64, PathBuf)> = Vec::new();
     for (id, cdir) in &comics {
-        if cdir.join(KEEP).exists() {
+        // Only read online, surely: a marker that cannot be looked at counts as kept.
+        if !matches!((cdir.join(ONLINE).try_exists(), cdir.join(KEEP).try_exists()), (Ok(true), Ok(false))) {
             continue;
         }
         let Ok(rd) = std::fs::read_dir(cdir) else { continue };
@@ -775,9 +800,17 @@ pub(crate) fn trim_reading_cache(dir: &Path, max: u64) -> (usize, u64) {
     }
     chapters.sort();
     let (mut n, mut freed) = (0, 0);
-    for (_, len, path) in chapters {
+    for (at, len, path) in chapters {
         if total <= max / 4 * 3 {
             break;
+        }
+        // Downloaded on purpose since this started (下载全部 tapped meanwhile), or opened or
+        // added to since the scan: it stays.
+        if path.parent().is_none_or(|c| !matches!(c.join(KEEP).try_exists(), Ok(false))) {
+            continue;
+        }
+        if std::fs::symlink_metadata(&path).and_then(|m| m.modified()).ok() != Some(at) {
+            continue;
         }
         if std::fs::remove_dir_all(&path).is_ok() {
             (total, n, freed) = (total - len, n + 1, freed + len);
@@ -873,6 +906,62 @@ fn cache_cmd(dir: &Path, rest: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+const WIFI_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// The downloads under way (the running one first, then the queue): "id TAB 1,2,3" a line,
+/// written as they change, so an exit or a crash in the middle goes on at the next start.
+const DOWNLOADS: &str = "downloads.tsv";
+
+pub(crate) fn downloads_text(list: &[(&str, &[u64])]) -> String {
+    list.iter().map(|(id, orders)| format!("{id}\t{}\n", orders.iter().map(u64::to_string).collect::<Vec<_>>().join(","))).collect()
+}
+
+/// Write the downloads under way (text from downloads_text); none: the file goes.
+pub(crate) fn save_downloads(dir: &Path, text: &str) {
+    let p = dir.join(DOWNLOADS);
+    let r = if text.is_empty() { std::fs::remove_file(&p).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e.to_string()) }) } else { save(&p, text) };
+    if let Err(e) = r {
+        elog!("{DOWNLOADS}: {e}");
+    }
+}
+
+/// The downloads left under way last time, with the chapters already complete taken out
+/// (comics with none left are dropped).
+pub(crate) fn load_downloads(dir: &Path) -> Vec<(String, Vec<u64>)> {
+    let text = std::fs::read_to_string(dir.join(DOWNLOADS)).unwrap_or_default();
+    let mut out: Vec<(String, Vec<u64>)> = Vec::new();
+    for line in text.lines() {
+        let Some((id, orders)) = line.split_once('\t') else { continue };
+        if id.len() != 24 || !id.bytes().all(|b| b.is_ascii_hexdigit()) || out.iter().any(|o| o.0 == id) {
+            continue;
+        }
+        let done = complete_eps(dir, id);
+        let todo: Vec<u64> = orders.split(',').filter_map(parse_ep).filter(|o| !done.contains(o)).collect();
+        if !todo.is_empty() {
+            out.push((id.to_string(), todo));
+        }
+    }
+    out
+}
+
+/// While the Kindle's Wi-Fi is down, wait (checking every 2 s) for it, or for `stop`. False:
+/// still down after WIFI_WAIT.
+fn wait_for_wifi(stop: &AtomicBool) -> bool {
+    let t0 = std::time::Instant::now();
+    let mut said = false;
+    while pica::wifi_down() && !stop.load(Ordering::Relaxed) {
+        if t0.elapsed() >= WIFI_WAIT {
+            return false;
+        }
+        if !said {
+            println!("download waiting for Wi-Fi");
+            said = true;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(2));
+    }
+    true
+}
+
 /// How a whole-comic download is going.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct DlStatus {
@@ -908,7 +997,36 @@ impl Download {
             .name("pica-get".into())
             .spawn(move || {
                 let bump = |f: &dyn Fn(&mut DlStatus)| f(&mut st.lock().unwrap_or_else(|e| e.into_inner()));
-                for order in orders {
+                // The chapter put back once for a Wi-Fi drop (each gets one more try).
+                let mut retried: Option<u64> = None;
+                let mut todo: VecDeque<u64> = orders.into();
+                // Chapters that failed: once more at the end (the image servers have bad
+                // moments); a second failure stays counted.
+                let (mut failed_eps, mut again) = (Vec::new(), false);
+                loop {
+                    let order = match todo.pop_front() {
+                        Some(o) => o,
+                        None if !again && !failed_eps.is_empty() && !sp.load(Ordering::Relaxed) => {
+                            println!("download {idc}: {} chapters failed, once more", failed_eps.len());
+                            again = true;
+                            todo.extend(failed_eps.drain(..));
+                            continue;
+                        }
+                        None => break,
+                    };
+                    if sp.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    // Wi-Fi off (calls fail at once now, with no retries): wait for it to come
+                    // back rather than failing every chapter left; off for 10 minutes: they fail
+                    // and the download ends (a tap on 下载全部 goes on later).
+                    if !wait_for_wifi(&sp) {
+                        elog!("download {idc}: no Wi-Fi for {} s, stopping", WIFI_WAIT.as_secs());
+                        // (On the second try they are counted already.)
+                        let left = if again { 0 } else { todo.len() + 1 };
+                        bump(&|s| s.eps_failed += left);
+                        break;
+                    }
                     if sp.load(Ordering::Relaxed) {
                         break;
                     }
@@ -921,7 +1039,16 @@ impl Download {
                         Ok((_, list)) => list,
                         Err(e) => {
                             elog!("download {idc} chapter {order}: {e}");
-                            bump(&|s| s.eps_failed += 1);
+                            // Wi-Fi went while asking: once more when it is back.
+                            if pica::wifi_down() && retried != Some(order) {
+                                retried = Some(order);
+                                todo.push_front(order);
+                                continue;
+                            }
+                            if !again {
+                                failed_eps.push(order);
+                                bump(&|s| s.eps_failed += 1);
+                            }
                             continue;
                         }
                     };
@@ -935,7 +1062,10 @@ impl Download {
                                 }
                                 let Some(Page::Remote(r)) = pages.get(next.fetch_add(1, Ordering::Relaxed)) else { return };
                                 match r.ensure_cached() {
-                                    Ok(_) => bump(&|s| s.pages += 1),
+                                    // (The second time round, the pages that came the first time
+                                    // are counted already.)
+                                    Ok(got) if !again || got.is_some() => bump(&|s| s.pages += 1),
+                                    Ok(_) => {}
                                     Err(e) => {
                                         elog!("download: {e}");
                                         errs.fetch_add(1, Ordering::Relaxed);
@@ -948,7 +1078,24 @@ impl Download {
                         break;
                     }
                     let failed = errs.into_inner() > 0;
-                    bump(&|s| if failed { s.eps_failed += 1 } else { s.eps_done += 1 });
+                    // Wi-Fi went during it: the missing pages once more when it is back.
+                    if failed && pica::wifi_down() && retried != Some(order) {
+                        retried = Some(order);
+                        todo.push_front(order);
+                        continue;
+                    }
+                    match (failed, again) {
+                        (true, false) => {
+                            failed_eps.push(order);
+                            bump(&|s| s.eps_failed += 1);
+                        }
+                        (true, true) => {}
+                        (false, false) => bump(&|s| s.eps_done += 1),
+                        (false, true) => bump(&|s| {
+                            s.eps_done += 1;
+                            s.eps_failed -= 1;
+                        }),
+                    }
                 }
                 bump(&|s| s.finished = true);
             })
@@ -1023,6 +1170,8 @@ fn get(dir: &Path, rest: &[String]) -> Result<(), String> {
     let net = load_net(dir)?;
     let token = std::fs::read_to_string(dir.join("token")).ok().map(|t| t.trim().to_string());
     let fetch: Arc<dyn Fetch> = Arc::new(Images(Client::new(net, token)?));
+    // Downloaded on purpose, like 下载全部: the reading-cache limit leaves it.
+    mark_kept(dir, &id);
     let mut failed = 0;
     for order in orders {
         let (title, list) = match chapter(Some(&c), dir, &id, order) {
@@ -1162,9 +1311,16 @@ pub(crate) mod tests {
                     }
                     let body = String::from_utf8_lossy(&buf[head_end..]).to_string();
                     let (status, ctype, out): (u16, &str, Vec<u8>) = if let Some(img) = path.strip_prefix("static/") {
-                        hits.lock().unwrap().push(img.to_string());
+                        let seen = {
+                            let mut h = hits.lock().unwrap();
+                            h.push(img.to_string());
+                            h.iter().filter(|x| *x == img).count()
+                        };
                         if img.starts_with("missing") {
                             (404, "text/plain", b"no".to_vec())
+                        } else if img.starts_with("flaky") && seen == 1 {
+                            // A bad moment: the first time only.
+                            (503, "text/plain", b"busy".to_vec())
                         } else {
                             (200, "image/jpeg", format!("IMG:{img}").into_bytes())
                         }
@@ -1194,6 +1350,16 @@ pub(crate) mod tests {
                                 .map(|i| serde_json::json!({ "media": { "originalName": format!("p{i}.JPG"), "path": format!("tobeimg/c{order}p{i}.jpg"), "fileServer": server } }))
                                 .collect();
                             j(serde_json::json!({ "code": 200, "message": "success", "data": { "pages": { "docs": docs, "total": 3, "limit": 2, "page": page, "pages": 2 }, "ep": { "title": format!("Chapter {order}") } } }))
+                        } else if let Some(rest) = path.strip_prefix("comics/bbbbbbbbbbbbbbbbbbbbbbbb/order/") {
+                            // 2 images a chapter; chapter 1's second one fails the first time.
+                            let order: u64 = rest.split('/').next().unwrap().parse().unwrap();
+                            let docs: Vec<serde_json::Value> = (0..2u64)
+                                .map(|i| {
+                                    let name = if order == 1 && i == 1 { "flaky-b1p1.jpg".to_string() } else { format!("b{order}p{i}.jpg") };
+                                    serde_json::json!({ "media": { "originalName": name, "path": name, "fileServer": server } })
+                                })
+                                .collect();
+                            j(serde_json::json!({ "code": 200, "message": "success", "data": { "pages": { "docs": docs, "total": 2, "limit": 40, "page": 1, "pages": 1 }, "ep": { "title": format!("B {order}") } } }))
                         } else if path.starts_with("comics/aaaaaaaaaaaaaaaaaaaaaaaa/eps") {
                             j(serde_json::json!({ "code": 200, "message": "success", "data": { "eps": { "docs": [{ "title": "Two", "order": 2 }, { "title": "One", "order": 1 }], "total": 2, "limit": 40, "page": 1, "pages": 1 } } }))
                         } else if path == "users/profile" {
@@ -1328,6 +1494,46 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn failed_chapters_get_a_second_try() {
+        let f = fake();
+        let dir = std::env::temp_dir().join(format!("kpw6-again-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("token"), "TOKEN123").unwrap();
+        std::fs::write(dir.join("net.conf"), format!("api = {}\n", f.api)).unwrap();
+        let id = "bbbbbbbbbbbbbbbbbbbbbbbb";
+        let d = Download::start(&dir, id, vec![1, 2]).unwrap();
+        let t0 = std::time::Instant::now();
+        while !d.status().finished {
+            assert!(t0.elapsed() < std::time::Duration::from_secs(20), "download did not finish");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let st = d.status();
+        assert_eq!((st.eps_done, st.eps_failed, st.eps_total, st.pages), (2, 0, 2, 4));
+        let hits = f.image_hits.lock().unwrap().clone();
+        assert_eq!(hits.iter().filter(|h| h.starts_with("flaky")).count(), 2, "{hits:?}");
+        assert_eq!(hits.iter().filter(|h| *h == "b1p0.jpg").count(), 1, "the page that came is not asked for again");
+        assert_eq!(complete_eps(&dir, id), [1, 2].into_iter().collect());
+        assert!(is_kept(&dir, id));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn downloads_go_on_after_a_restart() {
+        let dir = std::env::temp_dir().join(format!("kpw6-dls-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b) = ("a00000000000000000000001", "b00000000000000000000002");
+        let text = downloads_text(&[(a, &[1, 2, 3]), (b, &[7])]);
+        save_downloads(&dir, &format!("{text}../x\t1\n{a}\t9\nbad line\n"));
+        assert_eq!(load_downloads(&dir), vec![(a.to_string(), vec![1, 2, 3]), (b.to_string(), vec![7])]);
+        save_downloads(&dir, "");
+        assert!(!dir.join(DOWNLOADS).exists() && load_downloads(&dir).is_empty());
+        save_downloads(&dir, "");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn reading_cache_limit_spares_downloads() {
         let dir = std::env::temp_dir().join(format!("kpw6-readcache-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1346,8 +1552,12 @@ pub(crate) mod tests {
         for (order, age) in [(1, 40), (2, 30), (3, 35), (4, 10)] {
             chapter("aaa", order, age);
         }
+        std::fs::write(dir.join("cache/aaa").join(ONLINE), b"").unwrap();
+        // Downloaded (and read too), and one put there some other way: neither is trimmed.
         chapter("dl", 1, 60);
         mark_kept(&dir, "dl");
+        std::fs::write(dir.join("cache/dl").join(ONLINE), b"").unwrap();
+        chapter("other", 1, 70);
         last_ep_store(&dir, "aaa").save(3, 0, "").unwrap();
         assert_eq!(trim_reading_cache(&dir, 0), (0, 0), "no limit");
         assert_eq!(trim_reading_cache(&dir, 3000), (0, 0), "within it");
@@ -1358,8 +1568,9 @@ pub(crate) mod tests {
             v.sort();
             v
         };
-        assert_eq!(left("aaa"), ["3", "4"]);
-        assert_eq!(left("dl"), ["1", "keep"]);
+        assert_eq!(left("aaa"), ["3", "4", "online"]);
+        assert_eq!(left("dl"), ["1", "keep", "online"]);
+        assert_eq!(left("other"), ["1"]);
         assert_eq!(left("old"), ["1", "keep"]);
         let c = cached(&dir);
         assert_eq!(c.iter().filter(|c| c.kept).count(), 2);
@@ -1368,7 +1579,8 @@ pub(crate) mod tests {
         touch_chapter(&dir, "aaa", 4);
         last_ep_store(&dir, "aaa").save(5, 0, "").unwrap();
         assert_eq!(trim_reading_cache(&dir, 1500), (1, 1000));
-        assert_eq!(left("aaa"), ["4", "5"]);
+        assert_eq!(left("aaa"), ["4", "5", "online"]);
+        assert!(is_kept(&dir, "dl") && !is_kept(&dir, "aaa"));
         // The choice in 设置.
         assert_eq!(CACHE_LIMITS[cache_limit(&dir)].0, "1g");
         set_cache_limit(&dir, 3).unwrap();

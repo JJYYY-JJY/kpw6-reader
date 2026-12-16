@@ -198,7 +198,7 @@ def main():
     ap.add_argument("--host", default="192.168.15.201")
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--out", default=os.path.join(ROOT, "target", "e2e"))
-    ap.add_argument("--only", choices=["idle", "start", "queue"], help="idle: with --secs 60, a slow download keeps the app up past it (about 4 min); start: start and quit (startup timing); queue: queued downloads move on while reading")
+    ap.add_argument("--only", choices=["idle", "start", "queue", "resume"], help="idle: with --secs 60, a slow download keeps the app up past it (about 4 min); start: start and quit (startup timing); queue: queued downloads move on while reading; resume: downloads left at quit go on at the next start")
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
     for f in os.listdir(a.out):
@@ -232,7 +232,11 @@ def main():
             raise Fail(f"shelf upload: {e.strip()}")
         env = f"KPW6_PICA_DIR={DEV_DIR} KPW6_PICA_API=http://{a.host}:{a.port}/ KPW6_TAP_FIFO={FIFO} KPW6_SHELF={DEV_DIR}/shelf APP_SIGNALS=1"
         secs = 60 if a.only == "idle" else 600
-        out(f"cd / && {env} setsid sh /mnt/us/kpw6/kpw6-run.sh {DEV_BIN} pica ui --state {DEV_DIR}/progress.txt --secs {secs} > {DEV_DIR}/ui.log 2>&1 < /dev/null &")
+
+        def launch(log=">"):
+            out(f"cd / && {env} setsid sh /mnt/us/kpw6/kpw6-run.sh {DEV_BIN} pica ui --state {DEV_DIR}/progress.txt --secs {secs} {log} {DEV_DIR}/ui.log 2>&1 < /dev/null &")
+
+        launch()
 
         def start():
             app.wait(r"^screen home$")
@@ -632,6 +636,20 @@ def main():
             if sorted(k for k in app.hits() if k.startswith("Open(")) != ["Open(0)"]:
                 raise Fail(f"追更: {sorted(app.hits())}")
             app.shot("updates")
+            # 下载新话: comic 1's 5 new chapters go into the download queue (then stopped here:
+            # 20 MB a chapter on the fake), and the chip goes.
+            at = app.mark()
+            app.tap_act("DownloadUpdates")
+            app.wait(r"^updates download: 1 comics, 5 chapters$", after=at)
+            app.wait(r"^download c0+1 started \(5 chapters\)$", after=at)
+            app.wait(r"^screen list$", after=at)
+            if "DownloadUpdates" in app.hits():
+                raise Fail("下载新话 still there with everything on its way")
+            app.tap_act("Open(0)", "comic")
+            at = app.mark()
+            app.tap_act("Download", "comic")
+            app.wait(r"^download c0+1 stopped$", after=at)
+            app.tap_act("Back", "list")
             app.tap_act("Back", "home")
             at = app.mark()
             app.tap_act('Rank("H24")', "list")
@@ -1077,6 +1095,56 @@ def main():
             app.wait(r"^download c0+4 \d+/\d+ chapters, 0 failed, \d+ pages,? ?(done)?", after=end, timeout=120)
             app.wait(r"^download c0+4 .*done$", after=end, timeout=120)
 
+        def downloads_resume():
+            # Comic 3 downloading (slowly) and comic 4 queued when the app is quit: both are in
+            # downloads.tsv, and the next start goes on with them by itself; once they are
+            # through, the file is gone.
+            server = f"http://{a.host}:{a.port}"
+            app.tap_act('Rank("H24")', "list")
+            app.tap_act("Open(2)", "comic")
+            urllib.request.urlopen(f"{server}/__rate?bps=300000", timeout=5).read()
+            try:
+                app.tap_act("Download", "comic")
+                app.wait(r"^download c0+3 started")
+                app.tap_act("Back", "list")
+                app.tap_act("Open(3)", "comic")
+                at = app.mark()
+                app.tap_act("Download", "comic")
+                app.wait(r"^download c0+4 queued \(1 ahead\)$", after=at)
+                app.tap_act("Back", "list")
+                app.tap_act("Back", "home")
+                at = app.mark()
+                app.tap_act("Quit")
+                app.wait(r"^quit armed: downloading$", after=at)
+                app.tap_act("Quit")
+                end = time.time() + 20
+                while "lock" in out("ls /var/tmp/kpw6/ 2>/dev/null || true").split():
+                    if time.time() > end:
+                        raise Fail("kpw6-run.sh did not finish after Quit")
+                    time.sleep(0.5)
+                saved = [l.split("\t")[0] for l in out(f"cat {DEV_DIR}/downloads.tsv 2>/dev/null || true").splitlines()]
+                print(f"      downloads.tsv after quit: {[s[-2:] for s in saved]}", flush=True)
+                if len(saved) != 2 or not saved[0].endswith("03") or not saved[1].endswith("04"):
+                    raise Fail(f"downloads.tsv: {saved}")
+                at = app.mark()
+                launch(">>")
+                app.wait(r"^download c0+3 resumed \(\d+ chapters left\)$", after=at)
+                app.wait(r"^download c0+4 resumed \(\d+ chapters left\)$", after=at)
+                app.wait(r"^download c0+3 started", after=at)
+                app.wait(r"^screen home$", after=at)
+                # Home's last line says how far it is (the first progress line comes in 3 s).
+                app.wait(r"^download c0+3 \d+/\d+ chapters", after=at)
+                time.sleep(1)
+                app.shot("home-downloading")
+            finally:
+                urllib.request.urlopen(f"{server}/__rate?bps=4000000", timeout=5).read()
+            app.wait(r"^download c0+4 started", after=at, timeout=180)
+            app.wait(r"^download c0+4 .*done$", after=at, timeout=180)
+            time.sleep(1.5)
+            left = out(f"ls {DEV_DIR}").split()
+            if "downloads.tsv" in left:
+                raise Fail("downloads.tsv still there with nothing downloading")
+
         def just_quit():
             app.tap_act("Quit")
             end = time.time() + 20
@@ -1089,6 +1157,8 @@ def main():
             steps = [("start", start), ("quit", just_quit)]
         elif a.only == "queue":
             steps = [("start", start), ("queue moves on while reading", queue_while_reading), ("quit", just_quit)]
+        elif a.only == "resume":
+            steps = [("start", start), ("downloads go on after a restart", downloads_resume), ("quit", just_quit)]
         elif a.only == "idle":
             steps = [("start", start), ("idle waits for a download", idle_download)]
         else:

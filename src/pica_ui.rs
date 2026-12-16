@@ -71,6 +71,8 @@ enum Act {
     Download,
     /// Forget 最近阅读 (two taps).
     ClearRecent,
+    /// 追更: the new chapters of every comic on the list, downloaded (queued one after another).
+    DownloadUpdates,
     /// The sign-in screen; which field keys go to (false: the email); one capital letter; the
     /// symbol keys; the password shown or not; sign in.
     Login,
@@ -376,6 +378,8 @@ fn start_next(dir: &Path, dl: &mut Option<Download>, queue: &mut VecDeque<(Strin
 struct ReaderDownloads {
     dir: PathBuf,
     cell: RefCell<(Option<Download>, VecDeque<(String, Vec<u64>)>)>,
+    /// Those that ended meanwhile (App deals with them once the reader is closed).
+    ended: RefCell<Vec<(String, pica_cli::DlStatus)>>,
 }
 
 impl ReaderDownloads {
@@ -388,6 +392,7 @@ impl ReaderDownloads {
                 return true;
             }
             println!("download {} {}/{} chapters, {} failed, {} pages, done", d.id, st.eps_done, st.eps_total, st.eps_failed, st.pages);
+            self.ended.borrow_mut().push((d.id.clone(), st.clone()));
             *dl = None;
             if st.low_space {
                 if !queue.is_empty() {
@@ -440,9 +445,13 @@ fn copy_rect(src: &Gray, dst: &mut Gray, r: Rect) {
 
 fn push_rect(d: &mut Display, canvas: &Gray, r: Rect, wfm: &str, flash: bool) -> Result<(), String> {
     let r = Rect::new(r.x.min(canvas.w), r.y.min(canvas.h), r.w.min(canvas.w - r.x.min(canvas.w)), r.h.min(canvas.h - r.y.min(canvas.h)));
-    if r.w < 2 || r.h < 2 {
+    if r.w == 0 || r.h == 0 || canvas.w < 2 || canvas.h < 2 {
         return Ok(());
     }
+    // The panel takes nothing under 2×2: a 1-px change goes up with a neighbour.
+    let (x, w) = if r.w < 2 { (r.x.min(canvas.w - 2), 2) } else { (r.x, r.w) };
+    let (y, h) = if r.h < 2 { (r.y.min(canvas.h - 2), 2) } else { (r.y, r.h) };
+    let r = Rect::new(x, y, w, h);
     let mut sub = Gray::new(r.w, r.h, WHITE);
     for y in 0..r.h {
         sub.px[y * r.w..(y + 1) * r.w].copy_from_slice(&canvas.px[(r.y + y) * canvas.w + r.x..(r.y + y) * canvas.w + r.x + r.w]);
@@ -579,6 +588,11 @@ struct App {
     shown: Option<Gray>,
     /// Dark share of the screen shown (‰): leaving a dark screen for a light one flashes.
     prev_dark: u32,
+    /// A download ran out of space while the reader was open (chapters it got): said once
+    /// the reader is closed.
+    low_space: Option<usize>,
+    /// What downloads.tsv holds (written when the downloads change).
+    dl_saved: String,
     settings: Settings,
     /// The whole-comic download running in the background, if any.
     dl: Option<Download>,
@@ -603,20 +617,6 @@ impl App {
         let (w, h) = d.as_ref().map_or((1272, 1696), |d| (d.w(), d.h()));
         let api = pica_cli::client(dir, false)?;
         let fetch: Arc<dyn Fetch> = Arc::new(Images(pica_cli::client(dir, false)?));
-        // The cover thumbnails on disk kept within bounds (in the background: it reads them all).
-        let covers_dir = dir.join("cache").join("covers");
-        let pica_dir = dir.to_path_buf();
-        std::thread::spawn(move || {
-            let (n, freed) = pica_cli::trim_dir(&covers_dir, pica_cli::COVERS_MAX, pica_cli::COVERS_TO);
-            if n > 0 {
-                println!("covers trimmed: {n} files, {}", pica_cli::human_bytes(freed));
-            }
-            // Pages read online (not downloaded) within the limit chosen in 设置.
-            let (n, freed) = pica_cli::trim_reading_cache(&pica_dir, pica_cli::CACHE_LIMITS[pica_cli::cache_limit(&pica_dir)].2);
-            if n > 0 {
-                println!("reading cache trimmed: {n} chapters, {}", pica_cli::human_bytes(freed));
-            }
-        });
         // Account name for the home screen, fetched while the first screen is up.
         let profile_rx = api.logged_in().then(|| {
             let (tx, rx) = mpsc::channel();
@@ -659,6 +659,8 @@ impl App {
             since_flash: 0,
             shown: None,
             prev_dark: 0,
+            low_space: None,
+            dl_saved: String::new(),
             settings,
             dl: None,
             dl_queue: VecDeque::new(),
@@ -961,8 +963,18 @@ impl App {
         self.button(Rect::new(PAD, fy + 25, 300, FOOT - 50), if armed { "再点退出" } else { "退出" }, T_BTN, Some(Act::Quit), armed);
         let hint_w = w - PAD * 2 - 340;
         let waiting = if armed { self.dl_queue.len() + self.dl.is_some() as usize } else { 0 };
-        let stop = format!("正在下载（{waiting} 本），退出就停了；下次在详情页点“下载全部”会接着下。");
-        let hint = if armed { stop.as_str() } else { self.settings.read_hint() };
+        let stop = format!("正在下载（{waiting} 本）：退出就先停下，下次打开时接着下。");
+        // A download going on (maybe picked up again at the start): how far it is.
+        let going = self.dl.as_ref().map(|d| {
+            let st = d.status();
+            let q = self.dl_queue.len();
+            format!("正在后台下载：{}/{} 话{}。", st.eps_done + st.eps_failed, st.eps_total, if q > 0 { format!("，还有 {q} 本排队") } else { String::new() })
+        });
+        let hint = match (&going, armed) {
+            (_, true) => stop.as_str(),
+            (Some(g), false) => g.as_str(),
+            (None, false) => self.settings.read_hint(),
+        };
         let lines = self.fonts.wrap(T_META, hint, hint_w, 2).len();
         self.para(PAD + 340, fy + (FOOT - lines * self.line_h(T_META)) / 2, T_META, GRAY, hint, hint_w, 2);
     }
@@ -1387,11 +1399,15 @@ impl App {
             Some(s) => format!("{} ⇅", s.1),
             None => l.right.clone(),
         };
-        // 最近阅读: 清空 on the right (再点清空 after the first tap); 随机本子: 换一批.
+        // 最近阅读: 清空 on the right (再点清空 after the first tap); 随机本子: 换一批; 追更:
+        // 下载新话 (for those not downloading already).
         let clear = matches!(l.src, Source::Recent) && !l.items.is_empty();
         let random = matches!(l.src, Source::Random);
+        let fetch_new = matches!(l.src, Source::Updates) && !self.updates_to_download(&l.items).is_empty();
         let right = if random {
             "换一批".to_string()
+        } else if fetch_new {
+            "下载新话".to_string()
         } else if !clear {
             right
         } else if self.armed == Some(Act::ClearRecent) {
@@ -1400,8 +1416,8 @@ impl App {
             "清空".to_string()
         };
         self.header(&l.title, Some("返回"), &right);
-        if order.is_some() || clear || random {
-            self.header_chip(&right, if clear { Act::ClearRecent } else { Act::Sort });
+        if order.is_some() || clear || random || fetch_new {
+            self.header_chip(&right, if clear { Act::ClearRecent } else if fetch_new { Act::DownloadUpdates } else { Act::Sort });
         }
         let n = self.rows_per_screen();
         let screens = l.total.max(l.items.len()).div_ceil(n);
@@ -1435,7 +1451,8 @@ impl App {
         }
         // The next screen's covers, queued after this one's: turning to it shows them at once.
         // (Not a local book's: that is a whole first page to decode.)
-        if !self.no_covers {
+        // (Nor with Wi-Fi off: they would fail, and a failed cover is not asked for again.)
+        if !self.no_covers && !pica::wifi_down() {
             for c in l.items.iter().skip((l.screen + 1) * n).take(n).filter(|c| !c.thumb.starts_with("local:")) {
                 self.covers.want(&c.id, &c.thumb);
             }
@@ -1655,14 +1672,17 @@ impl App {
         self.button(Rect::new(PAD + rw + fw + 40, y, fw, 130), like, T_BTN, (!v.offline).then_some(Act::ToggleLike), false);
         let dr = Rect::new(w - PAD - dw, y, dw, 130);
         self.dl_rect = Some(dr);
-        let all = !v.eps.is_empty() && v.eps.iter().all(|e| v.done.contains(&e.order));
+        // All here and downloaded on purpose (read online in full, it is still 下载全部: a tap
+        // keeps it from the reading-cache limit).
+        let here = !v.eps.is_empty() && v.eps.iter().all(|e| v.done.contains(&e.order));
+        let all = here && pica_cli::is_kept(&self.dir, &c.id);
         let queued = self.dl_queue.iter().any(|q| q.0 == c.id);
         let (dl_label, dl_act) = match self.dl.as_ref().filter(|d| d.id == c.id).map(|d| d.status()) {
             Some(st) => (format!("下载中 {}/{}", st.eps_done + st.eps_failed, st.eps_total), Some(Act::Download)),
             // Waiting for the download before it; a tap takes it out of the queue.
             None if queued => ("排队中".to_string(), Some(Act::Download)),
             None if all => ("已下载".to_string(), None),
-            None => ("下载全部".to_string(), (!v.offline).then_some(Act::Download)),
+            None => ("下载全部".to_string(), (!v.offline || here).then_some(Act::Download)),
         };
         self.button(dr, &dl_label, if dl_label.chars().count() > 4 { T_META } else { T_BTN }, dl_act, false);
         y += 130 + 30;
@@ -1744,6 +1764,12 @@ impl App {
     /// a GC16 update of that part alone.
     fn present(&mut self, new_screen: bool) -> Result<(), String> {
         self.announce();
+        // Woken up meanwhile (kpw6-run.sh's SIGUSR1): the screensaver or a banner may be up,
+        // which `shown` knows nothing of: all of it, with a flash.
+        if crate::REDRAW.swap(false, Ordering::Relaxed) {
+            println!("redraw (SIGUSR1)");
+            self.shown = None;
+        }
         let Some(d) = self.d.as_mut() else { return Ok(()) };
         let full = Rect::new(0, 0, self.canvas.w, self.canvas.h);
         let changed = match &self.shown {
@@ -2009,6 +2035,22 @@ impl App {
     /// 追更: every page of 我的收藏 (4 at a time, at most 50 pages = 1000 comics) and, of the
     /// ones read before, those with more chapters now than when last read (最近阅读 keeps the
     /// count); most new chapters first.
+    /// Of the comics on 追更, the new chapters of each (since it was last read, by order) not
+    /// here yet, for those not downloading or waiting already.
+    fn updates_to_download(&self, items: &[Comic]) -> Vec<(String, Vec<u64>)> {
+        let seen: HashMap<String, u64> = self.recent().into_iter().map(|c| (c.id, c.eps)).collect();
+        items
+            .iter()
+            .filter(|c| !self.dl.as_ref().is_some_and(|d| d.id == c.id) && !self.dl_queue.iter().any(|q| q.0 == c.id))
+            .filter_map(|c| {
+                let was = *seen.get(&c.id)?;
+                let done = pica_cli::complete_eps(&self.dir, &c.id);
+                let todo: Vec<u64> = (was + 1..=c.eps).filter(|o| !done.contains(o)).collect();
+                (!todo.is_empty()).then(|| (c.id.clone(), todo))
+            })
+            .collect()
+    }
+
     fn fav_updates(&self) -> Result<Vec<Comic>, String> {
         let c = self.api()?;
         let first = c.favourites(1, "dd").map_err(err)?;
@@ -2199,6 +2241,7 @@ impl App {
                 self.stack.push(View::List(v));
             }
         }
+        self.say_low_space();
         r
     }
 
@@ -2487,8 +2530,11 @@ impl App {
                     _ => return Err("没有打开漫画".into()),
                 };
                 // Running: stop it (the next in the queue starts). Queued: take it out. Another
-                // running: wait in the queue behind it.
-                if let Some(dl) = self.dl.take_if(|d| d.id == id) {
+                // running: wait in the queue behind it. All here already (read online): kept.
+                if todo.is_empty() && !self.dl.as_ref().is_some_and(|d| d.id == id) && !self.dl_queue.iter().any(|q| q.0 == id) {
+                    pica_cli::mark_kept(&self.dir, &id);
+                    println!("download {id}: all here, kept");
+                } else if let Some(dl) = self.dl.take_if(|d| d.id == id) {
                     dl.stop.store(true, Ordering::Relaxed);
                     println!("download {id} stopped");
                     self.start_queued();
@@ -2504,12 +2550,24 @@ impl App {
                 }
                 Ok(Flow::Redraw(false))
             }
+            Act::DownloadUpdates => {
+                let Some(View::List(l)) = self.stack.last() else { return Err("不在追更".into()) };
+                let todo = self.updates_to_download(&l.items);
+                println!("updates download: {} comics, {} chapters", todo.len(), todo.iter().map(|t| t.1.len()).sum::<usize>());
+                self.dl_queue.extend(todo);
+                self.start_queued();
+                Ok(Flow::Redraw(false))
+            }
             Act::DownloadEp(order) => {
                 let (id, done) = match self.stack.last() {
                     Some(View::Comic(v)) if !v.offline => (v.comic.id.clone(), v.done.contains(&order)),
                     _ => return Err("没有打开漫画".into()),
                 };
                 if done || self.dl.as_ref().is_some_and(|d| d.id == id && d.orders.contains(&order)) {
+                    // Here already (read online): kept from now on, as asked.
+                    if done {
+                        pica_cli::mark_kept(&self.dir, &id);
+                    }
                     println!("download {id} chapter {order}: already {}", if done { "here" } else { "downloading" });
                     return Ok(Flow::Redraw(false));
                 }
@@ -2749,6 +2807,17 @@ impl App {
     /// Show how the background download is going: the comic screen's button in place every few
     /// seconds, the whole screen (chapter marks) when it ends.
     /// Start the first queued download that starts (none while one runs).
+    /// downloads.tsv brought up to date (only written when the downloads changed).
+    fn save_downloads(&mut self) {
+        let running = self.dl.as_ref().map(|d| (d.id.as_str(), d.orders.as_slice()));
+        let list: Vec<(&str, &[u64])> = running.into_iter().chain(self.dl_queue.iter().map(|(id, o)| (id.as_str(), o.as_slice()))).collect();
+        let text = pica_cli::downloads_text(&list);
+        if text != self.dl_saved {
+            pica_cli::save_downloads(&self.dir, &text);
+            self.dl_saved = text;
+        }
+    }
+
     fn start_queued(&mut self) {
         if start_next(&self.dir, &mut self.dl, &mut self.dl_queue) {
             (self.dl_seen, self.dl_at) = (None, Instant::now());
@@ -2758,15 +2827,20 @@ impl App {
     /// The downloads, handed to the reader (which moves the queue on while it is open: see
     /// ReaderDownloads); given back with `put_downloads`.
     fn take_downloads(&mut self) -> ReaderDownloads {
-        ReaderDownloads { dir: self.dir.clone(), cell: RefCell::new((self.dl.take(), std::mem::take(&mut self.dl_queue))) }
+        ReaderDownloads { dir: self.dir.clone(), cell: RefCell::new((self.dl.take(), std::mem::take(&mut self.dl_queue))), ended: RefCell::new(Vec::new()) }
     }
 
+    /// The downloads back from the reader. One that ran out of space meanwhile says so (as
+    /// update_download would have), on top of the screen the reader returns to.
     fn put_downloads(&mut self, r: ReaderDownloads) {
         let (dl, q) = r.cell.into_inner();
-        if dl.as_ref().map(|d| &d.id) != self.dl.as_ref().map(|d| &d.id) {
-            (self.dl_seen, self.dl_at) = (None, Instant::now());
-        }
         (self.dl, self.dl_queue) = (dl, q);
+        (self.dl_seen, self.dl_at) = (None, Instant::now());
+        for (_, st) in r.ended.into_inner() {
+            if st.low_space {
+                self.low_space = Some(st.eps_done);
+            }
+        }
     }
 
     fn update_download(&mut self) -> Result<(), String> {
@@ -2792,19 +2866,26 @@ impl App {
             }
         }
         // 已下载 on screen: a comic done (and the next one started) changes it.
-        if st.finished && matches!(self.stack.last(), Some(View::List(l)) if matches!(l.src, Source::Cached)) {
+        let cached = st.finished && matches!(self.stack.last(), Some(View::List(l)) if matches!(l.src, Source::Cached));
+        if cached {
             self.refresh_cached();
             println!("cached list refreshed");
+        }
+        // Out of space: said whatever is on screen (the download stopped for it).
+        if st.finished && st.low_space {
+            self.low_space = Some(st.eps_done);
+            self.say_low_space();
+        }
+        if cached || (st.finished && st.low_space) {
+            self.render();
+            return self.present(false);
+        }
+        // The home screen's last line says how far it is (only that line goes up).
+        if matches!(self.stack.last(), Some(View::Home)) {
             self.render();
             return self.present(false);
         }
         let on_top = matches!(self.stack.last(), Some(View::Comic(v)) if v.comic.id == id);
-        if st.finished && st.low_space && on_top {
-            let msg = format!("Kindle 剩余空间不到 {}，下载停了（已下完 {} 话）。\n\n可以在主页“已下载”里删掉不看的漫画，再回来点“下载全部”接着下。", pica_cli::human_bytes(pica_cli::MIN_FREE), st.eps_done);
-            self.stack.push(View::Message(msg));
-            self.render();
-            return self.present(false);
-        }
         if !on_top {
             return Ok(());
         }
@@ -2903,9 +2984,21 @@ impl App {
         self.shown = None;
         if let Some(View::Comic(mut v)) = self.stack.pop() {
             self.focus_last(&mut v);
+            // Chapters read in full (or downloaded meanwhile) are here now.
+            v.done = pica_cli::complete_eps(&self.dir, &v.comic.id);
             self.stack.push(View::Comic(v));
         }
+        self.say_low_space();
         r
+    }
+
+    /// The message update_download gives when a download runs out of space, for one that did
+    /// while the reader was open.
+    fn say_low_space(&mut self) {
+        if let Some(n) = self.low_space.take() {
+            let msg = format!("Kindle 剩余空间不到 {}，下载停了（已下完 {n} 话）。\n\n可以在主页“已下载”里删掉不看的漫画，再回来点“下载全部”接着下。", pica_cli::human_bytes(pica_cli::MIN_FREE));
+            self.stack.push(View::Message(msg));
+        }
     }
 
     fn read_loop(&mut self, d: &mut Display, t: &mut TouchDevice, comic: &Comic, orders: &[u64], labels: &[String], mut order: u64) -> Result<Flow, String> {
@@ -2997,6 +3090,28 @@ impl App {
 
     /// The event loop (the first screen is up).
     fn run(&mut self) -> Result<(), String> {
+        // The cover thumbnails on disk kept within bounds, and the pages read online (not
+        // downloaded) within the limit chosen in 设置; in the background (it reads them all),
+        // and only here: not for `pica shot` or the tests.
+        let dir = self.dir.clone();
+        std::thread::spawn(move || {
+            let (n, freed) = pica_cli::trim_dir(&dir.join("cache").join("covers"), pica_cli::COVERS_MAX, pica_cli::COVERS_TO);
+            if n > 0 {
+                println!("covers trimmed: {n} files, {}", pica_cli::human_bytes(freed));
+            }
+            let (n, freed) = pica_cli::trim_reading_cache(&dir, pica_cli::CACHE_LIMITS[pica_cli::cache_limit(&dir)].2);
+            if n > 0 {
+                println!("reading cache trimmed: {n} chapters, {}", pica_cli::human_bytes(freed));
+            }
+        });
+        // Downloads left under way last time (an exit or a crash in the middle): on again,
+        // without the chapters already here.
+        for (id, todo) in pica_cli::load_downloads(&self.dir) {
+            println!("download {id} resumed ({} chapters left)", todo.len());
+            self.dl_queue.push_back((id, todo));
+        }
+        self.start_queued();
+        self.save_downloads();
         let idle = Duration::from_secs(self.o.secs.max(60));
         let mut last_input = Instant::now();
         let mut down: Option<(usize, usize, Duration)> = None;
@@ -3048,6 +3163,7 @@ impl App {
             }
             self.update_covers()?;
             self.update_download()?;
+            self.save_downloads();
             for ev in evs {
                 let (mx, my) = match (self.t.as_ref(), self.d.as_ref()) {
                     (Some(t), Some(d)) => crate::map_touch(t, d, &ev),
@@ -3094,7 +3210,10 @@ impl App {
                     Flow::Redraw(true)
                 });
                 match flow {
-                    Flow::Exit => return Ok(()),
+                    Flow::Exit => {
+                        self.save_downloads();
+                        return Ok(());
+                    }
                     Flow::Redraw(flash) => {
                         self.render();
                         self.present(flash)?;
@@ -3458,6 +3577,35 @@ mod tests {
     }
 
     #[test]
+    fn updates_download_their_new_chapters() {
+        if Fonts::load().is_err() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("kpw6-updates-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
+        a.no_covers = true;
+        let with = |i: usize, eps: u64| Comic { eps, ..comic(i) };
+        // Read at 7 of now 10 chapters; at 4 of 6 (and downloading); at 2 of 2.
+        for (i, was) in [(1, 7), (2, 4), (3, 2)] {
+            a.add_recent(&comic(i), was);
+        }
+        a.dl = Some(pica_cli::Download { id: comic(2).id, orders: vec![5, 6], status: Default::default(), stop: Default::default() });
+        let items = vec![with(1, 10), with(2, 6), with(3, 2)];
+        a.stack.push(View::List(ListView { title: "追更".into(), src: Source::Updates, total: 3, items, server_page: 1, server_pages: 1, screen: 0, local: vec![], right: String::new(), confirm: None, sort: "" }));
+        a.render();
+        check_hits(&a);
+        assert!(a.hits.iter().any(|(_, x)| *x == Act::DownloadUpdates));
+        assert!(matches!(a.act(Act::DownloadUpdates), Ok(Flow::Redraw(false))));
+        assert_eq!(a.dl_queue.iter().cloned().collect::<Vec<_>>(), vec![(comic(1).id, vec![8, 9, 10])]);
+        // All on their way: nothing more to tap.
+        a.render();
+        assert!(!a.hits.iter().any(|(_, x)| *x == Act::DownloadUpdates));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn screens_render_and_page() {
         let Some(mut a) = app() else { return };
         a.render();
@@ -3567,6 +3715,25 @@ mod tests {
         assert_eq!((mark(2), mark(5), mark(1), mark(4)), ((true, false), (true, false), (true, true), (false, false)));
         a.dl = None;
         a.dl_queue.clear();
+        // Every chapter in the cache from reading online: still 下载全部, and a tap keeps it
+        // from the reading-cache limit (then 已下载, nothing to tap).
+        if let Some(View::Comic(v)) = a.stack.last_mut() {
+            v.done = v.eps.iter().map(|e| e.order).collect();
+            v.offline = false;
+        }
+        a.render();
+        assert!(!a.hits.iter().any(|(_, x)| *x == Act::Download), "the long press on 1 (here) kept it");
+        std::fs::remove_file(a.dir.join("cache").join(comic(7).id).join(pica_cli::KEEP)).unwrap();
+        a.render();
+        assert!(a.hits.iter().any(|(_, x)| *x == Act::Download));
+        assert!(!pica_cli::is_kept(&a.dir, &comic(7).id));
+        assert!(matches!(a.act(Act::Download), Ok(Flow::Redraw(false))) && a.dl.is_none() && a.dl_queue.is_empty());
+        assert!(pica_cli::is_kept(&a.dir, &comic(7).id));
+        a.render();
+        assert!(!a.hits.iter().any(|(_, x)| *x == Act::Download));
+        if let Some(View::Comic(v)) = a.stack.last_mut() {
+            (v.done, v.offline) = ([1, 3].into_iter().collect(), true);
+        }
         // Comments: as many to a screen as fit, the next screen from where it ended, and back.
         let says = |k: usize| ["短。".to_string(), "很长的评论，".repeat(20 + k % 7), "两段。\n第二段。".to_string()][k % 3].clone();
         let items: Vec<pica::Comment> = (0..30)
