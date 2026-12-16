@@ -203,8 +203,8 @@ mod tests {
         );
         // Every choice of every item parses, survives a reload, and the cycle wraps.
         let mut s = Settings::load(&dir);
-        for i in 0..ITEMS.len() {
-            for _ in 0..ITEMS[i].choices.len() {
+        for (i, item) in ITEMS.iter().enumerate() {
+            for _ in 0..item.choices.len() {
                 s.cycle(i).unwrap();
                 let r = Settings::load(&dir);
                 assert_eq!(r.sel, s.sel);

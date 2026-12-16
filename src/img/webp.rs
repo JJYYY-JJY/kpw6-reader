@@ -198,7 +198,10 @@ unsafe fn decode_into(
 
 /// Lossy still image → its Y plane, and with `want_uv` its U and V planes too (limited range,
 /// tightly packed, ceil(w/2) x ceil(h/2) each). No RGB conversion.
-pub fn decode_yuv(data: &[u8], info: &Info, want_uv: bool) -> Result<(Vec<u8>, Option<(Vec<u8>, Vec<u8>)>), String> {
+/// The Y plane, and the U and V planes when asked for.
+pub type YuvPlanes = (Vec<u8>, Option<(Vec<u8>, Vec<u8>)>);
+
+pub fn decode_yuv(data: &[u8], info: &Info, want_uv: bool) -> Result<YuvPlanes, String> {
     let n = info.w.checked_mul(info.h).ok_or("libwebp: image too large")?;
     let mut y = spare(n)?;
     // libwebp always emits U and V. Unwanted, both go to one scratch plane that stays

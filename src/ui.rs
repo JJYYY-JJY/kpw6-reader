@@ -218,6 +218,7 @@ impl Fonts {
     }
 
     /// Draw one line with its top at `y`, clipped to `clip`; returns the width drawn.
+    #[allow(clippy::too_many_arguments)] // target, position, style, text and clip of one line
     pub fn draw(&self, g: &mut Gray, x: usize, y: usize, size: f32, color: u8, s: &str, clip: Rect) -> usize {
         let base = y as f32 + self.ascent(size);
         let mut pen = x as f32;
