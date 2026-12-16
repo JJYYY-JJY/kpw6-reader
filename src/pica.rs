@@ -329,18 +329,24 @@ pub fn categories_from(data: &Value) -> Result<Vec<String>> {
         .collect())
 }
 
+/// A list row, or None if its id is not one: the id names the comic's cache folder and cover file.
+fn row_from(v: &Value) -> Option<Comic> {
+    let c = comic_from(v);
+    check_id(&c.id).ok().map(|_| c)
+}
+
 /// `data.comics`: either a paged object (`docs`, `page`, `pages`, `total`) or a plain array
-/// (leaderboards).
+/// (leaderboards). Rows without a proper id are left out.
 pub fn listing_from(data: &Value) -> Result<Listing> {
     let c = data.get("comics").ok_or_else(|| other("响应里没有 comics"))?;
     if let Some(a) = c.as_array() {
-        let comics: Vec<Comic> = a.iter().map(comic_from).collect();
+        let comics: Vec<Comic> = a.iter().filter_map(row_from).collect();
         let total = comics.len() as u64;
         return Ok(Listing { comics, page: 1, pages: 1, total });
     }
     let docs = c.get("docs").and_then(Value::as_array).ok_or_else(|| other("响应里没有 comics.docs"))?;
     Ok(Listing {
-        comics: docs.iter().map(comic_from).collect(),
+        comics: docs.iter().filter_map(row_from).collect(),
         page: n(c, "page"),
         pages: n(c, "pages"),
         total: n(c, "total"),
@@ -700,16 +706,19 @@ impl Client {
         check_id(id)?;
         let d = self.call("GET", &format!("comics/{id}"), None)?;
         let c = d.get("comic").ok_or_else(|| other("响应里没有 comic"))?;
-        Ok((comic_from(c), c.clone()))
+        // The comic asked for, whatever id the reply names.
+        Ok((Comic { id: id.to_string(), ..comic_from(c) }, c.clone()))
     }
 
     /// All chapters, oldest first.
     pub fn comments(&self, id: &str, page: u64) -> Result<Comments> {
+        check_id(id)?;
         comments_from(&self.call("GET", &format!("comics/{id}/comments?page={page}"), None)?)
     }
 
     /// The replies to comment `id` (oldest first, as the server lists them).
     pub fn replies(&self, id: &str, page: u64) -> Result<Comments> {
+        check_id(id)?;
         comments_from(&self.call("GET", &format!("comments/{id}/childrens?page={page}"), None)?)
     }
 
@@ -817,7 +826,7 @@ impl Client {
     }
 }
 
-/// Comic ids are 24 hex digits; anything else would end up in a URL path.
+/// Comic, user and comment ids are 24 hex digits; anything else would end up in a URL or file path.
 fn check_id(id: &str) -> Result<()> {
     if id.len() == 24 && id.bytes().all(|b| b.is_ascii_hexdigit()) {
         Ok(())
@@ -967,9 +976,27 @@ mod tests {
         let d = json!({ "comics": { "docs": [{ "_id": "5822a6e3ad7ede654696e482", "title": "T", "author": "A", "epsCount": 3, "pagesCount": 70, "finished": true, "likesCount": 9, "categories": ["c1"] }], "page": 1, "pages": 7, "total": 140 } });
         let l = listing_from(&d).unwrap();
         assert_eq!((l.page, l.pages, l.total, l.comics[0].eps, l.comics[0].finished), (1, 7, 140, 3, true));
-        let r = listing_from(&json!({ "comics": [{ "_id": "x", "title": "R", "totalLikes": 5 }] })).unwrap();
+        let r =
+            listing_from(&json!({ "comics": [{ "_id": "5822a6e3ad7ede654696e483", "title": "R", "totalLikes": 5 }] }))
+                .unwrap();
         assert_eq!((r.comics.len(), r.comics[0].likes), (1, 5));
         assert!(check_id("5822a6e3ad7ede654696e482").is_ok());
+        // A row whose id is not 24 hex digits is left out: its id names its cover file.
+        let ok = "5822a6e3ad7ede654696e482";
+        let bad = ["../../escaped-cover", "/aaaaaaaaaaaaaaaaaaaaaaa", "zzzzzzzzzzzzzzzzzzzzzzzz", ""];
+        let rows: Vec<Value> = bad.iter().chain([&ok]).map(|id| json!({ "_id": id, "title": "T" })).collect();
+        let ids = |l: Listing| l.comics.into_iter().map(|c| c.id).collect::<Vec<_>>();
+        assert_eq!(ids(listing_from(&json!({ "comics": rows })).unwrap()), [ok]);
+        let paged = json!({ "comics": { "docs": rows, "page": 1, "pages": 1, "total": 5 } });
+        assert_eq!(ids(listing_from(&paged).unwrap()), [ok]);
+        // Comment ids from the server go into URL paths too; a bad one never leaves the reader.
+        let c = Client::new(Net { api: "http://127.0.0.1:9".into(), ..Net::default() }, None).unwrap();
+        for bad in ["../users/profile", "x"] {
+            for r in [c.comments(bad, 1), c.replies(bad, 1)] {
+                let e = r.err().map(|e| e.to_string()).unwrap_or_default();
+                assert!(e.contains("不是漫画 id"), "{bad}: {e}");
+            }
+        }
         assert_eq!(iso_secs("1970-01-01T00:00:00.000Z"), Some(0));
         assert_eq!(iso_secs("2026-12-01T09:30:05.123Z"), Some(1_796_117_405));
         assert_eq!(iso_secs("2000-02-29T23:59:59Z"), Some(951_868_799));
