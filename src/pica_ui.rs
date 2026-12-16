@@ -4465,7 +4465,7 @@ mod tests {
         let cdir = a.dir.join("cache").join("abc123");
         std::fs::create_dir_all(cdir.join("1")).unwrap();
         std::fs::write(cdir.join("1").join("0001.jpg"), [0u8; 3000]).unwrap();
-        std::fs::write(cdir.join("1").join("pages.tsv"), "#\n0001.jpg\tx\n").unwrap();
+        std::fs::write(cdir.join("1").join("pages.tsv"), "#\n0001.jpg\thttp://x/1\n").unwrap();
         std::fs::write(cdir.join("eps.tsv"), "1\t第一话\n2\t第二话\n").unwrap();
         // Offline (this app is not logged in): favourites as last saved, marked, no order chip.
         let saved =
