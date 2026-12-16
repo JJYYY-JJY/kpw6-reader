@@ -901,6 +901,9 @@ impl<'a> Reader<'a> {
     }
 
     fn get(&mut self, i: usize) -> Result<&'static str, String> {
+        if i >= self.o.pages.len() {
+            return Err(format!("没有第 {} 页（共 {} 页）", i + 1, self.o.pages.len()));
+        }
         self.reap(i);
         if self.cache.contains_key(&i) {
             return Ok("cache");
@@ -945,6 +948,9 @@ impl<'a> Reader<'a> {
         let hit = self.get(p.0)?;
         let ready_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let pages = &self.cache[&p.0];
+        if pages.is_empty() {
+            return Err(format!("第 {} 页没有内容", p.0 + 1));
+        }
         let p = (p.0, p.1.min(pages.len() - 1));
         let g = &pages[p.1];
         let dark = pipeline::dark_permille(g);
@@ -1019,8 +1025,8 @@ impl Bookmark {
     }
 
     fn save(&self, o: &Opts, p: Pos) {
-        if let Some(b) = &self.0 {
-            if let Err(e) = b.save(p.0, p.1, &o.pages[p.0].name()) {
+        if let (Some(b), Some(page)) = (&self.0, o.pages.get(p.0)) {
+            if let Err(e) = b.save(p.0, p.1, &page.name()) {
                 elog!("progress not saved: {e}");
             }
         }
@@ -1476,6 +1482,25 @@ mod tests {
         assert_eq!(wifi_hint(net, Some("up\n")), None);
         assert_eq!(wifi_hint("服务器错误 400/1004：invalid", Some("down")), None);
         assert_eq!(wifi_hint(net, None), None);
+    }
+
+    #[test]
+    fn a_book_with_no_pages_is_an_error_not_a_crash() {
+        let dir = std::env::temp_dir().join(format!("kpw6-nopages-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("p.png");
+        ui::write_png(&Gray { w: 8, h: 8, px: vec![255; 64] }, path.to_str().unwrap()).unwrap();
+        let mut o = parse(&[path.to_str().unwrap().to_string()]).unwrap();
+        // What an empty chapter would open as: no pages at all.
+        o.pages.clear();
+        let mut r = Reader::new(&o, 1272, 1696);
+        let e = r.show(&mut NullScreen(Duration::ZERO), (0, 0), true, false).unwrap_err();
+        assert!(e.contains("没有"), "{e}");
+        // Nor is there a page to bookmark.
+        let state = dir.join("state");
+        Bookmark::new(&o, Some(state.to_str().unwrap())).save(&o, (0, 0));
+        assert!(Bookmark::new(&o, Some(state.to_str().unwrap())).position(&o).is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
