@@ -665,8 +665,9 @@ struct App {
     /// A download ran out of space while the reader was open (chapters it got): said once
     /// the reader is closed.
     low_space: Option<usize>,
-    /// What downloads.tsv holds (written when the downloads change).
-    dl_saved: String,
+    /// What downloads.tsv holds (written when the downloads change; None: not written yet, so
+    /// the first save always writes).
+    dl_saved: Option<String>,
     settings: Settings,
     /// Whether a failed save of settings.txt was already reported (once per run).
     settings_unsaved_said: bool,
@@ -750,7 +751,7 @@ impl App {
             shown: None,
             prev_dark: 0,
             low_space: None,
-            dl_saved: String::new(),
+            dl_saved: None,
             updates: RefCell::new(None),
             updates_rx: None,
             settings,
@@ -3206,10 +3207,22 @@ impl App {
         let list: Vec<(&str, &[u64])> =
             running.into_iter().chain(self.dl_queue.iter().map(|(id, o)| (id.as_str(), o.as_slice()))).collect();
         let text = pica_cli::downloads_text(&list);
-        if text != self.dl_saved {
+        if self.dl_saved.as_deref() != Some(text.as_str()) {
             pica_cli::save_downloads(&self.dir, &text);
-            self.dl_saved = text;
+            self.dl_saved = Some(text);
         }
+    }
+
+    /// Downloads left under way last time (an exit or a crash in the middle): on again, without
+    /// the chapters already here. downloads.tsv is rewritten either way (a stale one would bring
+    /// back a comic deleted since).
+    fn resume_downloads(&mut self) {
+        for (id, todo) in pica_cli::load_downloads(&self.dir) {
+            outln!("download {id} resumed ({} chapters left)", todo.len());
+            self.dl_queue.push_back((id, todo));
+        }
+        self.start_queued();
+        self.save_downloads();
     }
 
     fn start_queued(&mut self) {
@@ -3541,14 +3554,7 @@ impl App {
                 outln!("reading cache trimmed: {n} chapters, {}", pica_cli::human_bytes(freed));
             }
         });
-        // Downloads left under way last time (an exit or a crash in the middle): on again,
-        // without the chapters already here.
-        for (id, todo) in pica_cli::load_downloads(&self.dir) {
-            outln!("download {id} resumed ({} chapters left)", todo.len());
-            self.dl_queue.push_back((id, todo));
-        }
-        self.start_queued();
-        self.save_downloads();
+        self.resume_downloads();
         // 追更 looked at once in the background, for the count on 追更 at home.
         if self.api.logged_in() && !pica::wifi_down() {
             let (tx, rx) = mpsc::channel();
@@ -4040,6 +4046,39 @@ mod tests {
         assert!(a.act(Act::Toggle(dir_i)).is_ok(), "said once");
         assert!(!a.o.ltr && a.settings.value("direction") == ITEMS[dir_i].choices[0].0);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn downloads_resume_after_a_restart_without_what_is_here() {
+        if Fonts::for_test().is_none() {
+            return;
+        }
+        let f = pica_cli::tests::fake();
+        let dir = pica_cli::tests::dl_dir(&f, "pica-resume");
+        let id = "bbbbbbbbbbbbbbbbbbbbbbbb";
+        let tsv = dir.join("downloads.tsv");
+        // Chapter 1 came before the app quit; chapter 2 did not.
+        let d = Download::start(&dir, id, vec![1]).unwrap();
+        assert_eq!(pica_cli::tests::finish(&d, 20).eps_done, 1);
+        let before = f.image_hits.lock().unwrap().len();
+        std::fs::write(&tsv, format!("{id}\t1,2\n")).unwrap();
+        let mut a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
+        a.resume_downloads();
+        let dl = a.dl.as_ref().expect("resumed");
+        assert_eq!((dl.id.as_str(), dl.orders.as_slice()), (id, &[2][..]));
+        assert_eq!(std::fs::read_to_string(&tsv).unwrap(), format!("{id}\t2\n"));
+        let st = pica_cli::tests::finish(dl, 20);
+        assert_eq!((st.eps_done, st.eps_failed, st.pages), (1, 0, 2));
+        let mut hits = f.image_hits.lock().unwrap()[before..].to_vec();
+        hits.sort();
+        assert_eq!(hits, ["b2p0.jpg", "b2p1.jpg"], "only chapter 2 is fetched");
+        // Left over from a run that ended before it was brought up to date: everything in it
+        // is here, so nothing resumes, and it goes (a comic deleted later must not come back).
+        let mut a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
+        a.resume_downloads();
+        assert!(a.dl.is_none() && a.dl_queue.is_empty());
+        assert!(!tsv.exists(), "stale downloads.tsv left behind");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
