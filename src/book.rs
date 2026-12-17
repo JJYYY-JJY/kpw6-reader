@@ -135,10 +135,25 @@ pub fn cached_whole(p: &Path) -> bool {
     let got = f.read_at(&mut head, 0).unwrap_or(0);
     let head = &head[..got];
     let tail = || {
-        let n = len.min(1024);
+        let n = len.min(TAIL);
         let mut t = vec![0u8; n as usize];
         f.read_exact_at(&mut t, len - n).map(|_| t).unwrap_or_default()
     };
+    whole(head, tail, len)
+}
+
+/// How far from the end a JPEG's or PNG's end marker may be.
+const TAIL: u64 = 1024;
+
+/// `cached_whole` for a picture in memory, such as one just downloaded.
+pub fn bytes_whole(b: &[u8]) -> bool {
+    let len = b.len() as u64;
+    len > 0 && whole(&b[..b.len().min(12)], || b[b.len() - len.min(TAIL) as usize..].to_vec(), len)
+}
+
+/// Whether a picture of `len` bytes starting with `head` (its first 12) is whole; `tail` gives
+/// its last KB.
+fn whole(head: &[u8], tail: impl FnOnce() -> Vec<u8>, len: u64) -> bool {
     if head.starts_with(&[0xFF, 0xD8]) {
         tail().windows(2).any(|w| w == [0xFF, 0xD9])
     } else if head.starts_with(b"\x89PNG") {

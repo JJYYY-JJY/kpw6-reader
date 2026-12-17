@@ -813,6 +813,9 @@ impl Client {
             urls.extend(IMAGE_HOSTS.iter().filter(|h| **h != host).map(|h| url.replacen(&host, h, 1)));
         }
         let mut errs = Vec::new();
+        // The longest picture that looked cut short: used when nothing better comes (a file
+        // with more than a KB after its end marker looks cut short, and reads the same).
+        let mut short: Option<Vec<u8>> = None;
         for (i, u) in urls.iter().enumerate() {
             for attempt in 0..2 {
                 if attempt > 0 && wifi_down() {
@@ -824,7 +827,16 @@ impl Client {
                 match self.agent.get(u).call() {
                     Ok(r) if r.status().as_u16() == 200 => {
                         match r.into_body().with_config().limit(MAX_IMAGE).read_to_vec() {
-                            Ok(b) if !b.is_empty() => return Ok(b),
+                            Ok(b) if crate::book::bytes_whole(&b) => return Ok(b),
+                            // A server that sends no length and closes the connection early
+                            // gives a picture cut short, with nothing else to tell it by: it
+                            // would show with gray rows and be kept, so it is asked again.
+                            Ok(b) if !b.is_empty() => {
+                                errs.push(format!("{}: 图片不完整（{} 字节）", host_of(u), b.len()));
+                                if b.len() > short.as_ref().map_or(0, Vec::len) {
+                                    short = Some(b);
+                                }
+                            }
                             Ok(_) => errs.push(format!("{}: 空文件", host_of(u))),
                             Err(e) => errs.push(format!("{}: {e}", host_of(u))),
                         }
@@ -845,6 +857,10 @@ impl Client {
             if i == 0 && urls.len() > 1 {
                 elog!("pica: {} 下载失败，换图片服务器重试", host_of(u));
             }
+        }
+        if let Some(b) = short {
+            elog!("pica: {url}: no whole copy came ({}), using the longest", errs.join("; "));
+            return Ok(b);
         }
         Err(format!("图片下载失败：{}", errs.join("；")))
     }
@@ -1090,6 +1106,46 @@ mod tests {
         let e = c.call("POST", "comics/x/favourite", None).unwrap_err().to_string();
         assert_eq!(seen.load(SeqCst), 1, "{e}");
         assert!(e.contains("HTTP 502") && !e.contains("<html"), "{e}");
+    }
+
+    #[test]
+    fn a_picture_cut_short_with_no_length_is_asked_again() {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        // No Content-Length, connection closed after the body: the first answer stops early.
+        let whole: Vec<u8> = [&[0xFFu8, 0xD8, 0xFF, 0xE0][..], &[7; 300], &[0xFF, 0xD9]].concat();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/0001.jpg", l.local_addr().unwrap());
+        let seen = Arc::new(AtomicUsize::new(0));
+        let (n, body) = (seen.clone(), whole.clone());
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let Ok(mut s) = s else { continue };
+                let _ = s.read(&mut [0u8; 4096]);
+                let first = n.fetch_add(1, SeqCst) == 0;
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n");
+                let _ = s.write_all(if first { &body[..100] } else { &body });
+            }
+        });
+        let c = Client::new(Net::default(), None).unwrap();
+        assert_eq!(c.image(&url).unwrap(), whole);
+        assert_eq!(seen.load(SeqCst), 2);
+        assert!(crate::book::bytes_whole(&whole) && !crate::book::bytes_whole(&whole[..100]));
+        assert!(!crate::book::bytes_whole(&[]) && crate::book::bytes_whole(b"GIF89a"));
+        // One that never comes whole (more than a KB after its end marker, say) still reads.
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/0001.jpg", l.local_addr().unwrap());
+        let odd: Vec<u8> = [&whole[..], &[0; 2000]].concat();
+        let body = odd.clone();
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let Ok(mut s) = s else { continue };
+                let _ = s.read(&mut [0u8; 4096]);
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n");
+                let _ = s.write_all(&body);
+            }
+        });
+        assert_eq!(c.image(&url).unwrap(), odd);
     }
 
     /// A server that switches 收藏/喜欢 on each POST and then hangs up without answering (the
