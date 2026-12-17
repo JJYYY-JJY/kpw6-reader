@@ -19,6 +19,8 @@ use std::sync::{Arc, Condvar, Mutex};
 
 /// Largest page we will read or inflate (a 40 Mpx JPEG is far below this).
 const MAX_PAGE_BYTES: u64 = 64 << 20;
+/// Bytes of an EPUB's documents (container, package, spine pages) read to find its pages in order.
+const EPUB_TEXT_BUDGET: u64 = 32 << 20;
 
 /// Image types the decoder understands (by extension; the decoder checks the magic bytes).
 const IMAGE_EXT: [&str; 5] = ["jpg", "jpeg", "webp", "png", "gif"];
@@ -304,12 +306,21 @@ fn epub_order(path: &Path, entries: &[Entry]) -> Option<Vec<String>> {
     let find = |name: &str| -> Option<&str> {
         by_name.get_key_value(name).map(|(k, _)| *k).or_else(|| folded.get(&name.to_lowercase()).copied().flatten())
     };
+    // A small file can hold thousands of big, highly compressed documents: past this many bytes
+    // read in all, give up on the spine (the pages then go in name order, as for a CBZ).
+    let budget = std::cell::Cell::new(EPUB_TEXT_BUDGET);
+    let over = std::cell::Cell::new(false);
     let read = |name: &str| -> Option<String> {
         let e = by_name.get(find(name)?)?;
-        (e.usize <= 4 << 20)
-            .then(|| read_entry_from(&f, e).ok())
-            .flatten()
-            .map(|b| String::from_utf8_lossy(&b).into_owned())
+        if e.usize > 4 << 20 {
+            return None;
+        }
+        let Some(left) = budget.get().checked_sub(e.usize) else {
+            over.set(true);
+            return None;
+        };
+        budget.set(left);
+        read_entry_from(&f, e).ok().map(|b| String::from_utf8_lossy(&b).into_owned())
     };
     let container = read("META-INF/container.xml")?;
     let opf_path = tags(&container, "rootfile").into_iter().find_map(|t| attr(t, "full-path"))?;
@@ -321,14 +332,29 @@ fn epub_order(path: &Path, entries: &[Entry]) -> Option<Vec<String>> {
             Some((attr(t, "id")?, join_href(&opf_dir, &attr(t, "href")?), attr(t, "media-type").unwrap_or_default()))
         })
         .collect();
+    // The first item of each id, as a search from the start would find it.
+    let mut by_id: std::collections::HashMap<&str, (&str, &str)> = std::collections::HashMap::new();
+    for (id, href, media) in &items {
+        by_id.entry(id.as_str()).or_insert((href.as_str(), media.as_str()));
+    }
     let mut out: Vec<String> = Vec::new();
+    // A document named again in the spine adds no page that is not already listed.
+    let mut done = std::collections::HashSet::new();
     for idref in tags(&opf, "itemref").into_iter().filter_map(|t| attr(t, "idref")) {
-        let Some((_, href, media)) = items.iter().find(|i| i.0 == idref) else { continue };
+        let Some(&(href, media)) = by_id.get(idref.as_str()) else { continue };
         if media.starts_with("image/") || is_image(href) {
-            out.push(href.clone());
+            out.push(href.to_string());
             continue;
         }
-        let Some(doc) = read(href) else { continue };
+        if !done.insert(href) {
+            continue;
+        }
+        let Some(doc) = read(href) else {
+            if over.get() {
+                return None;
+            }
+            continue;
+        };
         let dir = parent_of(href);
         let refs = tags_at(&doc, "img").into_iter().filter_map(|(at, t)| Some((at, attr(t, "src")?)));
         let refs = refs.chain(
@@ -1179,6 +1205,50 @@ mod tests {
         std::fs::remove_file(&p).unwrap();
         assert!(pages[0].read().unwrap_err().contains("p1.jpg"));
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn an_epub_cannot_make_opening_it_endless() {
+        // A small file can name one big, highly compressed page thousands of times in its spine,
+        // or many different ones: opening it (the shelf does, to count pages) must stay
+        // quick and still show its pictures.
+        let d = tmpdir("epub-bomb");
+        let container = br#"<container><rootfiles><rootfile full-path="c.opf"/></rootfiles></container>"#;
+        let mut big = vec![b' '; 1 << 20];
+        let head = b"<html><body><img src=\"a.jpg\"/>";
+        big[..head.len()].copy_from_slice(head);
+        // More than the budget in all, though each is read once.
+        let qs: Vec<String> = (0..40).map(|i| format!("q{i}.xhtml")).collect();
+        let book = |distinct: bool| {
+            let n = 3000;
+            let mut opf = String::from("<package><manifest><item id=\"p\" href=\"p.xhtml\"/>");
+            for i in 0..n {
+                opf += &format!("<item id=\"q{i}\" href=\"q{}.xhtml\"/>", i % 40);
+            }
+            opf += "</manifest><spine>";
+            for i in 0..n {
+                opf += "<itemref idref=\"p\"/>";
+                if distinct {
+                    opf += &format!("<itemref idref=\"q{i}\"/>");
+                }
+            }
+            opf += "</spine></package>";
+            let mut entries: Vec<(&str, &[u8], bool)> = vec![
+                ("META-INF/container.xml", container, false),
+                ("c.opf", opf.as_bytes(), true),
+                ("p.xhtml", &big, true),
+            ];
+            entries.extend(qs.iter().map(|q| (q.as_str(), &big[..], true)));
+            entries.extend([("a.jpg", &b"x"[..], false), ("b.jpg", b"x", false)]);
+            let f = d.join(format!("bomb-{distinct}.epub"));
+            std::fs::write(&f, zip(&entries)).unwrap();
+            let pages = open(&[f.to_string_lossy().into_owned()]).unwrap();
+            pages.iter().map(|p| p.name().rsplit(':').next().unwrap().to_string()).collect::<Vec<_>>()
+        };
+        // The same page named again is read once: the spine still decides (b.jpg is no page).
+        assert_eq!(book(false), ["a.jpg"]);
+        // Many big pages: past the budget, every picture in name order.
+        assert_eq!(book(true), ["a.jpg", "b.jpg"]);
     }
 
     #[test]
