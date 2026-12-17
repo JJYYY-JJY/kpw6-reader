@@ -622,6 +622,13 @@ impl Client {
                     continue;
                 }
             };
+            // A gateway in front of the server that could not reach it just now (a page, not the
+            // server's JSON): a GET is asked again, as for a network error. A POST may have
+            // been acted on, so it is not.
+            if method == "GET" && matches!(status, 502..=504) && attempt < 2 && !wifi_down() {
+                last = format!("{}: HTTP {status}", host_of(&url));
+                continue;
+            }
             return Ok(parse_reply(status, &text));
         }
         Err(Lost { msg: format!("网络错误（试了 {tries} 次）：{last}"), maybe_sent })
@@ -947,6 +954,9 @@ pub fn parse_reply(status: u16, body: &[u8]) -> Result<Value> {
     let v: Value = match serde_json::from_slice(body) {
         Ok(v) => v,
         Err(_) => {
+            if status >= 500 {
+                return Err(other(format!("服务器暂时出了问题（HTTP {status}），过一会儿再试")));
+            }
             let head = String::from_utf8_lossy(&body[..body.len().min(120)]).replace(['\n', '\r'], " ");
             return Err(other(format!("HTTP {status}，不是 JSON：{head}")));
         }
@@ -1032,6 +1042,54 @@ mod tests {
         ));
         assert!(clock_hint(&expired).contains("日期") && !worth_retrying(&expired));
         assert!(clock_hint(&ureq::Error::HostNotFound).is_empty() && worth_retrying(&ureq::Error::HostNotFound));
+    }
+
+    /// A server behind a gateway that answers 502 (a page) to the first `fails` requests, then
+    /// the server's JSON; counts the requests.
+    fn flaky_gateway(fails: usize) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let api = format!("http://{}/", l.local_addr().unwrap());
+        let seen = Arc::new(AtomicUsize::new(0));
+        let n = seen.clone();
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let Ok(mut s) = s else { continue };
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match s.read(&mut tmp) {
+                        Ok(0) | Err(_) => break,
+                        Ok(k) => buf.extend_from_slice(&tmp[..k]),
+                    }
+                }
+                let (status, body) = if n.fetch_add(1, SeqCst) < fails {
+                    ("502 Bad Gateway", "<html><body>502 Bad Gateway</body></html>".to_string())
+                } else {
+                    ("200 OK", json!({ "code": 200, "message": "success", "data": { "categories": [] } }).to_string())
+                };
+                let resp =
+                    format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+        (api, seen)
+    }
+
+    #[test]
+    fn a_gateway_error_is_asked_again_for_a_get_only() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (api, seen) = flaky_gateway(1);
+        let c = Client::new(Net { api, ..Net::default() }, Some("t".into())).unwrap();
+        assert!(c.call("GET", "categories", None).is_ok());
+        assert_eq!(seen.load(SeqCst), 2);
+        // A POST may have been acted on behind the gateway: never sent twice.
+        let (api, seen) = flaky_gateway(1);
+        let c = Client::new(Net { api, ..Net::default() }, Some("t".into())).unwrap();
+        let e = c.call("POST", "comics/x/favourite", None).unwrap_err().to_string();
+        assert_eq!(seen.load(SeqCst), 1, "{e}");
+        assert!(e.contains("HTTP 502") && !e.contains("<html"), "{e}");
     }
 
     /// A server that switches 收藏/喜欢 on each POST and then hangs up without answering (the
