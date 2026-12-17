@@ -187,6 +187,24 @@ pub fn sort_recent(items: &mut [Item], state: &Path) {
     items.sort_by_cached_key(rank);
 }
 
+/// The book under `root` read last (by `state`, the progress file) that is still there, unless a
+/// chapter online was read after it. A book deleted or renamed since is passed over for the one
+/// read before it, so 继续阅读 does not jump to an old comic while other books wait half read.
+pub fn last_read(state: &Path, root: &Path) -> Option<PathBuf> {
+    let root = std::fs::canonicalize(root).ok()?;
+    for k in crate::progress::keys(state) {
+        if crate::progress::online(&k) {
+            return None;
+        }
+        // Several files read as one book (from the command line) is not a book of the shelf.
+        let p = PathBuf::from(&k);
+        if !k.contains('|') && p.starts_with(&root) && p.exists() {
+            return Some(p);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -303,6 +321,39 @@ mod tests {
             by_recent.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(),
             ["Vol 10", "Series", "Vol 2", "bad", "Book"]
         );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_last_book_read_passes_over_one_gone() {
+        let d = std::env::temp_dir().join(format!("kpw6-shelf-last-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let root = d.join("comics");
+        std::fs::create_dir_all(&root).unwrap();
+        for n in ["a.cbz", "b.cbz", "c.cbz"] {
+            std::fs::write(root.join(n), b"x").unwrap();
+        }
+        std::fs::write(d.join("outside.cbz"), b"x").unwrap();
+        let state = d.join("progress.txt");
+        let read = |p: &Path| Progress::new(&state, &[p.to_string_lossy().into_owned()]).save(0, 0, "1.jpg").unwrap();
+        let root_c = std::fs::canonicalize(&root).unwrap();
+        assert_eq!(last_read(&state, &root), None);
+        read(&root.join("a.cbz"));
+        read(&root.join("b.cbz"));
+        read(&d.join("outside.cbz"));
+        assert_eq!(last_read(&state, &root), Some(root_c.join("b.cbz")));
+        // b deleted, then renamed: a, read before it, is the one to go on with.
+        std::fs::remove_file(root.join("b.cbz")).unwrap();
+        assert_eq!(last_read(&state, &root), Some(root_c.join("a.cbz")));
+        std::fs::rename(root.join("a.cbz"), root.join("a2.cbz")).unwrap();
+        assert_eq!(last_read(&state, &root), None);
+        // A chapter online read after c: the comic is what goes on, even once c is gone.
+        read(&root.join("c.cbz"));
+        read(Path::new("pica:x:1"));
+        assert_eq!(last_read(&state, &root), None);
+        read(&root.join("a2.cbz"));
+        std::fs::remove_file(root.join("a2.cbz")).unwrap();
+        assert_eq!(last_read(&state, &root), None);
         let _ = std::fs::remove_dir_all(&d);
     }
 }
