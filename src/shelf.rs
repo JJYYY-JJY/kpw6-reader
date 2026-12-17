@@ -163,9 +163,10 @@ pub fn scan(dir: &Path) -> Result<Vec<Item>, String> {
 }
 
 /// The books among `items` in reading order (by name, as `scan` lists them), whatever order the
-/// shelf shows: reading on goes to the next volume, never to the one read before.
+/// shelf shows: reading on goes to the next volume, never to the one read before, and passes over
+/// one that does not open (no pages: a broken or half-copied archive).
 pub fn reading_order(items: &[Item]) -> Vec<Item> {
-    let mut books: Vec<Item> = items.iter().filter(|b| matches!(b.kind, Kind::Book(_))).cloned().collect();
+    let mut books: Vec<Item> = items.iter().filter(|b| matches!(b.kind, Kind::Book(n) if n > 0)).cloned().collect();
     books.sort_by(|a, b| natural_cmp(&a.name, &b.name));
     books
 }
@@ -310,11 +311,9 @@ mod tests {
             by_recent.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(),
             ["Vol 10", "Series", "Vol 2", "bad", "Book"]
         );
-        // Reading on still goes by name: Vol 2, then Vol 10 (the folder is not a book).
-        assert_eq!(
-            reading_order(&by_recent).iter().map(|i| i.name.as_str()).collect::<Vec<_>>(),
-            ["bad", "Book", "Vol 2", "Vol 10"]
-        );
+        // Reading on still goes by name: Vol 2, then Vol 10 (the folder is not a book, and the
+        // archives that do not open are passed over).
+        assert_eq!(reading_order(&by_recent).iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["Vol 2", "Vol 10"]);
         // Nothing read (no progress file): the order stays as it is.
         sort_recent(&mut by_recent, &d.join("none.txt"));
         assert_eq!(

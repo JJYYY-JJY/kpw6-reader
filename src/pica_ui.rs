@@ -2856,6 +2856,25 @@ impl App {
                     }
                     return match it.kind {
                         shelf::Kind::Folder(_) => self.open_shelf(&it.path, &it.name),
+                        // Listed as not opening: listed again (it may have been copied whole
+                        // since), else said plainly rather than as the archive's own error.
+                        shelf::Kind::Book(0) => {
+                            self.refresh_shelf();
+                            let again = match self.stack.last() {
+                                Some(View::List(l)) => l
+                                    .local
+                                    .iter()
+                                    .position(|x| x.path == it.path && matches!(x.kind, shelf::Kind::Book(n) if n > 0)),
+                                _ => None,
+                            };
+                            match again {
+                                Some(k) => self.read_local(k),
+                                None => Err(format!(
+                                    "「{}」打不开：里面没有图片，或者不是完整的 ZIP（可能没拷完，在电脑上重新拷一次试试）。",
+                                    it.name
+                                )),
+                            }
+                        }
                         shelf::Kind::Book(_) => self.read_local(i),
                     };
                 }
@@ -4466,6 +4485,32 @@ mod tests {
         assert!(matches!(a.stack.last(), Some(View::Message(m)) if m.ends_with(LOGIN_HINT)));
         a.save_downloads();
         assert_eq!(std::fs::read_to_string(dir.join("downloads.tsv")).unwrap(), format!("{first}\t1,2,3\n{next}\t1\n"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A broken or half-copied archive on the shelf (listed as not opening): tapping it says so in
+    /// plain words, and once it is copied whole it opens from the same listing.
+    #[test]
+    fn a_broken_archive_on_the_shelf_says_so() {
+        if Fonts::for_test().is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("kpw6-shelf-broken-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let shelf = dir.join("comics");
+        std::fs::create_dir_all(&shelf).unwrap();
+        std::fs::write(shelf.join("a.cbz"), b"half a zip").unwrap();
+        let mut a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
+        a.no_covers = true;
+        a.open_shelf(&shelf, "本地漫画").unwrap();
+        let depth = a.stack.len();
+        let e = a.act(Act::Open(0)).err().unwrap();
+        assert!(e.starts_with("「a」打不开"), "{e}");
+        assert_eq!(a.stack.len(), depth);
+        // Copied again, whole: it is listed again and opened (here, with no screen to read on).
+        std::fs::write(shelf.join("a.cbz"), crate::book::tests::zip(&[("1.png", b"png", false)])).unwrap();
+        let e = a.act(Act::Open(0)).err().unwrap();
+        assert!(e.contains("没有屏幕"), "{e}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
