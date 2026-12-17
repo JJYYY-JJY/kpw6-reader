@@ -398,7 +398,10 @@ pub fn comments_from(data: &Value) -> Result<Comments> {
             items.push(c);
         }
     }
-    Ok(Comments { items, page, pages: n(c, "pages").max(1), total: n(c, "total") })
+    // A page with no comments at all (not even hidden ones) is past the end, whatever the server
+    // counts: no more pages, so 下一页 there asks for nothing.
+    let pages = if docs.is_empty() { page } else { n(c, "pages").max(1) };
+    Ok(Comments { items, page, pages, total: n(c, "total") })
 }
 
 /// Chapters of one `eps?page=` response. The server lists them newest first, `limit` per page,
@@ -1335,6 +1338,17 @@ mod tests {
         assert_eq!((a[39].order, a[39].title.as_str()), (6, "第6话"));
         assert_eq!(b.iter().map(|e| e.order).collect::<Vec<_>>(), [5, 4, 3, 2, 1]);
         assert!(b.iter().all(|e| e.title == format!("第{}话", e.order)));
+    }
+
+    /// A comments page with nothing on it ends the comments, however many pages the server counts;
+    /// a page whose comments are all hidden does not.
+    #[test]
+    fn an_empty_comments_page_is_the_last() {
+        let d = |docs: Value| json!({ "comments": { "docs": docs, "page": 3, "pages": 1000, "total": 20000 } });
+        assert_eq!(comments_from(&d(json!([]))).unwrap().pages, 3);
+        let hidden = comments_from(&d(json!([{ "_id": "a", "content": "x", "hide": true }]))).unwrap();
+        assert!(hidden.items.is_empty());
+        assert_eq!(hidden.pages, 1000);
     }
 
     /// Page and per-page numbers no server sends number no chapter past the total, and do not
