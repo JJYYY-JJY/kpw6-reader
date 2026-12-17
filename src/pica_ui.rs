@@ -711,6 +711,9 @@ struct App {
     /// A download ran out of space while the reader was open (chapters it got): said once
     /// the reader is closed.
     low_space: Option<usize>,
+    /// A download stopped for an expired login while the reader was open: said once the
+    /// reader is closed (on top of the comic screen it returns to).
+    logged_out: bool,
     /// What downloads.tsv holds (written when the downloads change; None: not written yet, so
     /// the first save always writes).
     dl_saved: Option<String>,
@@ -798,6 +801,7 @@ impl App {
             shown: None,
             prev_dark: 0,
             low_space: None,
+            logged_out: false,
             dl_saved: None,
             updates: RefCell::new(None),
             updates_rx: None,
@@ -3386,7 +3390,7 @@ impl App {
                 self.low_space = Some(st.eps_done);
             }
             if st.logged_out {
-                self.say_logged_out();
+                self.logged_out = true;
             }
         }
     }
@@ -3554,6 +3558,13 @@ impl App {
         self.d = Some(d);
         self.t = Some(t);
         self.shown = None;
+        self.after_reading();
+        r
+    }
+
+    /// Back from the reader: the comic screen brought up to date, then what the downloads had
+    /// to say meanwhile on top of it.
+    fn after_reading(&mut self) {
         if let Some(View::Comic(mut v)) = self.stack.pop() {
             self.focus_last(&mut v);
             // Chapters read in full (or downloaded meanwhile) are here now.
@@ -3561,7 +3572,9 @@ impl App {
             self.stack.push(View::Comic(v));
         }
         self.say_low_space();
-        r
+        if std::mem::take(&mut self.logged_out) {
+            self.say_logged_out();
+        }
     }
 
     /// Downloads stopped for an expired login: the login hint, once (a new login goes on).
@@ -4436,6 +4449,45 @@ mod tests {
         assert!(matches!(a.stack.last(), Some(View::Message(m)) if m.ends_with(LOGIN_HINT)));
         a.save_downloads();
         assert_eq!(std::fs::read_to_string(dir.join("downloads.tsv")).unwrap(), format!("{first}\t1,2,3\n{next}\t1\n"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A download the expired login stopped while the reader was open: the hint comes up over
+    /// the comic screen once the reader is closed (not lost with the reader's screen).
+    #[test]
+    fn an_expired_login_while_reading_is_said_after() {
+        if Fonts::for_test().is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("kpw6-read-expired-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
+        a.no_covers = true;
+        let c = comic(7);
+        a.stack.push(View::Comic(ComicView {
+            comic: c.clone(),
+            desc: String::new(),
+            eps: vec![Ep { order: 1, title: String::new() }],
+            screen: 0,
+            offline: false,
+            fav: None,
+            liked: None,
+            done: HashSet::new(),
+            comments: 0,
+            rev: false,
+            updated: String::new(),
+        }));
+        let r = a.take_downloads();
+        r.ended.borrow_mut().push((c.id.clone(), DlStatus { finished: true, logged_out: true, ..Default::default() }));
+        a.put_downloads(r);
+        a.after_reading();
+        assert!(matches!(a.stack.last(), Some(View::Message(m)) if m.ends_with(LOGIN_HINT)));
+        let under = &a.stack[a.stack.len() - 2];
+        assert!(matches!(under, View::Comic(v) if v.comic.id == c.id), "the comic screen went");
+        // Said once.
+        a.stack.pop();
+        a.after_reading();
+        assert!(matches!(a.stack.last(), Some(View::Comic(_))));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
