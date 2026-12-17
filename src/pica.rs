@@ -65,6 +65,9 @@ impl Default for Net {
     }
 }
 
+/// In every Error::Auth's text: how a message passed on as text is known for one.
+pub const LOGGED_OUT: &str = "未登录或登录已过期";
+
 #[derive(Debug)]
 pub enum Error {
     /// Not logged in, or the token expired.
@@ -75,7 +78,7 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Error::Auth(m) => write!(f, "{m}（未登录或登录已过期：运行 kpw6 pica login 邮箱）"),
+            Error::Auth(m) => write!(f, "{m}（{LOGGED_OUT}：运行 kpw6 pica login 邮箱）"),
             Error::Other(m) => f.write_str(m),
         }
     }
