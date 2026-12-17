@@ -1169,21 +1169,31 @@ pub(crate) fn save_downloads(dir: &Path, text: &str) {
 }
 
 /// The downloads left under way last time, with the chapters already complete taken out
-/// (comics with none left are dropped).
+/// (comics with none left are dropped). A comic on two lines (a chapter asked for while its
+/// comic was downloading waits in the queue on its own) is one download, its first line's place.
 pub(crate) fn load_downloads(dir: &Path) -> Vec<(String, Vec<u64>)> {
     let text = crate::atomic::read_text(&dir.join(DOWNLOADS)).unwrap_or_default();
     let mut out: Vec<(String, Vec<u64>)> = Vec::new();
     for line in text.lines() {
         let Some((id, orders)) = line.split_once('\t') else { continue };
-        if id.len() != 24 || !id.bytes().all(|b| b.is_ascii_hexdigit()) || out.iter().any(|o| o.0 == id) {
+        if id.len() != 24 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
             continue;
         }
+        let k = match out.iter().position(|o| o.0 == id) {
+            Some(k) => k,
+            None => {
+                out.push((id.to_string(), Vec::new()));
+                out.len() - 1
+            }
+        };
         let done = complete_eps(dir, id);
-        let todo: Vec<u64> = orders.split(',').filter_map(parse_ep).filter(|o| !done.contains(o)).collect();
-        if !todo.is_empty() {
-            out.push((id.to_string(), todo));
+        for o in orders.split(',').filter_map(parse_ep) {
+            if !done.contains(&o) && !out[k].1.contains(&o) {
+                out[k].1.push(o);
+            }
         }
     }
+    out.retain(|o| !o.1.is_empty());
     out
 }
 
@@ -2054,11 +2064,24 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let (a, b) = ("a00000000000000000000001", "b00000000000000000000002");
         let text = downloads_text(&[(a, &[1, 2, 3]), (b, &[7])]);
-        save_downloads(&dir, &format!("{text}../x\t1\n{a}\t9\nbad line\n"));
+        save_downloads(&dir, &format!("{text}../x\t1\nbad line\n"));
         assert_eq!(load_downloads(&dir), vec![(a.to_string(), vec![1, 2, 3]), (b.to_string(), vec![7])]);
         save_downloads(&dir, "");
         assert!(!dir.join(DOWNLOADS).exists() && load_downloads(&dir).is_empty());
         save_downloads(&dir, "");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A chapter asked for while its comic downloads waits in the queue on a line of its own:
+    /// after a restart it is still there, with the comic's other chapters (each once).
+    #[test]
+    fn a_comic_on_two_download_lines_keeps_both() {
+        let dir = std::env::temp_dir().join(format!("kpw6-dls2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b) = ("a00000000000000000000001", "b00000000000000000000002");
+        save_downloads(&dir, &downloads_text(&[(a, &[1, 2, 2]), (b, &[7]), (a, &[2, 5]), (b, &[])]));
+        assert_eq!(load_downloads(&dir), vec![(a.to_string(), vec![1, 2, 5]), (b.to_string(), vec![7])]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
