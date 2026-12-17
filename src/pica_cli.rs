@@ -637,14 +637,20 @@ pub(crate) fn chapter(
         }
     }
     let c = c.ok_or("没有缓存的页面列表，需要联网")?;
-    let (title, media) = c.pages(id, order)?;
+    let (title, media, short) = c.pages(id, order)?;
     let pages: Vec<(String, String)> =
         media.iter().enumerate().map(|(i, m)| (format!("{:04}.{}", i + 1, ext_of(&m.name)), m.url.clone())).collect();
     let mut text = format!("title\t{}\n", title.replace(['\t', '\n'], " "));
     for (f, u) in &pages {
         text += &format!("{f}\t{u}\n");
     }
-    save(&manifest, &text)?;
+    // Fewer images than the replies count (a page that came back empty): read what came, but do
+    // not keep the list, or the chapter would count as downloaded whole and never be listed again.
+    if short {
+        eprintln!("pica: {id}/{order}: fewer images listed than counted, not keeping the list");
+    } else {
+        save(&manifest, &text)?;
+    }
     Ok((title, pages))
 }
 
