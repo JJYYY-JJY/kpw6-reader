@@ -177,6 +177,24 @@ struct ListView {
     sort: &'static str,
 }
 
+impl ListView {
+    /// Add server page `page` (of which `hidden` comics were left out by 屏蔽分类). A page that
+    /// brings nothing, not even a hidden comic, is past the end, whatever the server counts: the
+    /// list ends there and its total is what it holds, so a tap at its end asks for no more pages
+    /// (up to 5 a tap) and the footer counts only screens there are.
+    fn take_page(&mut self, got: Listing, hidden: usize, page: u64) {
+        self.total = self.total.saturating_sub(hidden);
+        self.server_page = page;
+        if got.comics.is_empty() && hidden == 0 {
+            self.server_pages = page;
+            self.total = self.items.len();
+            return;
+        }
+        self.items.extend(got.comics);
+        self.server_pages = got.pages.max(page);
+    }
+}
+
 struct ComicView {
     comic: Comic,
     desc: String,
@@ -3428,10 +3446,7 @@ impl App {
             }
             let (got, hidden) = self.fetch_list(&src, page, sort)?;
             if let Some(View::List(l)) = self.stack.last_mut() {
-                l.total = l.total.saturating_sub(hidden);
-                l.items.extend(got.comics);
-                l.server_page = page;
-                l.server_pages = got.pages.max(page);
+                l.take_page(got, hidden, page);
             }
         }
         match self.stack.last_mut() {
@@ -4383,6 +4398,33 @@ mod tests {
         a.act(Act::Block("分类3".into())).unwrap();
         assert_eq!(std::fs::read_to_string(dir.join("blocked.txt")).unwrap(), "分类1\n分类2\n分类3\n");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A server that counts more pages than it has: the first empty page ends the list, so a tap
+    /// at its end fetches nothing more and the footer stops at the screens there are. A page whose
+    /// comics 屏蔽分类 all hid is not the end.
+    #[test]
+    fn an_empty_server_page_ends_the_list() {
+        let page = |comics: Vec<Comic>| Listing { comics, page: 2, pages: 1_000_000, total: 0 };
+        let mut l = ListView {
+            title: String::new(),
+            src: Source::All,
+            items: (0..20).map(comic).collect(),
+            total: 20_000_000,
+            server_page: 1,
+            server_pages: 1_000_000,
+            screen: 0,
+            local: vec![],
+            right: String::new(),
+            confirm: None,
+            sort: "",
+        };
+        l.take_page(page(vec![]), 20, 2);
+        assert_eq!((l.items.len(), l.total, l.server_page, l.server_pages), (20, 19_999_980, 2, 1_000_000));
+        l.take_page(page((20..25).map(comic).collect()), 0, 3);
+        assert_eq!((l.items.len(), l.server_page, l.server_pages), (25, 3, 1_000_000));
+        l.take_page(page(vec![]), 0, 4);
+        assert_eq!((l.items.len(), l.total, l.server_page, l.server_pages), (25, 25, 4, 4));
     }
 
     /// A chapter count no comic has (a broken reply, or a damaged digit in recent.tsv) is taken as
