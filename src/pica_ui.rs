@@ -2681,16 +2681,37 @@ impl App {
                 let _ = pica_cli::save(&cdir.join("eps.tsv"), &text);
                 (comic, raw, eps, false)
             }
+            // Offline from what is saved. A comic downloaded without ever being opened online (a
+            // 追更 download, or `kpw6 pica get`) has no details or chapter list saved: its
+            // complete chapters still read, under the id and the chapters' own titles.
             Err(e) => {
                 let raw: serde_json::Value = crate::atomic::read_text(&cdir.join("comic.json"))
                     .ok()
                     .and_then(|t| serde_json::from_str(&t).ok())
-                    .ok_or(e.clone())?;
-                let eps = saved_eps();
+                    .filter(|v: &serde_json::Value| v.is_object())
+                    .unwrap_or_default();
+                let mut eps = saved_eps();
+                if eps.is_empty() {
+                    let mut here: Vec<u64> = pica_cli::complete_eps(&self.dir, id).into_iter().collect();
+                    here.sort_unstable();
+                    eps = here
+                        .into_iter()
+                        .map(|order| {
+                            let title = crate::atomic::read_text(&cdir.join(order.to_string()).join("pages.tsv"))
+                                .ok()
+                                .and_then(|t| t.lines().next()?.strip_prefix("title\t").map(|s| s.trim().to_string()))
+                                .filter(|t| !t.is_empty())
+                                .unwrap_or_else(|| format!("第 {order} 话"));
+                            Ep { order, title }
+                        })
+                        .collect();
+                }
                 if eps.is_empty() {
                     return Err(e);
                 }
-                (Comic { id: id.to_string(), ..pica::comic_from(&raw) }, raw, eps, true)
+                let comic = pica::comic_from(&raw);
+                let title = if comic.title.is_empty() { id.to_string() } else { comic.title.clone() };
+                (Comic { id: id.to_string(), title, ..comic }, raw, eps, true)
             }
         };
         let desc = raw.get("description").and_then(|d| d.as_str()).unwrap_or_default().trim().to_string();
@@ -4453,6 +4474,36 @@ mod tests {
         assert_eq!(v.eps.iter().map(|e| e.order).collect::<Vec<_>>(), [1, 2]);
         assert!(!v.offline);
         assert_eq!(std::fs::read_to_string(cdir.join("eps.tsv")).unwrap(), "1\t第一话\n2\t第二话\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A comic downloaded without ever being opened online (no details or chapter list saved)
+    /// still opens offline, with its complete chapters under their own titles.
+    #[test]
+    fn a_downloaded_comic_with_no_details_opens_offline() {
+        if Fonts::for_test().is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("kpw6-no-details-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let id = "abcdefabcdefabcdefabcdef";
+        let cdir = dir.join("cache").join(id);
+        for (order, title) in [(1, "title\t序章\n"), (3, "title\t \n")] {
+            let edir = cdir.join(order.to_string());
+            std::fs::create_dir_all(&edir).unwrap();
+            std::fs::write(edir.join("0001.jpg"), [0u8; 3000]).unwrap();
+            std::fs::write(edir.join("pages.tsv"), format!("{title}0001.jpg\thttp://x/1\n")).unwrap();
+        }
+        // Started, not finished: not offered.
+        std::fs::create_dir_all(cdir.join("2")).unwrap();
+        std::fs::write(cdir.join("2").join("pages.tsv"), "title\tB\n0001.jpg\thttp://x/2\n").unwrap();
+        std::fs::write(cdir.join("comic.json"), "{damaged").unwrap();
+        let mut a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
+        a.open_comic(id).unwrap();
+        let Some(View::Comic(v)) = a.stack.last() else { panic!("no comic view") };
+        assert!(v.offline && v.comic.title == id);
+        let eps: Vec<(u64, &str)> = v.eps.iter().map(|e| (e.order, e.title.as_str())).collect();
+        assert_eq!(eps, [(1, "序章"), (3, "第 3 话")]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
