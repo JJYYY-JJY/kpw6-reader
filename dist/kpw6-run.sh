@@ -148,8 +148,12 @@ if ! mkdir "$ST/lock" 2>/dev/null; then
     rm -rf "$ST/lock"
     mkdir "$ST/lock" 2>/dev/null || { echo "lock race, try again" >&2; exit 1; }
 fi
-echo $$ >"$ST/lock/pid"
-write_rescue || { rm -rf "$ST/lock"; exit 1; }
+# [OWN] /var/tmp is a small tmpfs: if it is full, say so and stop before touching anything.
+full() { echo "cannot write to $ST: is /var/tmp full? ($*)" >&2; }
+# A failed redirection on ":" (a special builtin) would end the whole script: use "true".
+mark() { true 2>/dev/null >"$ST/$1"; }
+echo $$ >"$ST/lock/pid" || { full "lock"; rm -rf "$ST/lock"; exit 1; }
+write_rescue || { full "rescue.sh"; rm -f "$ST/rescue.sh.tmp"; rm -rf "$ST/lock"; exit 1; }
 
 # ---------------------------------------------------------------- traps + sentinel BEFORE touching anything [OWN]
 # From here on every exit path runs rescue.sh (idempotent; also releases the lock).
@@ -184,7 +188,8 @@ fi
 
 [ -x "$APP_SRC" ] || [ -f "$APP_SRC" ] || { echo "no such app: $APP_SRC" >&2; exit 1; }
 APP_BIN="$ST/$(basename "$APP_SRC")"
-cp -pf "$APP_SRC" "$APP_BIN" && chmod 755 "$APP_BIN" || exit 1                        # [KO 33-34, 150-154]
+# [KO 33-34, 150-154]; [OWN] a copy that failed half way is removed, so it does not keep using the RAM
+if ! { cp -pf "$APP_SRC" "$APP_BIN" && chmod 755 "$APP_BIN"; }; then rm -f "$APP_BIN"; full "copying $APP_SRC"; exit 1; fi
 
 case "$(lipc-get-prop com.lab126.blanket load 2>/dev/null)" in                         # [KO device.lua:329-353]
     *ad_screensaver*) SO=1 ;; *) SO=0 ;;
@@ -193,20 +198,22 @@ esac
 log "takeover: FW=$FW_VERSION SO=$SO app=$APP_BIN"
 
 # ---------------------------------------------------------------- takeover (KOReader order). Marker first, action second.
-if [ -f "$PASSFILE" ]; then : >"$ST/passcode"; rm -f "$PASSFILE"; fi                 # [KO 212-216]
-cat "$FB" >"$ST/fb.dump" 2>/dev/null                                                 # [KO 265]
-: >"$ST/pillow";  lipc-set-prop com.lab126.pillow disableEnablePillow disable         # [KO 273]
-: >"$ST/awesome"; killall -STOP awesome                                               # [KO 287]
+# [OWN] The action only if its marker was written: rescue.sh undoes only what is marked, and a
+# full /var/tmp must not leave the passcode removed or a job stopped for good.
+if [ -f "$PASSFILE" ]; then { mark passcode || { full "passcode"; exit 1; }; } && rm -f "$PASSFILE"; fi   # [KO 212-216]
+cat "$FB" >"$ST/fb.dump" 2>/dev/null || rm -f "$ST/fb.dump"                          # [KO 265]; [OWN] no half dump
+mark pillow && lipc-set-prop com.lab126.pillow disableEnablePillow disable        # [KO 273]
+mark awesome; killall -STOP awesome                                                   # [KO 287] (rescue CONTs it anyway)
 JOBS=""
 [ -f /etc/upstart/statusbar.conf ] && JOBS="statusbar"                                # [KO 79-83] (PR #15846, PW6 5.17/5.19)
 [ "$STOP_RAM_JOBS" = 1 ] && JOBS="$JOBS $RAM_JOBS"                                     # [KO 78]
 for j in $JOBS; do                                                                    # [KO 309-311]
     # [OWN] only stop (and later restart) jobs that were actually running; record before stopping
     if command -v status >/dev/null 2>&1 && ! status "$j" 2>/dev/null | grep -q 'start/'; then continue; fi
-    grep -qx "$j" "$ST/jobs" 2>/dev/null || echo "$j" >>"$ST/jobs"
+    grep -qx "$j" "$ST/jobs" 2>/dev/null || echo "$j" 2>/dev/null >>"$ST/jobs" || { log "could not record $j, left running"; continue; }
     stop "$j" >/dev/null 2>&1
 done
-: >"$ST/volumd";  killall -STOP volumd 2>/dev/null                                    # [KO 323-327] no USBMS while we run
+mark volumd;  killall -STOP volumd 2>/dev/null                                    # [KO 323-327] no USBMS while we run
 
 # ---------------------------------------------------------------- powerd events [KO base input/input-kindle.h:144-151, device.lua:758-835]
 rm -f "$ST/fifo"; mkfifo "$ST/fifo" || exit 1
