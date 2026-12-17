@@ -445,8 +445,9 @@ pub fn image_url(file_server: &str, path: &str) -> String {
     u.replace("static/static", "static").replace("static/tobeimg/", "static/").replace("static/tobs/", "static/")
 }
 
-/// Images of one `pages?page=` response, in reading order, and the number of response pages.
-pub fn pages_from(data: &Value) -> Result<(Vec<Media>, u64, String)> {
+/// Images of one `pages?page=` response, in reading order, the number of response pages, the
+/// chapter's title and its number of images (0 when the reply does not say).
+pub fn pages_from(data: &Value) -> Result<(Vec<Media>, u64, String, u64)> {
     let p = data.get("pages").ok_or_else(|| other("响应里没有 pages"))?;
     let docs = p.get("docs").and_then(Value::as_array).ok_or_else(|| other("响应里没有 pages.docs"))?;
     let mut out = Vec::new();
@@ -470,7 +471,7 @@ pub fn pages_from(data: &Value) -> Result<(Vec<Media>, u64, String)> {
         out.push(Media { url, name });
     }
     let ep_title = data.get("ep").map(|e| s(e, "title")).unwrap_or_default();
-    Ok((out, n(p, "pages").max(1), ep_title))
+    Ok((out, n(p, "pages").max(1), ep_title, n(p, "total")))
 }
 
 /// Seconds until a JWT's `exp`, if the token is one (no signature check: display only).
@@ -804,13 +805,17 @@ impl Client {
         let (mut all, mut title) = (Vec::new(), String::new());
         let mut page = 1;
         loop {
-            let (media, pages, t) =
+            let (media, pages, t, total) =
                 pages_from(&self.call("GET", &format!("comics/{id}/order/{order}/pages?page={page}"), None)?)?;
             if title.is_empty() {
                 title = t;
             }
             all.extend(media);
-            if page >= pages || page >= 100 {
+            // Every image the reply counts is here: no more pages, whatever its page count says
+            // (one that counts too many would cost a request per empty page, up to 100). An empty
+            // page short of that count does not end the chapter.
+            let got_all = total > 0 && all.len() as u64 >= total;
+            if page >= pages || page >= 100 || got_all {
                 break;
             }
             page += 1;
@@ -1113,6 +1118,62 @@ mod tests {
             }
         });
         (api, seen)
+    }
+
+    /// A server for one chapter's images: `per_page[p - 1]` images on page p (none past the list),
+    /// replies counting `total` images in `pages` pages; counts the requests.
+    fn chapter_server(per_page: Vec<usize>, total: usize, pages: u64) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let api = format!("http://{}/", l.local_addr().unwrap());
+        let seen = Arc::new(AtomicUsize::new(0));
+        let n = seen.clone();
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let Ok(mut s) = s else { continue };
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match s.read(&mut tmp) {
+                        Ok(0) | Err(_) => break,
+                        Ok(k) => buf.extend_from_slice(&tmp[..k]),
+                    }
+                }
+                n.fetch_add(1, SeqCst);
+                let head = String::from_utf8_lossy(&buf);
+                let page: usize =
+                    head.split("page=").nth(1).and_then(|t| t.split(' ').next()?.parse().ok()).unwrap_or(1);
+                let before: usize = per_page.iter().take(page - 1).sum();
+                let docs: Vec<Value> = (0..per_page.get(page - 1).copied().unwrap_or(0))
+                    .map(|i| json!({ "media": { "fileServer": "https://s3.picacomic.com", "path": format!("p{}.jpg", before + i) } }))
+                    .collect();
+                let data = json!({ "pages": { "docs": docs, "total": total, "limit": 5, "page": page, "pages": pages }, "ep": { "title": "第1话" } });
+                let body = json!({ "code": 200, "message": "success", "data": data }).to_string();
+                let resp =
+                    format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+        (api, seen)
+    }
+
+    /// A chapter whose replies count too many pages stops once every image it counts is here; an
+    /// empty page in the middle does not end it early.
+    #[test]
+    fn a_chapter_stops_asking_once_every_image_is_here() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let id = "5822a6e3ad7ede654696e482";
+        let names = |m: &[Media]| m.iter().map(|m| m.name.clone()).collect::<Vec<_>>();
+        let (api, seen) = chapter_server(vec![5, 2], 7, 100);
+        let c = Client::new(Net { api, ..Net::default() }, Some("t".into())).unwrap();
+        let (title, got) = c.pages(id, 1).unwrap();
+        assert_eq!((title.as_str(), got.len(), seen.load(SeqCst)), ("第1话", 7, 2));
+        let (api, seen) = chapter_server(vec![5, 0, 5], 10, 3);
+        let c = Client::new(Net { api, ..Net::default() }, Some("t".into())).unwrap();
+        let (_, got) = c.pages(id, 1).unwrap();
+        assert_eq!(names(&got), (0..10).map(|i| format!("p{i}.jpg")).collect::<Vec<_>>());
+        assert_eq!(seen.load(SeqCst), 3);
     }
 
     #[test]
