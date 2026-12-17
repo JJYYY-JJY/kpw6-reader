@@ -5,6 +5,7 @@
 //! page when that page still exists. Writes go to a temporary file that is then renamed over the
 //! old one, so a crash or power loss leaves either the old or the new state, never a torn file.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -28,12 +29,7 @@ pub type Saved = (usize, usize, String);
 
 impl Progress {
     pub fn new(path: &Path, args: &[String]) -> Self {
-        let key = args
-            .iter()
-            .map(|a| fs::canonicalize(a).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| a.clone()))
-            .collect::<Vec<_>>()
-            .join("|");
-        Progress { path: path.to_path_buf(), key: clean(&key), keep: MAX_BOOKS }
+        Progress { path: path.to_path_buf(), key: key(args), keep: MAX_BOOKS }
     }
 
     /// Remember `n` of each kind in this file instead of `MAX_BOOKS`.
@@ -46,13 +42,7 @@ impl Progress {
     }
 
     pub fn load(&self) -> Option<Saved> {
-        self.lines().iter().find_map(|l| {
-            let mut f = l.split('\t');
-            if f.next()? != self.key {
-                return None;
-            }
-            Some((f.next()?.parse().ok()?, f.next()?.parse().ok()?, f.next()?.to_owned()))
-        })
+        self.lines().iter().find_map(|l| parse(l).filter(|(k, _)| *k == self.key).map(|(_, s)| s))
     }
 
     pub fn save(&self, file: usize, page: usize, name: &str) -> Result<(), String> {
@@ -70,6 +60,45 @@ impl Progress {
             .collect();
         crate::atomic::write(&self.path, (body.join("\n") + "\n").as_bytes())
             .map_err(|e| format!("{}: {e}", self.path.display()))
+    }
+}
+
+/// A book's key: its arguments made absolute.
+fn key(args: &[String]) -> String {
+    let key = args
+        .iter()
+        .map(|a| fs::canonicalize(a).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| a.clone()))
+        .collect::<Vec<_>>()
+        .join("|");
+    clean(&key)
+}
+
+/// One line of the file: (key, saved position).
+fn parse(l: &str) -> Option<(&str, Saved)> {
+    let mut f = l.split('\t');
+    let k = f.next()?;
+    Some((k, (f.next()?.parse().ok()?, f.next()?.parse().ok()?, f.next()?.to_owned())))
+}
+
+/// Every saved position, read from the file once: for a list of books (a shelf of hundreds
+/// would otherwise read the file once per book).
+pub struct Table(HashMap<String, Saved>);
+
+impl Table {
+    pub fn read(path: &Path) -> Self {
+        let mut m = HashMap::new();
+        for l in crate::atomic::read_text(path).unwrap_or_default().lines() {
+            if let Some((k, s)) = parse(l) {
+                // The file keeps the most recent first, and that is the one `load` finds.
+                m.entry(k.to_owned()).or_insert(s);
+            }
+        }
+        Table(m)
+    }
+
+    /// What `Progress::new(path, args).load()` would give.
+    pub fn get(&self, args: &[String]) -> Option<&Saved> {
+        self.0.get(&key(args))
     }
 }
 
@@ -103,6 +132,39 @@ fn clean(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_table_reads_what_load_reads() {
+        let d = std::env::temp_dir().join(format!("kpw6-progress-table-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("books")).unwrap();
+        let state = d.join("progress.txt");
+        let book = |n: &str| d.join("books").join(n).to_string_lossy().into_owned();
+        for n in ["a.cbz", "b.cbz", "c.cbz"] {
+            fs::write(book(n), b"x").unwrap();
+        }
+        // Nothing saved yet (no file).
+        assert_eq!(Table::read(&state).get(&[book("a.cbz")]), None);
+        Progress::new(&state, &[book("a.cbz")]).save(1, 0, "p1").unwrap();
+        Progress::new(&state, &[book("b.cbz")]).save(5, 2, "p5").unwrap();
+        Progress::new(&state, &[format!("pica:{}:1", "x")]).save(3, 0, "0004.jpg").unwrap();
+        // A stale line for a.cbz after its newest one, and lines that do not parse.
+        let text = fs::read_to_string(&state).unwrap();
+        let stale = format!("{}\t9\t9\told\n", fs::canonicalize(book("a.cbz")).unwrap().display());
+        fs::write(&state, format!("junk\n{text}{stale}{}\tx\t0\tbad\n", book("c.cbz"))).unwrap();
+        let t = Table::read(&state);
+        // A book named another way (a "..", a symbolic link) is the same book.
+        std::os::unix::fs::symlink(d.join("books"), d.join("link")).unwrap();
+        let other_way = d.join("link/../books/b.cbz").to_string_lossy().into_owned();
+        let linked = d.join("link/a.cbz").to_string_lossy().into_owned();
+        for args in [book("a.cbz"), book("b.cbz"), book("c.cbz"), other_way, linked, "pica:x:1".into(), "pica:y".into()]
+        {
+            let args = [args];
+            assert_eq!(t.get(&args).cloned(), Progress::new(&state, &args).load(), "{args:?}");
+        }
+        assert_eq!(t.get(&[book("a.cbz")]), Some(&(1, 0, "p1".to_string())));
+        let _ = fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn save_load_and_resolve() {

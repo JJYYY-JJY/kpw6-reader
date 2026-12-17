@@ -2408,6 +2408,7 @@ impl App {
                 local.iter().map(|i| i.name.as_str()).collect::<Vec<_>>().join(" | ")
             );
         }
+        let table = crate::progress::Table::read(state);
         let items: Vec<Comic> = local
             .iter()
             .map(|it| {
@@ -2425,7 +2426,7 @@ impl App {
                         } else {
                             "CBZ"
                         };
-                        let at = it.progress(state).map(|(p, _)| format!(" · 读到 {p}")).unwrap_or_default();
+                        let at = it.progress_in(&table).map(|(p, _)| format!(" · 读到 {p}")).unwrap_or_default();
                         (format!("{what} · {n} 页{at}"), format!("local:{}", it.arg()))
                     }
                 };

@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::book::{self, natural_cmp};
-use crate::progress::Progress;
+use crate::progress::Table;
 
 pub const DEFAULT_DIR: &str = "/mnt/us/comics";
 
@@ -35,8 +35,13 @@ impl Item {
 
     /// Where the reader left this book: (file, of how many), from the progress file `state`.
     pub fn progress(&self, state: &Path) -> Option<(usize, usize)> {
+        self.progress_in(&Table::read(state))
+    }
+
+    /// `progress` from a progress file already read: for a whole list of books.
+    pub fn progress_in(&self, table: &Table) -> Option<(usize, usize)> {
         let Kind::Book(n) = self.kind else { return None };
-        Progress::new(state, &[self.arg()]).load().map(|(f, _, _)| (f.min(n.saturating_sub(1)) + 1, n))
+        table.get(&[self.arg()]).map(|&(f, _, _)| (f.min(n.saturating_sub(1)) + 1, n))
     }
 }
 
@@ -178,6 +183,7 @@ pub fn sort_recent(items: &mut [Item], state: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::progress::Progress;
 
     #[test]
     fn covers_and_links() {
