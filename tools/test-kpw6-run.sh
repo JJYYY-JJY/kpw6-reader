@@ -158,4 +158,47 @@ launch APP_MODE=ok STOP_RAM_JOBS=1; wait "$W"; expect_rc $? 0
 [ "$(grep '^start ' "$T/calls" | sort | tr '\n' ' ')" = "start archive start tmd " ] || fail "started: $(grep '^start ' "$T/calls" | tr '\n' ' ')"
 check_restored ok
 
+# /var/tmp is a small tmpfs on the Kindle. A marker path that is a directory cannot be written,
+# just as when /var/tmp is full, without needing root to mount a tiny tmpfs here.
+setup "the app cannot be copied: nothing touched, no half copy left"
+printf '#!/bin/sh\nfor a; do last=$a; done\nhead -c 10 "$2" >"$last"; echo "cp: write error: No space left on device" >&2; exit 1\n' >"$T/bin/cp"; chmod 755 "$T/bin/cp"
+launch APP_MODE=ok; wait "$W"; rc=$?
+rm -f "$T/bin/cp"
+if [ $rc != 1 ] || ! grep -q "is /var/tmp full" "$T/out"; then fail "rc $rc, $(cat "$T/out")"; fi
+[ -z "$(line 'killall -STOP awesome')" ] || fail "took over anyway"
+[ -z "$(line 'lipc-set-prop com.lab126.pillow disableEnablePillow disable')" ] || fail "pillow disabled anyway"
+[ ! -e "$T/st/app" ] || fail "half copy left behind"
+[ ! -e "$T/st/lock" ] || fail "lock left behind"
+wait_for '[ -z "$(tagged)" ]' 5 || fail "processes left behind: $(tagged)"
+
+setup "the jobs list cannot be written: the jobs are left running"
+printf 'tmd\narchive\n' >"$T/running"
+mkdir -p "$T/st/jobs"
+launch APP_MODE=ok STOP_RAM_JOBS=1; wait "$W"; expect_rc $? 0
+! grep -q '^stop ' "$T/calls" || fail "stopped without a record: $(grep '^stop ' "$T/calls" | tr '\n' ' ')"
+rmdir "$T/st/jobs"
+check_restored ok
+
+setup "the passcode marker cannot be written: refused, passcode kept"
+: >"$T/passcode"
+mkdir -p "$T/st/passcode"
+launch APP_MODE=ok DISABLE_PASSCODE=1; wait "$W"; rc=$?
+if [ $rc != 1 ] || ! grep -q "is /var/tmp full" "$T/out"; then fail "rc $rc, $(cat "$T/out")"; fi
+[ -e "$T/passcode" ] || fail "passcode removed without a marker"
+[ -z "$(line 'app ok')" ] || fail "the app ran"
+[ -z "$(line 'killall -STOP awesome')" ] || fail "took over anyway"
+[ ! -e "$T/st/lock" ] || fail "lock left behind"
+wait_for '[ -z "$(tagged)" ]' 5 || fail "processes left behind: $(tagged)"
+
+setup "the screen dump is cut short: it does not go back on the screen"
+CAT=$(command -v cat)
+printf '#!/bin/sh\nif [ "$1" = "%s" ]; then head -c 3 "$1"; exit 1; fi\nexec %s "$@"\n' "$T/fb" "$CAT" >"$T/bin/cat"; chmod 755 "$T/bin/cat"
+launch APP_MODE=ok; wait "$W"; expect_rc $? 0
+rm -f "$T/bin/cat"
+[ "$(cat "$T/fb")" = APPDRAW ] || fail "a half dump was put on the screen: '$(cat "$T/fb")'"
+[ -n "$(line 'lipc-set-prop com.lab126.appmgrd start app://com.lab126.booklet.home')" ] || fail "home screen not started"
+[ ! -e "$T/st/fb.dump" ] || fail "dump left behind"
+[ ! -e "$T/st/lock" ] || fail "lock left behind"
+wait_for '[ -z "$(tagged)" ]' 5 || fail "processes left behind: $(tagged)"
+
 if [ $FAILS = 0 ]; then echo "kpw6-run.sh under $SHELL_CMD: all cases passed"; else echo "$FAILS failure(s)"; exit 1; fi
