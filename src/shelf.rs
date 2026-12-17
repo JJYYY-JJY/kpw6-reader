@@ -39,9 +39,16 @@ impl Item {
     }
 
     /// `progress` from a progress file already read: for a whole list of books.
+    ///
+    /// The page is found as the reader finds it when the book opens (`progress::resolve`): by
+    /// the saved page's name, so a page added or removed before it moves it, and a book whose
+    /// page is gone shows no place (it opens at the start). Only books with a saved place are
+    /// opened again to see their pages.
     pub fn progress_in(&self, table: &Table) -> Option<(usize, usize)> {
-        let Kind::Book(n) = self.kind else { return None };
-        table.get(&[self.arg()]).map(|&(f, _, _)| (f.min(n.saturating_sub(1)) + 1, n))
+        let Kind::Book(_) = self.kind else { return None };
+        let saved = table.get(&[self.arg()])?;
+        let names: Vec<String> = book::open(&[self.arg()]).ok()?.iter().map(book::Page::name).collect();
+        crate::progress::resolve(saved, &names).map(|(f, _)| (f + 1, names.len()))
     }
 }
 
@@ -264,6 +271,17 @@ mod tests {
         assert_eq!(vol2.progress(&state), None);
         Progress::new(&state, &[vol2.arg()]).save(1, 0, "p2.png").unwrap();
         assert_eq!(vol2.progress(&state), Some((2, 2)));
+        // A page added before it: the place follows the page, as the reader's does.
+        mk("Vol 2/p0.jpg", b"x");
+        let names: Vec<String> = book::open(&[vol2.arg()]).unwrap().iter().map(book::Page::name).collect();
+        let at = crate::progress::resolve(&Progress::new(&state, &[vol2.arg()]).load().unwrap(), &names);
+        assert_eq!(at, Some((2, 0)));
+        assert_eq!(vol2.progress(&state), Some((3, 3)));
+        // The page gone (renamed): no place, and the reader opens it at the start.
+        std::fs::rename(d.join("Vol 2/p2.png"), d.join("Vol 2/p2-renamed.png")).unwrap();
+        assert_eq!(vol2.progress(&state), None);
+        std::fs::rename(d.join("Vol 2/p2-renamed.png"), d.join("Vol 2/p2.png")).unwrap();
+        std::fs::remove_file(d.join("Vol 2/p0.jpg")).unwrap();
         // The last read first: Vol 10, then the folder (a chapter in it), then Vol 2; the rest as
         // they were.
         Progress::new(&state, &[d.join("Series/ch2").to_string_lossy().into_owned()]).save(0, 0, "1.jpg").unwrap();
