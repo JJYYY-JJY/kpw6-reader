@@ -129,8 +129,14 @@ fn decode_other(data: &[u8], webp: WebpDecoder, color: bool) -> Result<(Gray, Ve
         }
     } else if data.starts_with(b"\x89PNG\r\n\x1a\n") {
         decode_png(data, color)
+    } else if data.starts_with(b"GIF8") {
+        let check = |w: usize, h: usize, bytes: u64| {
+            check_size("gif", w as u64, h as u64)?;
+            check_bytes("gif", w, h, bytes)
+        };
+        super::gif::decode(data, check).map(|g| (g, vec![]))
     } else {
-        Err("unsupported image format (expected JPEG, WebP or PNG)".into())
+        Err("unsupported image format (expected JPEG, WebP, PNG or GIF)".into())
     }
 }
 

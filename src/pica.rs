@@ -1136,7 +1136,8 @@ mod tests {
         assert_eq!(c.image(&url).unwrap(), whole);
         assert_eq!(seen.load(SeqCst), 2);
         assert!(crate::book::bytes_whole(&whole) && !crate::book::bytes_whole(&whole[..100]));
-        assert!(!crate::book::bytes_whole(&[]) && crate::book::bytes_whole(b"GIF89a"));
+        // A format it has no end marker for counts as whole.
+        assert!(!crate::book::bytes_whole(&[]) && crate::book::bytes_whole(b"BM6\0\0\0"));
         // One that never comes whole (more than a KB after its end marker, say) still reads.
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/0001.jpg", l.local_addr().unwrap());
