@@ -309,9 +309,7 @@ fn set_net(net: &mut Net, k: &str, v: &str) -> Result<(), String> {
             }
         }
         // The server to talk to (tests point it at a local one; $KPW6_PICA_API wins over it).
-        "api" if v.starts_with("http://") || v.starts_with("https://") => {
-            net.api = if v.ends_with('/') { v.to_string() } else { format!("{v}/") };
-        }
+        "api" => net.api = api_url(v)?,
         "quality" => {
             if !["original", "high", "medium", "low"].contains(&v) {
                 return Err(format!("quality 只能是 original/high/medium/low，不是 {v}"));
@@ -321,6 +319,32 @@ fn set_net(net: &mut Net, k: &str, v: &str) -> Result<(), String> {
         _ => return Err(format!("没有 {k} 这个设置（可用：ip、proxy、quality、api）")),
     }
     Ok(())
+}
+
+/// The server address of an api= line, ending in '/', or why it cannot be used. One no request
+/// could reach (no host, a bad port, a space) would only show as a network error on every page,
+/// sending the reader to check the Wi-Fi rather than net.conf, so it is skipped instead.
+fn api_url(v: &str) -> Result<String, String> {
+    let bad = |why: &str| format!("api={v} 用不了：{why}");
+    let scheme = ["http://", "https://"]
+        .into_iter()
+        .find(|s| v.get(..s.len()).is_some_and(|p| p.eq_ignore_ascii_case(s)))
+        .ok_or_else(|| bad("要以 http:// 或 https:// 开头"))?;
+    let rest = &v[scheme.len()..];
+    let url = format!("{scheme}{rest}{}", if rest.ends_with('/') { "" } else { "/" });
+    let uri: ureq::http::Uri = url.parse().map_err(|_| bad("不是一个网址"))?;
+    let auth = uri.authority().ok_or_else(|| bad("没有服务器名"))?;
+    if uri.host().is_none_or(str::is_empty) || auth.as_str().contains('@') {
+        return Err(bad("没有服务器名"));
+    }
+    let after_host = auth.as_str().rsplit(']').next().unwrap_or_default();
+    if after_host.contains(':') && auth.port_u16().is_none_or(|p| p == 0) {
+        return Err(bad("端口不对"));
+    }
+    if uri.query().is_some() {
+        return Err(bad("不能带 ?"));
+    }
+    Ok(url)
 }
 
 /// net.conf's text for `net` (api= only when it is not the usual server).
@@ -2033,6 +2057,49 @@ pub(crate) mod tests {
         let mut n = Net::default();
         assert!(set_net(&mut n, "proxy", "http://").is_err());
         assert!(set_net(&mut n, "proxy", "socks5://127.0.0.1:1080").is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_api_line_no_request_could_reach_is_skipped() {
+        let mut n = Net::default();
+        for bad in [
+            "http://",
+            "https://",
+            "http:///x",
+            "http://exa mple.com",
+            "https://a.com:99999/",
+            "https://a.com:0/",
+            "https://a.com:x/",
+            "http://[::1",
+            "http://user@:80/",
+            "http://a.com/?x=1",
+            "ftp://a.com/",
+            "a.com",
+        ] {
+            assert!(set_net(&mut n, "api", bad).is_err(), "{bad} was taken");
+            assert_eq!(n.api, pica::API, "{bad} changed the server");
+        }
+        for (good, kept) in [
+            ("http://127.0.0.1:8765", "http://127.0.0.1:8765/"),
+            ("https://example.com/api/", "https://example.com/api/"),
+            ("HTTPS://Example.com", "https://Example.com/"),
+            ("http://[::1]:8080", "http://[::1]:8080/"),
+            ("http://[::1]", "http://[::1]/"),
+        ] {
+            set_net(&mut n, "api", good).unwrap_or_else(|e| panic!("{good}: {e}"));
+            assert_eq!(n.api, kept);
+        }
+        // In net.conf: skipped and said, and the usual server is used.
+        let dir = std::env::temp_dir().join(format!("kpw6-net-api-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("net.conf"), "quality=low\napi=http://exa mple.com\n").unwrap();
+        let bad = net_problems(&dir);
+        assert!(bad.len() == 1 && bad[0].contains("api=http://exa mple.com"), "{bad:?}");
+        if std::env::var_os("KPW6_PICA_API").is_none() {
+            assert_eq!((load_net(&dir).api.as_str(), load_net(&dir).quality.as_str()), (pica::API, "low"));
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
