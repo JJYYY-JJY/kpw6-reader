@@ -597,12 +597,15 @@ impl Client {
             let resp = match sent {
                 Ok(r) => r,
                 Err(e) => {
-                    last = format!("{}: {e}", host_of(&url));
+                    last = format!("{}: {e}{}", host_of(&url), clock_hint(&e));
                     if !before_sending(&e) {
                         maybe_sent = true;
                         if method == "POST" {
                             break;
                         }
+                    }
+                    if !worth_retrying(&e) {
+                        break;
                     }
                     continue;
                 }
@@ -824,7 +827,12 @@ impl Client {
                         errs.push(format!("{}: HTTP {}", host_of(u), r.status().as_u16()));
                         break;
                     }
-                    Err(e) => errs.push(format!("{}: {e}", host_of(u))),
+                    Err(e) => {
+                        errs.push(format!("{}: {e}{}", host_of(u), clock_hint(&e)));
+                        if !worth_retrying(&e) {
+                            break;
+                        }
+                    }
                 }
             }
             if i == 0 && urls.len() > 1 {
@@ -868,10 +876,55 @@ fn before_sending(e: &ureq::Error) -> bool {
     match e {
         ureq::Error::HostNotFound | ureq::Error::ConnectionFailed | ureq::Error::ConnectProxyFailed(_) => true,
         ureq::Error::Timeout(Timeout::Resolve | Timeout::Connect) => true,
+        // Turned down in the TLS handshake: the request itself never went out.
+        _ if bad_certificate(e).is_some() => true,
         ureq::Error::Io(io) => {
             matches!(io.kind(), ConnectionRefused | AddrNotAvailable | NetworkUnreachable | HostUnreachable)
         }
         _ => false,
+    }
+}
+
+/// Whether trying the same request again a few seconds later could go differently. A certificate
+/// the server's chain does not pass (a wrong Kindle clock, a Wi-Fi sign-in page answering for the
+/// server) or a request that cannot be made fails the same way every time: retrying only makes
+/// every page wait for it.
+fn worth_retrying(e: &ureq::Error) -> bool {
+    bad_certificate(e).is_none()
+        && !matches!(
+            e,
+            ureq::Error::BadUri(_)
+                | ureq::Error::Http(_)
+                | ureq::Error::InvalidProxyUrl
+                | ureq::Error::TooManyRedirects
+                | ureq::Error::RedirectFailed
+                | ureq::Error::BodyExceedsLimit(_)
+                | ureq::Error::Tls(_)
+        )
+}
+
+/// The certificate problem a failed request ran into, if that is what it was. ureq passes
+/// rustls's error on inside an io::Error from the TLS stream.
+fn bad_certificate(e: &ureq::Error) -> Option<&rustls::CertificateError> {
+    let tls = match e {
+        ureq::Error::Rustls(t) => Some(t),
+        ureq::Error::Io(io) => io.get_ref().and_then(|i| i.downcast_ref::<rustls::Error>()),
+        _ => None,
+    };
+    match tls {
+        Some(rustls::Error::InvalidCertificate(c)) => Some(c),
+        _ => None,
+    }
+}
+
+/// A hint after a certificate turned down for its dates: most likely the Kindle's own clock.
+fn clock_hint(e: &ureq::Error) -> &'static str {
+    use rustls::CertificateError::*;
+    match bad_certificate(e) {
+        Some(Expired | ExpiredContext { .. } | NotValidYet | NotValidYetContext { .. }) => {
+            "（证书的日期对不上：Kindle 的日期时间可能不对）"
+        }
+        _ => "",
     }
 }
 
@@ -922,6 +975,64 @@ pub fn parse_reply(status: u16, body: &[u8]) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A TLS server whose certificate no client trusts (tests/data/untrusted-*.der, made for
+    /// this test only), counting the handshakes started; returns its https address.
+    fn untrusted_tls_server() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let cert = rustls::pki_types::CertificateDer::from(include_bytes!("../tests/data/untrusted-cert.der").to_vec());
+        let key =
+            rustls::pki_types::PrivateKeyDer::Pkcs8(include_bytes!("../tests/data/untrusted-key.der").to_vec().into());
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let cfg = Arc::new(
+            rustls::ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert], key)
+                .unwrap(),
+        );
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let api = format!("https://{}/", l.local_addr().unwrap());
+        let tries = Arc::new(AtomicUsize::new(0));
+        let n = tries.clone();
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let Ok(mut s) = s else { continue };
+                n.fetch_add(1, SeqCst);
+                let mut conn = rustls::ServerConnection::new(cfg.clone()).unwrap();
+                let _ = conn.complete_io(&mut s);
+            }
+        });
+        (api, tries)
+    }
+
+    #[test]
+    fn a_certificate_turned_down_is_tried_once() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (api, tries) = untrusted_tls_server();
+        let c = Client::new(Net { api: api.clone(), ..Net::default() }, Some("t".into())).unwrap();
+        let t0 = std::time::Instant::now();
+        let e = c.call("GET", "categories", None).unwrap_err().to_string();
+        assert!(e.contains("试了 1 次") && e.contains("certificate"), "{e}");
+        assert_eq!(tries.load(SeqCst), 1, "{e}");
+        // Not a POST that may have reached the server: the handshake stopped it.
+        let lost = c.exchange("POST", "comics/x/favourite", None).unwrap_err();
+        assert!(!lost.maybe_sent && lost.msg.contains("试了 1 次"), "{}", lost.msg);
+        // An image from a host that is not mirrored: one try too.
+        let img = c.image(&format!("{api}x.jpg")).unwrap_err();
+        assert_eq!(tries.load(SeqCst), 3, "{img}");
+        assert!(t0.elapsed() < Duration::from_secs(2), "waited {:?}", t0.elapsed());
+        // A certificate turned down for its dates points at the Kindle's clock (as rustls's error
+        // arrives: inside an io::Error).
+        let expired = ureq::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            rustls::Error::InvalidCertificate(rustls::CertificateError::Expired),
+        ));
+        assert!(clock_hint(&expired).contains("日期") && !worth_retrying(&expired));
+        assert!(clock_hint(&ureq::Error::HostNotFound).is_empty() && worth_retrying(&ureq::Error::HostNotFound));
+    }
 
     /// A server that switches 收藏/喜欢 on each POST and then hangs up without answering (the
     /// reply lost on the way back), and tells the comic's state on GET. Counts the POSTs.
