@@ -397,7 +397,7 @@ fn err(e: pica::Error) -> String {
 /// A chapter that could not be opened: the reason, and the login hint when logging in would
 /// help (not logged in, or the server turned the token down: pica::Error::Auth as text).
 fn chapter_error(e: String, logged_in: bool) -> String {
-    if e.contains("未登录或登录已过期") {
+    if e.contains(pica::LOGGED_OUT) {
         LOGIN_HINT.into()
     } else if logged_in {
         e
@@ -461,7 +461,13 @@ impl ReaderDownloads {
                 st.pages
             );
             self.ended.borrow_mut().push((d.id.clone(), st.clone()));
-            *dl = None;
+            let ended = dl.take();
+            if st.logged_out {
+                if let Some(d) = ended {
+                    requeue_logged_out(&self.dir, &d, queue);
+                }
+                return false;
+            }
             if st.low_space {
                 if !queue.is_empty() {
                     outln!("download queue dropped ({} comics): low space", queue.len());
@@ -471,6 +477,25 @@ impl ReaderDownloads {
             }
         }
         start_next(&self.dir, dl, queue)
+    }
+}
+
+/// A download the server's login turned down: the chapters it did not get go back to the front
+/// of the queue (with any of the comic's waiting there), which waits for a new login.
+fn requeue_logged_out(dir: &Path, d: &Download, queue: &mut VecDeque<QueuedDownload>) {
+    let done = pica_cli::complete_eps(dir, &d.id);
+    let mut todo: Vec<u64> = d.orders.iter().copied().filter(|o| !done.contains(o)).collect();
+    if let Some(k) = queue.iter().position(|q| q.0 == d.id) {
+        let (_, more) = queue.remove(k).unwrap_or_default();
+        for o in more {
+            if !todo.contains(&o) {
+                todo.push(o);
+            }
+        }
+    }
+    if !todo.is_empty() {
+        outln!("download {} waits for a login ({} chapters)", d.id, todo.len());
+        queue.push_front((d.id.clone(), todo));
     }
 }
 
@@ -2164,6 +2189,8 @@ impl App {
         if matches!(self.stack.last(), Some(View::Message(m)) if m.ends_with(LOGIN_HINT)) {
             self.stack.pop();
         }
+        // Downloads that stopped for the expired login go on.
+        self.start_queued();
         Ok(Flow::Redraw(true))
     }
 
@@ -3358,6 +3385,9 @@ impl App {
             if st.low_space {
                 self.low_space = Some(st.eps_done);
             }
+            if st.logged_out {
+                self.say_logged_out();
+            }
         }
     }
 
@@ -3378,6 +3408,14 @@ impl App {
             st.pages,
             if st.finished { ", done" } else { "" }
         );
+        if st.finished && st.logged_out {
+            if let Some(d) = self.dl.take() {
+                requeue_logged_out(&self.dir, &d, &mut self.dl_queue);
+            }
+            self.say_logged_out();
+            self.render();
+            return self.present(false);
+        }
         if st.finished {
             self.dl = None;
             if st.low_space {
@@ -3524,6 +3562,13 @@ impl App {
         }
         self.say_low_space();
         r
+    }
+
+    /// Downloads stopped for an expired login: the login hint, once (a new login goes on).
+    fn say_logged_out(&mut self) {
+        if !matches!(self.stack.last(), Some(View::Message(m)) if m.ends_with(LOGIN_HINT)) {
+            self.stack.push(View::Message(format!("下载停了：{}", LOGIN_HINT)));
+        }
     }
 
     /// The message update_download gives when a download runs out of space, for one that did
@@ -4359,6 +4404,38 @@ mod tests {
         pica_cli::mark_kept(&dir, id);
         a.finish_deletes().unwrap();
         assert!(cdir.exists() && a.deleting.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A download the expired login stopped: its chapters wait at the front of the queue (the
+    /// next comic is not started, it would fail the same way), and the login hint says why.
+    #[test]
+    fn a_download_stopped_by_an_expired_login_waits_for_a_new_one() {
+        if Fonts::for_test().is_none() {
+            return;
+        }
+        let f = crate::pica_cli::tests::fake();
+        let dir = std::env::temp_dir().join(format!("kpw6-dl-expired-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("net.conf"), format!("api={}\n", f.api)).unwrap();
+        std::fs::write(dir.join("token"), "EXPIRED").unwrap();
+        let mut a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
+        a.no_covers = true;
+        let (first, next) = ("aaaaaaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbbbbbbbbbb");
+        a.dl_queue.push_back((first.into(), vec![1, 2]));
+        a.dl_queue.push_back((next.into(), vec![1]));
+        a.dl_queue.push_back((first.into(), vec![2, 3]));
+        a.start_queued();
+        let d = a.dl.as_ref().expect("started");
+        assert!(pica_cli::tests::finish(d, 20).logged_out);
+        a.update_download().unwrap();
+        assert!(a.dl.is_none(), "the next comic started");
+        let q: Vec<_> = a.dl_queue.iter().cloned().collect();
+        assert_eq!(q, [(first.to_string(), vec![1, 2, 3]), (next.to_string(), vec![1])]);
+        assert!(matches!(a.stack.last(), Some(View::Message(m)) if m.ends_with(LOGIN_HINT)));
+        a.save_downloads();
+        assert_eq!(std::fs::read_to_string(dir.join("downloads.tsv")).unwrap(), format!("{first}\t1,2,3\n{next}\t1\n"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

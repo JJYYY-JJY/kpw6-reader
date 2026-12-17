@@ -1259,6 +1259,9 @@ pub(crate) struct DlStatus {
     pub finished: bool,
     /// Stopped because the Kindle's storage ran low (MIN_FREE).
     pub low_space: bool,
+    /// Stopped because the server turned the login down (expired): every chapter left would
+    /// fail the same way, so they wait for a new login instead.
+    pub logged_out: bool,
 }
 
 /// Download chapters `orders` of comic `id` in the background, 2 pages at a time, one chapter
@@ -1329,6 +1332,11 @@ impl Download {
                     }
                     let list = match chapter(Some(&c), &dir, &idc, order) {
                         Ok((_, list)) => list,
+                        Err(e) if e.contains(pica::LOGGED_OUT) => {
+                            elog!("download {idc} chapter {order}: {e}; stopping until a new login");
+                            bump(&|s| s.logged_out = true);
+                            break;
+                        }
                         Err(e) => {
                             elog!("download {idc} chapter {order}: {e}");
                             // Wi-Fi went while asking: once more when it is back.
@@ -1989,6 +1997,21 @@ pub(crate) mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         d.status()
+    }
+
+    /// An expired login: the download stops at the first chapter the server turns down instead
+    /// of failing every chapter left, and says why.
+    #[test]
+    fn an_expired_login_stops_a_download() {
+        let f = fake();
+        let dir = dl_dir(&f, "dl-expired");
+        std::fs::write(dir.join("token"), "EXPIRED").unwrap();
+        let d = Download::start(&dir, "aaaaaaaaaaaaaaaaaaaaaaaa", vec![1, 2, 3]).unwrap();
+        let st = finish(&d, 20);
+        assert!(st.logged_out && !st.low_space, "{st:?}");
+        assert_eq!((st.eps_done, st.eps_failed, st.pages), (0, 0, 0));
+        assert!(f.image_hits.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A comic downloaded without being opened online: its details and chapter list are saved
