@@ -2658,7 +2658,22 @@ impl App {
             let (comic, raw) = info.map_err(err)?;
             Ok((comic, raw, eps.map_err(err)?))
         });
+        let saved_eps = || -> Vec<Ep> {
+            crate::atomic::read_text(&cdir.join("eps.tsv"))
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|l| {
+                    l.split_once('\t').and_then(|(o, t)| Some(Ep { order: o.parse().ok()?, title: t.into() }))
+                })
+                .collect()
+        };
         let (comic, raw, eps, offline) = match online {
+            // No chapters in the reply (a server hiccup): the ones saved before still show and
+            // read, and are not overwritten with nothing.
+            Ok((comic, raw, eps)) if eps.is_empty() => {
+                let _ = pica_cli::save(&cdir.join("comic.json"), &raw.to_string());
+                (comic, raw, saved_eps(), false)
+            }
             Ok((comic, raw, eps)) => {
                 let _ = pica_cli::save(&cdir.join("comic.json"), &raw.to_string());
                 let text: String =
@@ -2671,13 +2686,7 @@ impl App {
                     .ok()
                     .and_then(|t| serde_json::from_str(&t).ok())
                     .ok_or(e.clone())?;
-                let eps: Vec<Ep> = crate::atomic::read_text(&cdir.join("eps.tsv"))
-                    .unwrap_or_default()
-                    .lines()
-                    .filter_map(|l| {
-                        l.split_once('\t').and_then(|(o, t)| Some(Ep { order: o.parse().ok()?, title: t.into() }))
-                    })
-                    .collect();
+                let eps = saved_eps();
                 if eps.is_empty() {
                     return Err(e);
                 }
@@ -4397,6 +4406,53 @@ mod tests {
         a.stack.push(View::Cats { names: vec!["分类3".into()], screen: 0, block: true });
         a.act(Act::Block("分类3".into())).unwrap();
         assert_eq!(std::fs::read_to_string(dir.join("blocked.txt")).unwrap(), "分类1\n分类2\n分类3\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A reply with no chapters (a server hiccup) leaves a comic's saved chapters showing and
+    /// keeps them for reading offline.
+    #[test]
+    fn a_reply_with_no_chapters_keeps_the_saved_ones() {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let api = format!("http://{}/", l.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let Ok(mut s) = s else { continue };
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match s.read(&mut tmp) {
+                        Ok(0) | Err(_) => break,
+                        Ok(k) => buf.extend_from_slice(&tmp[..k]),
+                    }
+                }
+                let data = if String::from_utf8_lossy(&buf).contains("/eps") {
+                    serde_json::json!({ "eps": { "docs": [], "total": 0, "limit": 40, "page": 1, "pages": 1 } })
+                } else {
+                    serde_json::json!({ "comic": { "_id": "x", "title": "T", "epsCount": 2 } })
+                };
+                let body = serde_json::json!({ "code": 200, "message": "success", "data": data }).to_string();
+                let resp =
+                    format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+        let dir = std::env::temp_dir().join(format!("kpw6-no-eps-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("token"), "t").unwrap();
+        std::fs::write(dir.join("net.conf"), format!("api={api}\n")).unwrap();
+        let id = comic(1).id;
+        let cdir = dir.join("cache").join(&id);
+        std::fs::create_dir_all(&cdir).unwrap();
+        std::fs::write(cdir.join("eps.tsv"), "1\t第一话\n2\t第二话\n").unwrap();
+        let mut a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
+        a.open_comic(&id).unwrap();
+        let Some(View::Comic(v)) = a.stack.last() else { panic!("no comic view") };
+        assert_eq!(v.eps.iter().map(|e| e.order).collect::<Vec<_>>(), [1, 2]);
+        assert!(!v.offline);
+        assert_eq!(std::fs::read_to_string(cdir.join("eps.tsv")).unwrap(), "1\t第一话\n2\t第二话\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
