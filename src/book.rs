@@ -440,7 +440,8 @@ pub fn is_image(name: &str) -> bool {
 
 /// Natural order: digit runs compare by value ("p2" < "p10"), the rest by case-folded text.
 /// Full-width digits ("第１０話") are digits too, and so is a number in Chinese numerals right
-/// after 第 ("第十话" comes after "第九话" and level with "第10话").
+/// after 第 ("第十话" comes after "第九话" and level with "第10话"). 上, 中 and 下 ending a
+/// volume's name ("上卷", "(中)", "下") come in that order, not in code-point order (上 < 下 < 中).
 pub fn natural_cmp(a: &str, b: &str) -> Ordering {
     let (mut a, mut b) = (Tokens::new(a), Tokens::new(b));
     // Case and leading zeros only break ties ("Vol 2" < "vol 10"; "p01" next to "p1").
@@ -459,12 +460,12 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
                 tie = tie.then(la.cmp(&lb));
             }
             (x, y) => {
-                let (x, y) = (x.unwrap().ch(), y.unwrap().ch());
-                let o = x.to_ascii_lowercase().cmp(&y.to_ascii_lowercase());
+                let (x, y) = (x.unwrap(), y.unwrap());
+                let o = x.key().cmp(&y.key());
                 if o != Ordering::Equal {
                     return o;
                 }
-                tie = tie.then(x.cmp(&y));
+                tie = tie.then(x.ch().cmp(&y.ch()));
             }
         }
     }
@@ -475,14 +476,26 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
 enum Tok {
     Num(String, usize),
     Ch(char),
+    /// 上 (0), 中 (1) or 下 (2) marking a part of a volume.
+    Part(u32),
 }
 
 impl Tok {
-    /// A character to compare against a non-number by: a number sorts like the digit 0 would.
-    fn ch(self) -> char {
+    /// The character it was written with: a number counts as the digit 0.
+    fn ch(&self) -> char {
         match self {
             Tok::Num(..) => '0',
-            Tok::Ch(c) => c,
+            Tok::Ch(c) => *c,
+            Tok::Part(n) => ['上', '中', '下'][*n as usize],
+        }
+    }
+
+    /// What it sorts by against anything but another number: case-folded, and the three parts
+    /// together, in order, where 上 would be.
+    fn key(&self) -> u32 {
+        match self {
+            Tok::Part(n) => '上' as u32 * 4 + n,
+            t => t.ch().to_ascii_lowercase() as u32 * 4 + 3,
         }
     }
 }
@@ -570,6 +583,14 @@ impl Iterator for Tokens<'_> {
             return Some(Tok::Num(v.to_string(), n));
         }
         self.rest.next();
+        if let Some(n) = ['上', '中', '下'].iter().position(|&p| p == c) {
+            // Only where it ends the name or comes right before 卷/册/部/篇/集, a closing bracket or
+            // the extension: 上海 and 中国 stay words.
+            let ends = |c: Option<&char>| c.is_none_or(|c| "卷册冊部篇集)）]】」』.".contains(*c) || c.is_whitespace());
+            if ends(self.rest.peek()) {
+                return Some(Tok::Part(n as u32));
+            }
+        }
         Some(Tok::Ch(c))
     }
 }
@@ -823,6 +844,34 @@ mod tests {
         let mut v = vec!["第11话", "第十话", "第9话", "第二〇二三期", "第2024期"];
         v.sort_by(|a, b| natural_cmp(a, b));
         assert_eq!(v, ["第9话", "第十话", "第11话", "第二〇二三期", "第2024期"]);
+        // 上, 中 and 下 ending a volume's name; as words they are just text.
+        let mut v = vec![
+            "龙珠 下卷",
+            "龙珠 上卷",
+            "龙珠 中卷",
+            "B（下）",
+            "B（中）",
+            "B（上）",
+            "C 下.cbz",
+            "C 中.cbz",
+            "C 上.cbz",
+        ];
+        v.sort_by(|a, b| natural_cmp(a, b));
+        assert_eq!(
+            v,
+            [
+                "B（上）",
+                "B（中）",
+                "B（下）",
+                "C 上.cbz",
+                "C 中.cbz",
+                "C 下.cbz",
+                "龙珠 上卷",
+                "龙珠 中卷",
+                "龙珠 下卷"
+            ]
+        );
+        assert_eq!(natural_cmp("在中国", "在上海"), '中'.cmp(&'上'));
         // Not after 第, Chinese numerals are just text.
         assert_eq!(natural_cmp("三体", "九州"), '三'.cmp(&'九'));
         // A total order over a mix of everything.
@@ -846,6 +895,16 @@ mod tests {
             "a１",
             "第一百",
             "第百",
+            "上",
+            "中",
+            "下",
+            "上海",
+            "中国",
+            "下卷",
+            "中卷",
+            "上卷",
+            "上.",
+            "上)",
         ];
         for a in all {
             assert_eq!(natural_cmp(a, a), Ordering::Equal);
