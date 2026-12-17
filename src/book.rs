@@ -874,7 +874,7 @@ fn crc32(data: &[u8]) -> u32 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A page source that counts its downloads.
@@ -1093,7 +1093,7 @@ mod tests {
     }
 
     /// Minimal ZIP writer for the tests: (name, data, deflate?) entries.
-    fn zip(entries: &[(&str, &[u8], bool)]) -> Vec<u8> {
+    pub(crate) fn zip(entries: &[(&str, &[u8], bool)]) -> Vec<u8> {
         let (mut out, mut cd) = (Vec::new(), Vec::new());
         for &(name, data, deflate) in entries {
             let comp = if deflate { miniz_oxide::deflate::compress_to_vec(data, 6) } else { data.to_vec() };
