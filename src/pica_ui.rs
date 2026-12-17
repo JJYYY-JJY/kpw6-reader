@@ -2556,6 +2556,27 @@ impl App {
         }
     }
 
+    /// The shelf listing on top, listed again on the same screen: what was taken off the Kindle
+    /// (over USB) goes, and a listing whose folder is gone itself gives way to the one under it.
+    fn refresh_shelf(&mut self) {
+        while let Some(View::List(l)) = self.stack.last() {
+            let Source::Shelf(dir) = &l.src else { return };
+            let (dir, title, screen) = (dir.clone(), l.title.clone(), l.screen);
+            match self.shelf_view(&dir, &title) {
+                Ok(mut v) => {
+                    v.screen = screen.min(v.items.len().saturating_sub(1) / self.rows_per_screen());
+                    *self.stack.last_mut().unwrap() = View::List(v);
+                    return;
+                }
+                Err(e) if self.stack.len() > 1 => {
+                    outln!("shelf folder gone: {e}");
+                    self.stack.pop();
+                }
+                Err(_) => return,
+            }
+        }
+    }
+
     fn open_shelf(&mut self, dir: &Path, title: &str) -> Result<Flow, String> {
         let v = self.shelf_view(dir, title)?;
         self.stack.push(View::List(v));
@@ -2564,8 +2585,8 @@ impl App {
 
     /// Read local book `i` of the shelf listing on top; at its end go on to the next book there.
     fn read_local(&mut self, i: usize) -> Result<Flow, String> {
-        let (books, dir, title, screen) = match self.stack.last() {
-            Some(View::List(l)) => (l.local.clone(), l.src.clone(), l.title.clone(), l.screen),
+        let (books, dir) = match self.stack.last() {
+            Some(View::List(l)) => (l.local.clone(), l.src.clone()),
             _ => return Err("没有打开书架".into()),
         };
         // By name, even when the shelf shows 最近读: the next book is the next volume.
@@ -2579,12 +2600,8 @@ impl App {
         self.t = Some(t);
         self.shown = None;
         // Progress changed: list the folder again, on the same screen.
-        if let (Source::Shelf(dir), Some(View::List(_))) = (dir, self.stack.last()) {
-            if let Ok(mut v) = self.shelf_view(&dir, &title) {
-                v.screen = screen;
-                self.stack.pop();
-                self.stack.push(View::List(v));
-            }
+        if matches!(dir, Source::Shelf(_)) {
+            self.refresh_shelf();
         }
         self.say_low_space();
         r
@@ -2829,6 +2846,14 @@ impl App {
                     _ => None,
                 };
                 if let Some(it) = local {
+                    // Taken off the Kindle since the folder was listed: list it again and say so.
+                    if !it.path.exists() {
+                        self.refresh_shelf();
+                        return Err(format!(
+                            "「{}」已经不在 Kindle 上了（在电脑上删掉或改名了），书架已重新列出。",
+                            it.name
+                        ));
+                    }
                     return match it.kind {
                         shelf::Kind::Folder(_) => self.open_shelf(&it.path, &it.name),
                         shelf::Kind::Book(_) => self.read_local(i),
@@ -4441,6 +4466,47 @@ mod tests {
         assert!(matches!(a.stack.last(), Some(View::Message(m)) if m.ends_with(LOGIN_HINT)));
         a.save_downloads();
         assert_eq!(std::fs::read_to_string(dir.join("downloads.tsv")).unwrap(), format!("{first}\t1,2,3\n{next}\t1\n"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A book or folder taken off the Kindle (over USB) while its folder was listed: tapping it
+    /// says so plainly and lists the folder again, and a listed folder that is gone itself gives
+    /// way to the one it was in.
+    #[test]
+    fn a_shelf_item_gone_since_listed_is_listed_again() {
+        if Fonts::for_test().is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("kpw6-shelf-gone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let shelf = dir.join("comics");
+        std::fs::create_dir_all(shelf.join("S")).unwrap();
+        for f in ["S/x.cbz", "b.cbz", "c.cbz"] {
+            std::fs::write(shelf.join(f), b"x").unwrap();
+        }
+        let mut a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
+        a.no_covers = true;
+        a.open_shelf(&shelf, "本地漫画").unwrap();
+        let names = |a: &App| match a.stack.last() {
+            Some(View::List(l)) => l.local.iter().map(|i| i.name.clone()).collect::<Vec<_>>(),
+            _ => Vec::new(),
+        };
+        assert_eq!(names(&a), ["S", "b", "c"]);
+        let depth = a.stack.len();
+        std::fs::remove_file(shelf.join("b.cbz")).unwrap();
+        let e = a.act(Act::Open(1)).err().unwrap();
+        assert!(e.contains("「b」已经不在"), "{e}");
+        assert_eq!(names(&a), ["S", "c"]);
+        // Into S; S then deleted whole: back to the shelf, listed without it.
+        a.act(Act::Open(0)).unwrap();
+        assert_eq!(names(&a), ["x"]);
+        std::fs::remove_dir_all(shelf.join("S")).unwrap();
+        let e = a.act(Act::Open(0)).err().unwrap();
+        assert!(e.contains("「x」已经不在"), "{e}");
+        assert_eq!(a.stack.len(), depth);
+        assert_eq!(names(&a), ["c"]);
+        a.render();
+        check_hits(&a);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
