@@ -2171,6 +2171,34 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A damaged downloads.tsv (a bad byte from a flash or FAT error, or a last line cut off by
+    /// a power loss) costs only what is damaged: the rest of the queue still comes back.
+    #[test]
+    fn a_damaged_download_list_keeps_what_is_whole() {
+        let dir = std::env::temp_dir().join(format!("kpw6-dls-bad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b, c) = ("a00000000000000000000001", "b00000000000000000000002", "c00000000000000000000003");
+        let mut raw = format!("{a}\t1,2\n").into_bytes();
+        // An id with a damaged byte is not trusted.
+        raw.extend(b"a0000000000000000000\xff004\t5\n");
+        // Chapters with a damaged byte, a 0 or junk are left out; the others stay.
+        raw.extend(format!("{b}\t7,").as_bytes());
+        raw.extend(b"\xff8,0,x,,9\n");
+        // The last line cut off: in the middle of the list, or before the tab.
+        raw.extend(format!("{c}\t4,").as_bytes());
+        raw.extend(b"\nd0000000000");
+        std::fs::write(dir.join(DOWNLOADS), &raw).unwrap();
+        assert_eq!(
+            load_downloads(&dir),
+            vec![(a.to_string(), vec![1, 2]), (b.to_string(), vec![7, 9]), (c.to_string(), vec![4])]
+        );
+        // A file that is all junk is no download at all.
+        std::fs::write(dir.join(DOWNLOADS), b"\xff\xfe\x00\t\n\n\t1").unwrap();
+        assert!(load_downloads(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A chapter asked for while its comic downloads waits in the queue on a line of its own:
     /// after a restart it is still there, with the comic's other chapters (each once).
     #[test]
