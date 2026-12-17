@@ -544,7 +544,20 @@ fn read_central_directory(path: &Path) -> Result<Vec<Entry>, String> {
 }
 
 fn read_entry(path: &Path, e: &Entry) -> Result<Vec<u8>, String> {
-    read_entry_from(&File::open(path).map_err(|e| e.to_string())?, e)
+    let open = || File::open(path).map_err(|e| e.to_string());
+    read_entry_from(&open()?, e).or_else(|m| match moved(path, e) {
+        // The book was replaced while open (a new version copied over USB): its pages are
+        // somewhere else now, so look the page up by name in the archive as it is.
+        Some(now) => read_entry_from(&open()?, &now),
+        None => Err(m),
+    })
+}
+
+/// The entry named like `e` in the archive at `path` now, if the archive no longer has it where
+/// `e` says (None when it does, or has no such page).
+fn moved(path: &Path, e: &Entry) -> Option<Entry> {
+    let key = |e: &Entry| (e.local_offset, e.csize, e.usize, e.crc, e.method);
+    read_central_directory(path).ok()?.into_iter().find(|n| n.name == e.name && key(n) != key(e))
 }
 
 /// `read_entry` on an archive already open (to read many entries of it).
@@ -754,6 +767,28 @@ mod tests {
         bad[at] = b'X';
         std::fs::write(&p, &bad).unwrap();
         assert!(pages[0].read().unwrap_err().contains("CRC"));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A book replaced while it is open (a new version copied over USB) reads its pages by name
+    /// from the new archive, not from where they were in the old one; a page the new one lacks,
+    /// or a book deleted, is an error, not a crash.
+    #[test]
+    fn a_book_replaced_while_open_reads_the_new_pages() {
+        let d = tmpdir("replaced");
+        let p = d.join("book.cbz");
+        std::fs::write(&p, zip(&[("p1.jpg", b"one", false), ("p2.jpg", b"two", true), ("p3.jpg", b"three", false)]))
+            .unwrap();
+        let pages = open(&[p.to_string_lossy().into_owned()]).unwrap();
+        assert_eq!(pages[1].read().unwrap(), b"two");
+        let cover: Vec<u8> = (0..5000u32).map(|i| (i * 31 / 7) as u8).collect();
+        std::fs::write(&p, zip(&[("p0.jpg", &cover, false), ("p1.jpg", b"ONE!", true), ("p2.jpg", b"TWO", false)]))
+            .unwrap();
+        assert_eq!(pages[0].read().unwrap(), b"ONE!");
+        assert_eq!(pages[1].read().unwrap(), b"TWO");
+        assert!(pages[2].read().is_err(), "a page the new book does not have");
+        std::fs::remove_file(&p).unwrap();
+        assert!(pages[0].read().unwrap_err().contains("p1.jpg"));
         std::fs::remove_dir_all(&d).unwrap();
     }
 
