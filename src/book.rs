@@ -292,8 +292,17 @@ pub fn direction(path: &Path) -> Option<bool> {
 fn epub_order(path: &Path, entries: &[Entry]) -> Option<Vec<String>> {
     let f = File::open(path).ok()?;
     let by_name: std::collections::HashMap<&str, &Entry> = entries.iter().map(|e| (e.name.as_str(), e)).collect();
+    // Tools made on Windows or macOS can write a name in another case than the file has: such a
+    // name finds the file it can only mean (one file of that name, whatever the case).
+    let mut folded: std::collections::HashMap<String, Option<&str>> = std::collections::HashMap::new();
+    for e in entries {
+        folded.entry(e.name.to_lowercase()).and_modify(|n| *n = None).or_insert(Some(e.name.as_str()));
+    }
+    let find = |name: &str| -> Option<&str> {
+        by_name.get_key_value(name).map(|(k, _)| *k).or_else(|| folded.get(&name.to_lowercase()).copied().flatten())
+    };
     let read = |name: &str| -> Option<String> {
-        let e = by_name.get(name)?;
+        let e = by_name.get(find(name)?)?;
         (e.usize <= 4 << 20)
             .then(|| read_entry_from(&f, e).ok())
             .flatten()
@@ -332,7 +341,7 @@ fn epub_order(path: &Path, entries: &[Entry]) -> Option<Vec<String>> {
         out.extend(found.into_iter().map(|f| f.1).filter(|n| is_image(n)));
     }
     let mut seen = std::collections::HashSet::new();
-    out.retain(|n| by_name.contains_key(n.as_str()) && seen.insert(n.clone()));
+    let out: Vec<String> = out.iter().filter_map(|n| find(n)).filter(|n| seen.insert(*n)).map(String::from).collect();
     (!out.is_empty()).then_some(out)
 }
 
@@ -1132,6 +1141,27 @@ mod tests {
         let read: Vec<Vec<u8>> =
             open(&[p.to_string_lossy().into_owned()]).unwrap().iter().map(|p| p.read().unwrap()).collect();
         assert_eq!(read, [&b"2"[..], b"10"]);
+        // Names written in another case than the files have still find them, unless two files
+        // differ only in case.
+        let z = zip(&[
+            ("META-INF/container.xml", container, true),
+            (
+                "OEBPS/Content.opf",
+                String::from_utf8_lossy(opf).replace("Images/raw.png", "images/RAW.PNG").as_bytes(),
+                true,
+            ),
+            ("OEBPS/text/P10.xhtml", br#"<img src="../Images/P10.JPG"/>"#, true),
+            ("OEBPS/Text/p 2.xhtml", br#"<img src="../Images/a.jpg"/><img src="../Images/p2b.jpg"/>"#, true),
+            ("OEBPS/Images/p10.jpg", b"10", false),
+            ("OEBPS/Images/A.jpg", b"A", false),
+            ("OEBPS/Images/a.JPG", b"a", false),
+            ("OEBPS/Images/p2b.jpg", b"2b", false),
+            ("OEBPS/Images/raw.png", b"raw", false),
+        ]);
+        std::fs::write(&p, &z).unwrap();
+        let read: Vec<Vec<u8>> =
+            open(&[p.to_string_lossy().into_owned()]).unwrap().iter().map(|p| p.read().unwrap()).collect();
+        assert_eq!(read, [&b"10"[..], b"2b", b"raw"]);
         assert_eq!(join_href("OEBPS/Text", "../Images/a%20b.jpg#f"), "OEBPS/Images/a b.jpg");
         assert_eq!(join_href("", "/x/./y.png"), "x/y.png");
         assert_eq!(attr(r#" id="a" xlink:href='q&amp;r' href="h""#, "href").as_deref(), Some("h"));
