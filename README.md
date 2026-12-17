@@ -64,7 +64,7 @@ Kindle Paperwhite 6（Bellatrix4 / MTK HWTCON）上的独立漫画阅读引擎�
 - 网络：`pica net` 测试连通性；连不上时 `pica net ip=1`（或 `ip=2`）走 picacg-qt 的分流 IP，
   或 `pica net proxy=socks5://电脑IP:端口`。
 - 菜单文字用 Kindle 自带字体（STHeiti、TBGothic、code2000），程序里不带字体。
-- 支持 JPEG、WebP、PNG 页面。
+- 支持 JPEG、WebP、PNG 页面，GIF 显示第一帧。
 
 ## 本地漫画
 

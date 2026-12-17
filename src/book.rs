@@ -21,7 +21,7 @@ use std::sync::{Arc, Condvar, Mutex};
 const MAX_PAGE_BYTES: u64 = 64 << 20;
 
 /// Image types the decoder understands (by extension; the decoder checks the magic bytes).
-const IMAGE_EXT: [&str; 4] = ["jpg", "jpeg", "webp", "png"];
+const IMAGE_EXT: [&str; 5] = ["jpg", "jpeg", "webp", "png", "gif"];
 
 #[derive(Clone, Debug)]
 pub struct Entry {
@@ -158,6 +158,9 @@ fn whole(head: &[u8], tail: impl FnOnce() -> Vec<u8>, len: u64) -> bool {
         tail().windows(2).any(|w| w == [0xFF, 0xD9])
     } else if head.starts_with(b"\x89PNG") {
         tail().windows(4).any(|w| w == b"IEND")
+    } else if head.starts_with(b"GIF8") {
+        // The trailer byte ends the file (some encoders pad it with zeros).
+        tail().iter().rev().find(|&&b| b != 0) == Some(&0x3B)
     } else if head.len() == 12 && &head[0..4] == b"RIFF" && &head[8..12] == b"WEBP" {
         u32::from_le_bytes([head[4], head[5], head[6], head[7]]) as u64 + 8 <= len
     } else {
@@ -241,7 +244,7 @@ pub fn open(args: &[String]) -> Result<Vec<Page>, String> {
             pages.push(Page::File(p.to_path_buf()));
         }
         if pages.len() == n0 {
-            return Err(format!("{a}: no JPEG, WebP or PNG pages"));
+            return Err(format!("{a}: no JPEG, WebP, PNG or GIF pages"));
         }
     }
     Ok(pages)
@@ -824,6 +827,16 @@ mod tests {
         let empty = remote(Arc::new(Counted(Default::default(), Ok(Vec::new()))));
         assert!(empty.read().is_err() && !empty.cache.exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A GIF is whole when its trailer byte ends it (padding zeros aside).
+    #[test]
+    fn a_gif_cut_short_is_not_whole() {
+        let g = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/gif/full.gif")).unwrap();
+        assert!(bytes_whole(&g));
+        assert!(bytes_whole(&[&g[..], &[0, 0]].concat()));
+        assert!(!bytes_whole(&g[..g.len() - 1]));
+        assert!(!bytes_whole(&g[..g.len() / 2]));
     }
 
     #[test]
