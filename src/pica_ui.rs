@@ -575,6 +575,9 @@ struct Covers {
     queue: VecDeque<(String, String)>,
     pending: HashSet<String>,
     failed: HashSet<String>,
+    /// A local book's cover: its file's modified time and size when the cover was read. A book
+    /// copied over (a new version, or a half-copied one copied whole) has its cover read again.
+    stamps: HashMap<String, Option<(std::time::SystemTime, u64)>>,
     running: usize,
     tx: mpsc::Sender<(String, Option<Gray>)>,
     rx: mpsc::Receiver<(String, Option<Gray>)>,
@@ -595,15 +598,38 @@ impl Covers {
             queue: VecDeque::new(),
             pending: HashSet::new(),
             failed: HashSet::new(),
+            stamps: HashMap::new(),
             running: 0,
             tx,
             rx,
         }
     }
 
+    /// When and how big local book `url` ("local:PATH") is now; None for a cover from the server.
+    fn local_stamp(url: &str) -> Option<Option<(std::time::SystemTime, u64)>> {
+        let p = url.strip_prefix("local:")?;
+        Some(std::fs::metadata(p).ok().and_then(|m| Some((m.modified().ok()?, m.len()))))
+    }
+
+    /// A local book's cover read (or failed) before the book was copied over: forgotten, so the
+    /// next `want` reads it again.
+    fn fresh(&mut self, id: &str, url: &str) {
+        let Some(now) = Self::local_stamp(url) else { return };
+        if self.stamps.get(id).is_some_and(|was| *was != now) && !self.pending.contains(id) {
+            self.stamps.remove(id);
+            self.failed.remove(id);
+            if self.mem.remove(id).is_some() {
+                self.order.retain(|o| o != id);
+            }
+        }
+    }
+
     fn want(&mut self, id: &str, url: &str) {
         if url.is_empty() || self.mem.contains_key(id) || self.pending.contains(id) || self.failed.contains(id) {
             return;
+        }
+        if let Some(now) = Self::local_stamp(url) {
+            self.stamps.insert(id.to_string(), now);
         }
         self.pending.insert(id.to_string());
         self.queue.push_back((id.to_string(), url.to_string()));
@@ -976,6 +1002,7 @@ impl App {
     }
 
     fn cover(&mut self, id: &str, url: &str, r: Rect) {
+        self.covers.fresh(id, url);
         match self.covers.mem.get(id).cloned() {
             Some(img) => ui::blit(&mut self.canvas, &ui::cover_fit(&img, r.w, r.h), r.x, r.y),
             None => {
@@ -4528,6 +4555,52 @@ mod tests {
         assert!(matches!(a.stack.last(), Some(View::Message(m)) if m.ends_with(LOGIN_HINT)));
         a.save_downloads();
         assert_eq!(std::fs::read_to_string(dir.join("downloads.tsv")).unwrap(), format!("{first}\t1,2,3\n{next}\t1\n"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A local book copied over with the reader running: its cover is read again, both when the
+    /// old one showed and when the old copy (half copied) had none.
+    #[test]
+    fn a_local_cover_is_read_again_after_the_book_is_copied_over() {
+        struct NoNet;
+        impl Fetch for NoNet {
+            fn fetch(&self, _: &str) -> Result<Vec<u8>, String> {
+                Err("no network".into())
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("kpw6-cover-again-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = |w: usize| {
+            let f = dir.join("p.png");
+            ui::write_png(&Gray { w, h: w, px: vec![255; w * w] }, f.to_str().unwrap()).unwrap();
+            std::fs::read(f).unwrap()
+        };
+        let book = dir.join("a.cbz");
+        let (id, url) = ("local:a".to_string(), format!("local:{}", book.display()));
+        let mut c = Covers::new(dir.join("covers"), Arc::new(NoNet));
+        let load = |c: &mut Covers| {
+            c.fresh(&id, &url);
+            c.want(&id, &url);
+            for _ in 0..500 {
+                c.poll();
+                if !c.busy() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            c.mem.get(&id).map(|g| g.w)
+        };
+        // Half copied: no cover, and asked for again it stays none.
+        std::fs::write(&book, b"half a zip").unwrap();
+        assert_eq!(load(&mut c), None);
+        assert_eq!(load(&mut c), None);
+        // Copied whole: its first page.
+        std::fs::write(&book, crate::book::tests::zip(&[("1.png", &png(8), false)])).unwrap();
+        assert_eq!(load(&mut c), Some(8));
+        // A new version over it: the new first page, not the one kept in memory.
+        std::fs::write(&book, crate::book::tests::zip(&[("1.png", &png(16), false)])).unwrap();
+        assert_eq!(load(&mut c), Some(16));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
