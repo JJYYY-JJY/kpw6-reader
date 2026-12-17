@@ -1713,6 +1713,23 @@ pub(crate) mod tests {
                             j(
                                 serde_json::json!({ "code": 200, "message": "success", "data": { "pages": { "docs": docs, "total": 2, "limit": 40, "page": 1, "pages": 1 }, "ep": { "title": format!("B {order}") } } }),
                             )
+                        } else if let Some(q) = path.strip_prefix("comics/cccccccccccccccccccccccc/comments?page=") {
+                            // 40 comments, 20 a page: the last page is exactly full. There is no
+                            // page 3, so asking for one fails.
+                            let page: u64 = q.parse().unwrap_or(0);
+                            if (1..=2).contains(&page) {
+                                let docs: Vec<serde_json::Value> = (0..20u64)
+                                    .map(|i| {
+                                        let k = 40 - (page - 1) * 20 - i;
+                                        serde_json::json!({ "_id": format!("c{k:04}"), "content": format!("评论 {k}"), "_user": { "name": "读者" } })
+                                    })
+                                    .collect();
+                                j(
+                                    serde_json::json!({ "code": 200, "message": "success", "data": { "comments": { "docs": docs, "total": 40, "limit": 20, "page": page.to_string(), "pages": 2 } } }),
+                                )
+                            } else {
+                                (500, "application/json", br#"{"code":500,"message":"no such page"}"#.to_vec())
+                            }
                         } else if path == "comics/aaaaaaaaaaaaaaaaaaaaaaaa" {
                             j(
                                 serde_json::json!({ "code": 200, "message": "success", "data": { "comic": { "_id": "aaaaaaaaaaaaaaaaaaaaaaaa", "title": "Comic A", "epsCount": 2 } } }),

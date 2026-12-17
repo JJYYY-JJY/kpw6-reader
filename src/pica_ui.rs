@@ -4560,6 +4560,62 @@ mod tests {
 
     /// A local book copied over with the reader running: its cover is read again, both when the
     /// old one showed and when the old copy (half copied) had none.
+    /// Comments that fill their last page exactly: 下一页 goes through both pages, every comment
+    /// shows once, and at the end there is no 下一页 and nothing more is asked for (the server
+    /// has no page 3; asking for it would fail).
+    #[test]
+    fn comments_that_fill_the_last_page_exactly_end_there() {
+        if Fonts::for_test().is_none() {
+            return;
+        }
+        let f = pica_cli::tests::fake();
+        let dir = pica_cli::tests::dl_dir(&f, "pica-comments-exact");
+        let mut a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
+        a.no_covers = true;
+        a.stack.push(View::Comic(ComicView {
+            comic: Comic { id: "cccccccccccccccccccccccc".into(), ..comic(3) },
+            desc: String::new(),
+            eps: Vec::new(),
+            screen: 0,
+            offline: false,
+            fav: None,
+            liked: None,
+            done: HashSet::new(),
+            comments: 40,
+            rev: false,
+            updated: String::new(),
+        }));
+        a.act(Act::Comments).unwrap();
+        let state = |a: &App| match a.stack.last() {
+            Some(View::Comments(v)) => (v.items.len(), v.page, v.pages, v.end),
+            _ => panic!("not on the comments"),
+        };
+        assert_eq!(state(&a), (20, 1, 2, 0));
+        let mut taps = 0;
+        loop {
+            a.render();
+            check_hits(&a);
+            if !a.hits.iter().any(|(_, x)| *x == Act::Next) {
+                break;
+            }
+            a.act(Act::Next).unwrap();
+            taps += 1;
+            assert!(taps < 100, "下一页 never ends");
+        }
+        let (n, page, pages, end) = state(&a);
+        assert_eq!((n, page, pages, end), (40, 2, 2, 40), "both pages, all shown");
+        let ids: HashSet<String> = match a.stack.last() {
+            Some(View::Comments(v)) => v.items.iter().map(|c| c.id.clone()).collect(),
+            _ => unreachable!(),
+        };
+        assert_eq!(ids.len(), 40, "each comment once");
+        // A 下一页 swipe past the end asks for nothing and stays put.
+        a.act(Act::Next).unwrap();
+        a.render();
+        assert_eq!(state(&a), (40, 2, 2, 40));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_local_cover_is_read_again_after_the_book_is_copied_over() {
         struct NoNet;
