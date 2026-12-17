@@ -2676,9 +2676,7 @@ impl App {
             }
             Ok((comic, raw, eps)) => {
                 let _ = pica_cli::save(&cdir.join("comic.json"), &raw.to_string());
-                let text: String =
-                    eps.iter().map(|e| format!("{}\t{}\n", e.order, e.title.replace(['\t', '\n'], " "))).collect();
-                let _ = pica_cli::save(&cdir.join("eps.tsv"), &text);
+                let _ = pica_cli::save(&cdir.join("eps.tsv"), &pica_cli::eps_text(&eps));
                 (comic, raw, eps, false)
             }
             // Offline from what is saved. A comic downloaded without ever being opened online (a
