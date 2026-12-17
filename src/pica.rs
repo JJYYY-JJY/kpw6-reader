@@ -205,6 +205,20 @@ fn s(v: &Value, k: &str) -> String {
     v.get(k).and_then(Value::as_str).unwrap_or_default().to_string()
 }
 
+/// More chapters than any comic has: a count above it (a broken or hostile reply, or a damaged
+/// line of recent.tsv) is taken as unknown, like a missing one, so that 追更 does not set out to
+/// list or fetch billions of chapters.
+pub const MAX_EPS: u64 = 10_000;
+
+/// A chapter count, or 0 (unknown) when it is past `MAX_EPS`.
+pub fn eps_count(n: u64) -> u64 {
+    if n <= MAX_EPS {
+        n
+    } else {
+        0
+    }
+}
+
 fn n(v: &Value, k: &str) -> u64 {
     v.get(k).and_then(|x| x.as_u64().or_else(|| x.as_str().and_then(|s| s.parse().ok()))).unwrap_or(0)
 }
@@ -225,7 +239,7 @@ pub fn comic_from(v: &Value) -> Comic {
         id: s(v, "_id"),
         title: s(v, "title"),
         author: s(v, "author"),
-        eps: n(v, "epsCount"),
+        eps: eps_count(n(v, "epsCount")),
         pages: n(v, "pagesCount"),
         finished: v.get("finished").and_then(Value::as_bool).unwrap_or(false),
         likes: n(v, "likesCount").max(n(v, "totalLikes")),
@@ -396,7 +410,7 @@ pub fn eps_from(data: &Value) -> Result<(Vec<Ep>, u64)> {
     let (total, limit, page) = (n(e, "total"), n(e, "limit").max(1), n(e, "page").max(1));
     let mut eps = Vec::new();
     for (i, d) in docs.iter().enumerate() {
-        let order = total.saturating_sub(limit * (page - 1) + i as u64);
+        let order = total.saturating_sub(limit.saturating_mul(page - 1).saturating_add(i as u64));
         if order >= 1 {
             eps.push(Ep { order, title: s(d, "title") });
         }
@@ -1321,6 +1335,16 @@ mod tests {
         assert_eq!((a[39].order, a[39].title.as_str()), (6, "第6话"));
         assert_eq!(b.iter().map(|e| e.order).collect::<Vec<_>>(), [5, 4, 3, 2, 1]);
         assert!(b.iter().all(|e| e.title == format!("第{}话", e.order)));
+    }
+
+    /// Page and per-page numbers no server sends number no chapter past the total, and do not
+    /// overflow.
+    #[test]
+    fn absurd_eps_paging_numbers_do_not_overflow() {
+        let d = |limit: u64, page: u64| json!({ "eps": { "docs": [{ "title": "a" }, { "title": "b" }], "total": 45, "limit": limit, "page": page } });
+        assert!(eps_from(&d(u64::MAX, 3)).unwrap().0.is_empty());
+        assert!(eps_from(&d(40, u64::MAX)).unwrap().0.is_empty());
+        assert_eq!(eps_from(&d(u64::MAX, 1)).unwrap().0.iter().map(|e| e.order).collect::<Vec<_>>(), [45, 44]);
     }
 
     #[test]

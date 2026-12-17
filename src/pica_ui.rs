@@ -2297,9 +2297,10 @@ impl App {
             .iter()
             .filter(|c| !self.dl.as_ref().is_some_and(|d| d.id == c.id) && !self.dl_queue.iter().any(|q| q.0 == c.id))
             .filter_map(|c| {
-                let was = *seen.get(&c.id)?;
+                // (As in find_updates: an unknown count read before tells nothing new.)
+                let was = *seen.get(&c.id).filter(|&&w| w > 0)?;
                 let done = pica_cli::complete_eps(&self.dir, &c.id);
-                let todo: Vec<u64> = (was + 1..=c.eps).filter(|o| !done.contains(o)).collect();
+                let todo: Vec<u64> = (was.saturating_add(1)..=c.eps).filter(|o| !done.contains(o)).collect();
                 (!todo.is_empty()).then(|| (c.id.clone(), todo))
             })
             .collect()
@@ -3803,7 +3804,7 @@ fn comics_from_tsv(text: &str) -> Vec<Comic> {
                 title: f[1].into(),
                 author: f[2].into(),
                 thumb: f[3].into(),
-                eps: num(4),
+                eps: pica::eps_count(num(4)),
                 pages: num(5),
                 finished: f.get(6) == Some(&"1"),
                 likes: num(7),
@@ -4381,6 +4382,27 @@ mod tests {
         a.stack.push(View::Cats { names: vec!["分类3".into()], screen: 0, block: true });
         a.act(Act::Block("分类3".into())).unwrap();
         assert_eq!(std::fs::read_to_string(dir.join("blocked.txt")).unwrap(), "分类1\n分类2\n分类3\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A chapter count no comic has (a broken reply, or a damaged digit in recent.tsv) is taken as
+    /// unknown: 追更 neither lists it as new nor queues billions of chapters to fetch.
+    #[test]
+    fn an_impossible_chapter_count_starts_no_download() {
+        let dir = std::env::temp_dir().join(format!("kpw6-eps-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
+        let (id1, id2) = (comic(1).id, comic(2).id);
+        let line = |id: &str, eps: &str| format!("{id}\tT\tA\t\t{eps}\t0\t0\t0\t\n");
+        let text = line(&id1, "18446744073709551615") + &line(&id2, "7");
+        std::fs::write(a.recent_path(), &text).unwrap();
+        assert_eq!(a.recent().iter().map(|c| c.eps).collect::<Vec<_>>(), [0, 7]);
+        let row = |eps: u64| pica::comic_from(&serde_json::json!({ "_id": id2, "epsCount": eps }));
+        assert_eq!(row(pica::MAX_EPS).eps, pica::MAX_EPS);
+        assert_eq!(row(pica::MAX_EPS + 1).eps, 0);
+        let now = vec![Comic { eps: 10, ..comic(1) }, row(4_000_000_000_000), Comic { eps: 9, ..comic(2) }];
+        assert_eq!(a.updates_to_download(&now), vec![(id2, vec![8, 9])]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
