@@ -40,8 +40,48 @@ impl Item {
     }
 }
 
-fn is_book_file(p: &Path) -> bool {
-    p.is_file() && book::has_ext(&p.to_string_lossy(), &book::ARCHIVE_EXT)
+/// What a directory entry is, following a symbolic link. The type comes from the directory
+/// listing itself where the filesystem gives it (FAT does), so most entries cost no extra stat.
+fn file_type(e: &std::fs::DirEntry) -> Option<std::fs::FileType> {
+    let t = e.file_type().ok()?;
+    if t.is_symlink() {
+        std::fs::metadata(e.path()).ok().map(|m| m.file_type())
+    } else {
+        Some(t)
+    }
+}
+
+/// A shelf entry that may be a book or a folder: an archive file (`file`) or a directory.
+struct Listed {
+    path: PathBuf,
+    name: String,
+    file: bool,
+}
+
+/// The archives and directories in `dir`, by name in natural order; an archive's name is shown
+/// without its extension.
+fn list(dir: &Path) -> Result<Vec<Listed>, String> {
+    let rd = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let mut v: Vec<Listed> = rd
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                return None;
+            }
+            let t = file_type(&e)?;
+            if t.is_file() && book::has_ext(&name, &book::ARCHIVE_EXT) {
+                let name = name.rsplit_once('.').map_or(name.clone(), |(s, _)| s.to_string());
+                Some(Listed { path: e.path(), name, file: true })
+            } else if t.is_dir() {
+                Some(Listed { path: e.path(), name, file: false })
+            } else {
+                None
+            }
+        })
+        .collect();
+    v.sort_by(|a, b| natural_cmp(&a.name, &b.name));
+    Ok(v)
 }
 
 /// What a directory is: a book (it has images), a folder (it has books or folders), or neither.
@@ -53,10 +93,12 @@ fn dir_kind(p: &Path, depth: usize) -> Option<Kind> {
         if name.starts_with('.') {
             continue;
         }
-        let ep = e.path();
-        if book::is_image(&name) && ep.is_file() {
+        let Some(t) = file_type(&e) else { continue };
+        if t.is_file() && book::is_image(&name) {
             images += 1;
-        } else if is_book_file(&ep) || (depth < 3 && ep.is_dir() && dir_kind(&ep, depth + 1).is_some()) {
+        } else if (t.is_file() && book::has_ext(&name, &book::ARCHIVE_EXT))
+            || (depth < 3 && t.is_dir() && dir_kind(&e.path(), depth + 1).is_some())
+        {
             inner += 1;
         }
     }
@@ -69,42 +111,42 @@ fn dir_kind(p: &Path, depth: usize) -> Option<Kind> {
     }
 }
 
-/// The first book in a folder (depth first), for its cover.
+/// Pages in an archive (0 when it does not open). Reads only the archive's directory at its end.
+fn archive_pages(p: &Path) -> usize {
+    book::open(&[p.to_string_lossy().into_owned()]).map_or(0, |p| p.len())
+}
+
+/// The first book in a folder (depth first), for its cover: the first by name that opens, as
+/// `scan` would list it, else the first in its folders. Opens only as many books as it takes.
 pub fn first_book(dir: &Path) -> Option<PathBuf> {
-    let items = scan(dir).ok()?;
-    let b = items.iter().find(|i| matches!(i.kind, Kind::Book(n) if n > 0)).map(|i| i.path.clone());
-    b.or_else(|| items.iter().filter(|i| matches!(i.kind, Kind::Folder(_))).find_map(|i| first_book(&i.path)))
+    let mut folders = Vec::new();
+    for e in list(dir).ok()? {
+        if e.file {
+            if archive_pages(&e.path) > 0 {
+                return Some(e.path);
+            }
+            continue;
+        }
+        match dir_kind(&e.path, 0) {
+            Some(Kind::Book(_)) => return Some(e.path),
+            Some(Kind::Folder(_)) => folders.push(e.path),
+            None => {}
+        }
+    }
+    folders.iter().find_map(|f| first_book(f))
 }
 
 /// The books and folders in `dir`, folders first, each in natural order.
 pub fn scan(dir: &Path) -> Result<Vec<Item>, String> {
-    let rd = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let mut items: Vec<Item> = rd
-        .flatten()
-        .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
+    let mut items: Vec<Item> = list(dir)?
+        .into_iter()
         .filter_map(|e| {
-            let path = e.path();
-            let name = e.file_name().to_string_lossy().into_owned();
-            let kind = if is_book_file(&path) {
-                // Counting pages reads only the archive's directory at its end.
-                Kind::Book(book::open(&[path.to_string_lossy().into_owned()]).map_or(0, |p| p.len()))
-            } else if path.is_dir() {
-                dir_kind(&path, 0)?
-            } else {
-                return None;
-            };
-            let name = match kind {
-                Kind::Book(_) if path.is_file() => name.rsplit_once('.').map_or(name.clone(), |(s, _)| s.to_string()),
-                _ => name,
-            };
-            Some(Item { path, name, kind })
+            let kind = if e.file { Kind::Book(archive_pages(&e.path)) } else { dir_kind(&e.path, 0)? };
+            Some(Item { path: e.path, name: e.name, kind })
         })
         .collect();
-    items.sort_by(|a, b| {
-        matches!(b.kind, Kind::Folder(_))
-            .cmp(&matches!(a.kind, Kind::Folder(_)))
-            .then_with(|| natural_cmp(&a.name, &b.name))
-    });
+    // Already in name order: a stable sort puts the folders first and keeps it.
+    items.sort_by_key(|i| !matches!(i.kind, Kind::Folder(_)));
     Ok(items)
 }
 
@@ -136,6 +178,45 @@ pub fn sort_recent(items: &mut [Item], state: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn covers_and_links() {
+        let d = std::env::temp_dir().join(format!("kpw6-shelf-covers-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let mk = |p: &str, data: &[u8]| {
+            let f = d.join(p);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, data).unwrap();
+        };
+        let cbz = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/zip/zip64-fz.cbz")).unwrap();
+        // The cover is the first book by name that opens: not the broken one before it.
+        mk("A/Vol 1.cbz", b"not a zip");
+        mk("A/Vol 2.cbz", &cbz);
+        mk("A/Vol 10.cbz", &cbz);
+        assert_eq!(first_book(&d.join("A")), Some(d.join("A/Vol 2.cbz")));
+        // A folder of images counts as a book, in name order with the archives.
+        mk("B/b.cbz", &cbz);
+        mk("B/a/1.jpg", b"x");
+        assert_eq!(first_book(&d.join("B")), Some(d.join("B/a")));
+        // No book at the top: the first folder's first book.
+        mk("C/notes.txt", b"x");
+        mk("C/s2/x.cbz", &cbz);
+        mk("C/s10/x.cbz", &cbz);
+        mk("C/empty/readme.txt", b"x");
+        assert_eq!(first_book(&d.join("C")), Some(d.join("C/s2/x.cbz")));
+        assert_eq!(first_book(&d.join("C/empty")), None);
+        // Symbolic links count as what they point to; a dangling one is left out.
+        std::fs::create_dir_all(d.join("L")).unwrap();
+        std::os::unix::fs::symlink(d.join("A/Vol 2.cbz"), d.join("L/linked.cbz")).unwrap();
+        std::os::unix::fs::symlink(d.join("B"), d.join("L/series")).unwrap();
+        std::os::unix::fs::symlink(d.join("gone"), d.join("L/dangling.cbz")).unwrap();
+        let items = scan(&d.join("L")).unwrap();
+        let got: Vec<(&str, &Kind)> = items.iter().map(|i| (i.name.as_str(), &i.kind)).collect();
+        let pages = archive_pages(&d.join("A/Vol 2.cbz"));
+        assert!(pages > 0);
+        assert_eq!(got, vec![("series", &Kind::Folder(2)), ("linked", &Kind::Book(pages))]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn books_folders_and_noise() {
