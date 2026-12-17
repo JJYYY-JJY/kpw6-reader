@@ -440,7 +440,7 @@ pub fn is_image(name: &str) -> bool {
 
 /// Natural order: digit runs compare by value ("p2" < "p10"), the rest by case-folded text.
 /// Full-width digits ("第１０話") are digits too, and so is a number in Chinese numerals right
-/// after 第 ("第十话" comes after "第九话" and level with "第10话"). 上, 中 and 下 ending a
+/// after 第, 卷 or 册 ("第十话" comes after "第九话" and level with "第10话"; "卷十" after "卷二"). 上, 中 and 下 ending a
 /// volume's name ("上卷", "(中)", "下") come in that order, not in code-point order (上 < 下 < 中).
 pub fn natural_cmp(a: &str, b: &str) -> Ordering {
     let (mut a, mut b) = (Tokens::new(a), Tokens::new(b));
@@ -502,12 +502,12 @@ impl Tok {
 
 struct Tokens<'a> {
     rest: std::iter::Peekable<std::str::Chars<'a>>,
-    after_di: bool,
+    after_marker: bool,
 }
 
 impl<'a> Tokens<'a> {
     fn new(s: &'a str) -> Self {
-        Tokens { rest: s.chars().peekable(), after_di: false }
+        Tokens { rest: s.chars().peekable(), after_marker: false }
     }
 }
 
@@ -545,7 +545,7 @@ impl Iterator for Tokens<'_> {
 
     fn next(&mut self) -> Option<Tok> {
         let c = *self.rest.peek()?;
-        let after_di = std::mem::replace(&mut self.after_di, c == '第');
+        let after_marker = std::mem::replace(&mut self.after_marker, matches!(c, '第' | '卷' | '册' | '冊'));
         if digit(c).is_some() {
             let mut d = String::new();
             let mut n = 0;
@@ -561,7 +561,7 @@ impl Iterator for Tokens<'_> {
             }
             return Some(Tok::Num(d, n));
         }
-        if after_di && chinese_numeral(c).is_some() {
+        if after_marker && chinese_numeral(c).is_some() {
             // 十二 = 12, 二十 = 20, 一百零五 = 105; digits alone read one by one (二〇二三 = 2023).
             let (mut total, mut cur, mut digits, mut units, mut n) = (0u64, 0u64, 0u64, false, 0);
             while let Some(v) = self.rest.peek().and_then(|&c| chinese_numeral(c)) {
@@ -844,6 +844,13 @@ mod tests {
         let mut v = vec!["第11话", "第十话", "第9话", "第二〇二三期", "第2024期"];
         v.sort_by(|a, b| natural_cmp(a, b));
         assert_eq!(v, ["第9话", "第十话", "第11话", "第二〇二三期", "第2024期"]);
+        // After 卷 or 册 too, as volumes are often named (by code point 四 would come last).
+        let names = ["卷一", "卷二", "卷三", "卷四", "卷五", "卷六", "卷七", "卷八", "卷九", "卷十", "卷十一"];
+        let mut v = names.to_vec();
+        v.reverse();
+        v.sort_by(|a, b| natural_cmp(a, b));
+        assert_eq!(v, names);
+        assert_eq!(natural_cmp("册四", "册十二"), Ordering::Less);
         // 上, 中 and 下 ending a volume's name; as words they are just text.
         let mut v = vec![
             "龙珠 下卷",
@@ -905,6 +912,11 @@ mod tests {
             "上卷",
             "上.",
             "上)",
+            "卷十",
+            "卷10",
+            "卷二",
+            "册一",
+            "卷",
         ];
         for a in all {
             assert_eq!(natural_cmp(a, a), Ordering::Equal);
