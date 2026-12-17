@@ -1168,6 +1168,39 @@ pub(crate) fn save_downloads(dir: &Path, text: &str) {
     }
 }
 
+/// eps.tsv's text: "order TAB title" a chapter.
+pub(crate) fn eps_text(eps: &[pica::Ep]) -> String {
+    eps.iter().map(|e| format!("{}\t{}\n", e.order, e.title.replace(['\t', '\n'], " "))).collect()
+}
+
+/// A comic downloaded without ever being opened online (from 追更, or `kpw6 pica get`) has no
+/// details or chapter list saved: they are saved as its download starts, so it opens offline
+/// under its title. What fails is logged and the download goes on.
+fn save_missing_details(c: &Client, dir: &Path, id: &str) {
+    let cdir = dir.join("cache").join(id);
+    if !cdir.join("comic.json").is_file() {
+        match c.comic(id) {
+            Ok((_, raw)) => {
+                if let Err(e) = save(&cdir.join("comic.json"), &raw.to_string()) {
+                    elog!("{e}");
+                }
+            }
+            Err(e) => elog!("download {id}: details not saved: {e}"),
+        }
+    }
+    if !cdir.join("eps.tsv").is_file() {
+        match c.eps(id) {
+            Ok(eps) if !eps.is_empty() => {
+                if let Err(e) = save(&cdir.join("eps.tsv"), &eps_text(&eps)) {
+                    elog!("{e}");
+                }
+            }
+            Ok(_) => {}
+            Err(e) => elog!("download {id}: chapter list not saved: {e}"),
+        }
+    }
+}
+
 /// The downloads left under way last time, with the chapters already complete taken out
 /// (comics with none left are dropped). A comic on two lines (a chapter asked for while its
 /// comic was downloading waits in the queue on its own) is one download, its first line's place.
@@ -1258,6 +1291,7 @@ impl Download {
                 // The chapter put back once for a Wi-Fi drop (each gets one more try).
                 let mut retried: Option<u64> = None;
                 let mut todo: VecDeque<u64> = orders.into();
+                save_missing_details(&c, &dir, &idc);
                 // Chapters that failed: once more at the end (the image servers have bad
                 // moments); a second failure stays counted.
                 let (mut failed_eps, mut again) = (Vec::new(), false);
@@ -1671,6 +1705,10 @@ pub(crate) mod tests {
                             j(
                                 serde_json::json!({ "code": 200, "message": "success", "data": { "pages": { "docs": docs, "total": 2, "limit": 40, "page": 1, "pages": 1 }, "ep": { "title": format!("B {order}") } } }),
                             )
+                        } else if path == "comics/aaaaaaaaaaaaaaaaaaaaaaaa" {
+                            j(
+                                serde_json::json!({ "code": 200, "message": "success", "data": { "comic": { "_id": "aaaaaaaaaaaaaaaaaaaaaaaa", "title": "Comic A", "epsCount": 2 } } }),
+                            )
                         } else if path.starts_with("comics/aaaaaaaaaaaaaaaaaaaaaaaa/eps") {
                             j(
                                 serde_json::json!({ "code": 200, "message": "success", "data": { "eps": { "docs": [{ "title": "Two", "order": 2 }, { "title": "One", "order": 1 }], "total": 2, "limit": 40, "page": 1, "pages": 1 } } }),
@@ -1951,6 +1989,27 @@ pub(crate) mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         d.status()
+    }
+
+    /// A comic downloaded without being opened online: its details and chapter list are saved
+    /// as the download starts (it opens offline under its title); ones saved before are kept.
+    #[test]
+    fn a_download_saves_the_details_it_lacks() {
+        let f = fake();
+        let dir = dl_dir(&f, "dl-details");
+        let id = "aaaaaaaaaaaaaaaaaaaaaaaa";
+        let cdir = dir.join("cache").join(id);
+        let d = Download::start(&dir, id, vec![1]).unwrap();
+        assert_eq!(finish(&d, 20).eps_done, 1);
+        let raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(cdir.join("comic.json")).unwrap()).unwrap();
+        assert_eq!(pica::comic_from(&raw).title, "Comic A");
+        assert_eq!(std::fs::read_to_string(cdir.join("eps.tsv")).unwrap(), "1\tOne\n2\tTwo\n");
+        std::fs::write(cdir.join("eps.tsv"), "1\t第一话\n").unwrap();
+        let d = Download::start(&dir, id, vec![2]).unwrap();
+        assert_eq!(finish(&d, 20).eps_done, 1);
+        assert_eq!(std::fs::read_to_string(cdir.join("eps.tsv")).unwrap(), "1\t第一话\n", "saved list replaced");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
