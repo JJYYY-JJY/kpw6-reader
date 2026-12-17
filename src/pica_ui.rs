@@ -175,6 +175,9 @@ struct ListView {
     confirm: Option<usize>,
     /// The server's order for this list (pica::SORTS), "" when it has no choice.
     sort: &'static str,
+    /// For the local shelf: its folder's modified time when listed. Books copied in or taken
+    /// out (over USB, the reader still running) change it, and the listing is made again.
+    stamp: Option<std::time::SystemTime>,
 }
 
 impl ListView {
@@ -2431,6 +2434,7 @@ impl App {
             right,
             confirm: None,
             sort,
+            stamp: None,
         }));
         Ok(Flow::Redraw(true))
     }
@@ -2498,6 +2502,7 @@ impl App {
             right: String::new(),
             confirm: None,
             sort: self.shelf_sort,
+            stamp: std::fs::metadata(dir).and_then(|m| m.modified()).ok(),
         })
     }
 
@@ -2553,6 +2558,7 @@ impl App {
             right,
             confirm: None,
             sort: "",
+            stamp: None,
         }
     }
 
@@ -2575,6 +2581,22 @@ impl App {
                 Err(_) => return,
             }
         }
+    }
+
+    /// The shelf listing on top was made before its folder last changed (or the folder is gone).
+    fn shelf_stale(&self) -> bool {
+        match self.stack.last() {
+            Some(View::List(l)) => match (&l.src, l.stamp) {
+                (Source::Shelf(dir), Some(t)) => std::fs::metadata(dir).and_then(|m| m.modified()).ok() != Some(t),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// A tapped shelf item that is no longer on the Kindle.
+    fn gone_from_shelf(name: &str) -> String {
+        format!("「{name}」已经不在 Kindle 上了（在电脑上删掉或改名了），书架已重新列出。")
     }
 
     fn open_shelf(&mut self, dir: &Path, title: &str) -> Result<Flow, String> {
@@ -2786,6 +2808,26 @@ impl App {
     // ------------------------------------------------------------------ actions
 
     fn act(&mut self, a: Act) -> Result<Flow, String> {
+        // The shelf folder on screen changed since it was listed (books copied in or out with the
+        // reader running): listed again first. A tapped row that now holds another book only
+        // shows the new listing, so the tap never opens a book it was not aimed at.
+        if self.shelf_stale() {
+            let was = match (&a, self.stack.last()) {
+                (Act::Open(i), Some(View::List(l))) => l.local.get(*i).map(|x| (x.path.clone(), x.name.clone())),
+                _ => None,
+            };
+            self.refresh_shelf();
+            outln!("shelf listed again: its folder changed");
+            if let (Act::Open(i), Some((path, name))) = (&a, was) {
+                let now = match self.stack.last() {
+                    Some(View::List(l)) => l.local.get(*i).map(|x| x.path.clone()),
+                    _ => None,
+                };
+                if now.as_ref() != Some(&path) {
+                    return if path.exists() { Ok(Flow::Redraw(true)) } else { Err(Self::gone_from_shelf(&name)) };
+                }
+            }
+        }
         let armed = self.armed.take() == Some(a.clone());
         match a {
             // While downloading, the first tap says it would stop the download.
@@ -2820,6 +2862,10 @@ impl App {
             Act::Back => {
                 if self.stack.len() > 1 {
                     self.stack.pop();
+                    // Back to a shelf folder that changed meanwhile: as it is now.
+                    if self.shelf_stale() {
+                        self.refresh_shelf();
+                    }
                     Ok(Flow::Redraw(true))
                 } else {
                     Ok(Flow::Exit)
@@ -2849,10 +2895,7 @@ impl App {
                     // Taken off the Kindle since the folder was listed: list it again and say so.
                     if !it.path.exists() {
                         self.refresh_shelf();
-                        return Err(format!(
-                            "「{}」已经不在 Kindle 上了（在电脑上删掉或改名了），书架已重新列出。",
-                            it.name
-                        ));
+                        return Err(Self::gone_from_shelf(&it.name));
                     }
                     return match it.kind {
                         shelf::Kind::Folder(_) => self.open_shelf(&it.path, &it.name),
@@ -4488,6 +4531,54 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Books copied onto the Kindle with a shelf folder on screen (over USB, the reader still
+    /// running): the next tap lists the folder again, and a tap on a row that now holds another
+    /// book opens nothing; back into a folder that changed meanwhile shows it as it is now.
+    #[test]
+    fn a_shelf_folder_changed_while_listed_is_listed_again() {
+        if Fonts::for_test().is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("kpw6-shelf-new-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let shelf = dir.join("comics");
+        let book = |p: &str| {
+            std::fs::create_dir_all(shelf.join(p)).unwrap();
+            std::fs::write(shelf.join(p).join("1.jpg"), b"x").unwrap();
+        };
+        book("S/s1");
+        book("b");
+        book("c");
+        let mut a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
+        a.no_covers = true;
+        a.open_shelf(&shelf, "本地漫画").unwrap();
+        let names = |a: &App| match a.stack.last() {
+            Some(View::List(l)) => l.local.iter().map(|i| i.name.clone()).collect::<Vec<_>>(),
+            _ => Vec::new(),
+        };
+        assert_eq!(names(&a), ["S", "b", "c"]);
+        let depth = a.stack.len();
+        // "a" copied in: row 1 (b) now holds a. The tap only shows the new listing.
+        book("a");
+        assert!(matches!(a.act(Act::Open(1)), Ok(Flow::Redraw(true))));
+        assert_eq!((a.stack.len(), names(&a)), (depth, vec!["S".into(), "a".into(), "b".into(), "c".into()]));
+        // Into S; "d" copied into the shelf meanwhile: back shows it.
+        a.act(Act::Open(0)).unwrap();
+        assert_eq!(names(&a), ["s1"]);
+        book("d");
+        a.act(Act::Back).unwrap();
+        assert_eq!(names(&a), ["S", "a", "b", "c", "d"]);
+        // "e" copied in after the last row: row 1 is still a, and the tap opens it (here, with no
+        // screen to read on).
+        book("e");
+        let e = a.act(Act::Open(1)).err().unwrap();
+        assert!(e.contains("没有屏幕"), "{e}");
+        assert_eq!(names(&a), ["S", "a", "b", "c", "d", "e"]);
+        a.render();
+        check_hits(&a);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A broken or half-copied archive on the shelf (listed as not opening): tapping it says so in
     /// plain words, and once it is copied whole it opens from the same listing.
     #[test]
@@ -4683,6 +4774,7 @@ mod tests {
             right: String::new(),
             confirm: None,
             sort: "",
+            stamp: None,
         }));
         a.render();
         check_hits(&a);
@@ -4818,6 +4910,7 @@ mod tests {
             right: String::new(),
             confirm: None,
             sort: "",
+            stamp: None,
         };
         l.take_page(page(vec![]), 20, 2);
         assert_eq!((l.items.len(), l.total, l.server_page, l.server_pages), (20, 19_999_980, 2, 1_000_000));
@@ -4897,6 +4990,7 @@ mod tests {
             right: String::new(),
             confirm: None,
             sort: "",
+            stamp: None,
         }));
         a.render();
         check_hits(&a);
@@ -5284,6 +5378,7 @@ mod tests {
             right,
             confirm: None,
             sort: "",
+            stamp: None,
         }));
         a.render();
         check_hits(&a);
