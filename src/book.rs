@@ -19,6 +19,8 @@ use std::sync::{Arc, Condvar, Mutex};
 
 /// Largest page we will read or inflate (a 40 Mpx JPEG is far below this).
 const MAX_PAGE_BYTES: u64 = 64 << 20;
+/// Size of an archive's list of files (its central directory) that is read at all.
+const MAX_CENTRAL_DIRECTORY: u64 = 16 << 20;
 /// Bytes of an EPUB's documents (container, package, spine pages) read to find its pages in order.
 const EPUB_TEXT_BUDGET: u64 = 32 << 20;
 
@@ -765,8 +767,14 @@ fn read_central_directory(path: &Path) -> Result<Vec<Entry>, String> {
         Some(z) => z,
         None => (u16le(e, 10) as u64, u32le(e, 12) as u64, u32le(e, 16) as u64),
     };
-    if cd_off.checked_add(cd_size).is_none_or(|end| end > len) || cd_size > 64 << 20 {
+    if cd_off.checked_add(cd_size).is_none_or(|end| end > len) {
         return Err("corrupt ZIP (central directory out of range)".into());
+    }
+    // A few bytes an entry, so a file of no real size can list a million empty ones: every one
+    // is kept in memory (and on the shelf, read to count pages). A real book of 10,000 pages
+    // needs a megabyte or two.
+    if cd_size > MAX_CENTRAL_DIRECTORY {
+        return Err(format!("too many files in the archive ({} MB of file list)", cd_size >> 20));
     }
     let mut cd = vec![0; cd_size as usize];
     f.read_exact_at(&mut cd, cd_off).map_err(|e| e.to_string())?;
@@ -1249,6 +1257,32 @@ mod tests {
         assert_eq!(book(false), ["a.jpg"]);
         // Many big pages: past the budget, every picture in name order.
         assert_eq!(book(true), ["a.jpg", "b.jpg"]);
+    }
+
+    #[test]
+    fn an_archive_listing_too_many_files_is_refused() {
+        let d = tmpdir("zip-huge-list");
+        // A file list just over the limit, all zeros (never read), ended by a valid end record.
+        let n = (MAX_CENTRAL_DIRECTORY + 1) as usize;
+        let mut z = vec![0u8; n];
+        z.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        z.extend_from_slice(&[0; 4]);
+        z.extend_from_slice(&u16::MAX.to_le_bytes());
+        z.extend_from_slice(&u16::MAX.to_le_bytes());
+        z.extend_from_slice(&(n as u32).to_le_bytes());
+        z.extend_from_slice(&0u32.to_le_bytes());
+        z.extend_from_slice(&[0; 2]);
+        let f = d.join("huge.cbz");
+        std::fs::write(&f, &z).unwrap();
+        let e = open(&[f.to_string_lossy().into_owned()]).err().unwrap();
+        assert!(e.contains("too many files"), "{e}");
+        // At the limit it is read (and here found to be no file list at all).
+        let n = MAX_CENTRAL_DIRECTORY as usize;
+        z.drain(..1);
+        z[n + 12..n + 16].copy_from_slice(&(n as u32).to_le_bytes());
+        std::fs::write(&f, &z).unwrap();
+        let e = open(&[f.to_string_lossy().into_owned()]).err().unwrap();
+        assert!(e.contains("bad central directory entry"), "{e}");
     }
 
     #[test]
