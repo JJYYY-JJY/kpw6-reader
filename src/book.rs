@@ -483,8 +483,56 @@ fn u16le(b: &[u8], o: usize) -> u16 {
 fn u32le(b: &[u8], o: usize) -> u32 {
     u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
 }
+fn u64le(b: &[u8], o: usize) -> u64 {
+    u64::from_le_bytes(b[o..o + 8].try_into().unwrap())
+}
 
-/// Entries of a ZIP archive's central directory (no ZIP64: archives over 4 GB / 65535 files).
+/// The ZIP64 end of central directory that a locator right before the end record at `eocd` (an
+/// offset in the file) points to: (entries, directory size, directory offset). None when there
+/// is no locator (an ordinary archive, even one with exactly 65535 entries).
+fn zip64_end(f: &File, eocd: u64) -> Result<Option<(u64, u64, u64)>, String> {
+    let Some(at) = eocd.checked_sub(20) else { return Ok(None) };
+    let mut loc = [0u8; 20];
+    f.read_exact_at(&mut loc, at).map_err(|e| e.to_string())?;
+    if u32le(&loc, 0) != 0x0706_4b50 {
+        return Ok(None);
+    }
+    let off = u64le(&loc, 8);
+    let mut r = [0u8; 56];
+    if off.checked_add(56).is_none_or(|end| end > at) {
+        return Err("corrupt ZIP (ZIP64 end of central directory out of range)".into());
+    }
+    f.read_exact_at(&mut r, off).map_err(|e| e.to_string())?;
+    if u32le(&r, 0) != 0x0606_4b50 {
+        return Err("corrupt ZIP (bad ZIP64 end of central directory)".into());
+    }
+    Ok(Some((u64le(&r, 32), u64le(&r, 40), u64le(&r, 48))))
+}
+
+/// Fill in from a ZIP64 extra field (id 1) the fields the central directory left at 0xFFFFFFFF;
+/// they come in this order, each only if needed: size, compressed size, local header offset.
+fn zip64_extra(extra: &[u8], e: &mut Entry) -> Result<(), String> {
+    let mut i = 0;
+    while i + 4 <= extra.len() {
+        let (id, n) = (u16le(extra, i), u16le(extra, i + 2) as usize);
+        let field = extra.get(i + 4..i + 4 + n).ok_or("corrupt ZIP (extra field runs past its entry)")?;
+        if id == 1 {
+            let mut at = 0;
+            for v in [&mut e.usize, &mut e.csize, &mut e.local_offset] {
+                if *v == 0xFFFF_FFFF {
+                    *v = u64le(field.get(at..at + 8).ok_or("corrupt ZIP (short ZIP64 extra field)")?, 0);
+                    at += 8;
+                }
+            }
+            return Ok(());
+        }
+        i += 4 + n;
+    }
+    Ok(())
+}
+
+/// Entries of a ZIP archive's central directory (ZIP64 too: some tools write its records even
+/// for small archives).
 fn read_central_directory(path: &Path) -> Result<Vec<Entry>, String> {
     let f = File::open(path).map_err(|e| e.to_string())?;
     let len = f.metadata().map_err(|e| e.to_string())?.len();
@@ -497,16 +545,17 @@ fn read_central_directory(path: &Path) -> Result<Vec<Entry>, String> {
         .find(|&i| u32le(&tail, i) == 0x0605_4b50 && i + 22 + u16le(&tail, i + 20) as usize <= tail.len())
         .ok_or("not a ZIP archive (no end of central directory)")?;
     let e = &tail[eocd..];
-    let (count, cd_size, cd_off) = (u16le(e, 10), u32le(e, 12) as u64, u32le(e, 16) as u64);
-    if count == 0xFFFF || cd_size == 0xFFFF_FFFF || cd_off == 0xFFFF_FFFF {
-        return Err("ZIP64 archives are not supported".into());
-    }
-    if cd_off + cd_size > len || cd_size > 64 << 20 {
+    let (count, cd_size, cd_off) = match zip64_end(&f, len - tail_len + eocd as u64)? {
+        Some(z) => z,
+        None => (u16le(e, 10) as u64, u32le(e, 12) as u64, u32le(e, 16) as u64),
+    };
+    if cd_off.checked_add(cd_size).is_none_or(|end| end > len) || cd_size > 64 << 20 {
         return Err("corrupt ZIP (central directory out of range)".into());
     }
     let mut cd = vec![0; cd_size as usize];
     f.read_exact_at(&mut cd, cd_off).map_err(|e| e.to_string())?;
-    let mut out = Vec::with_capacity(count as usize);
+    // Each entry takes at least 46 bytes, whatever the count says.
+    let mut out = Vec::with_capacity(count.min(cd_size / 46) as usize);
     let mut p = 0usize;
     for _ in 0..count {
         if p + 46 > cd.len() || u32le(&cd, p) != 0x0201_4b50 {
@@ -519,7 +568,7 @@ fn read_central_directory(path: &Path) -> Result<Vec<Entry>, String> {
             return Err("corrupt ZIP (entry runs past the central directory)".into());
         }
         let name = String::from_utf8_lossy(&cd[p + 46..p + 46 + nlen]).into_owned();
-        let e = Entry {
+        let mut e = Entry {
             name,
             method,
             crc: u32le(&cd, p + 16),
@@ -527,6 +576,7 @@ fn read_central_directory(path: &Path) -> Result<Vec<Entry>, String> {
             usize: u32le(&cd, p + 24) as u64,
             local_offset: u32le(&cd, p + 42) as u64,
         };
+        zip64_extra(&cd[p + 46 + nlen..p + 46 + nlen + xlen], &mut e).map_err(|m| format!("{}: {m}", e.name))?;
         p += 46 + nlen + xlen + clen;
         if e.name.ends_with('/') {
             continue;
@@ -534,9 +584,6 @@ fn read_central_directory(path: &Path) -> Result<Vec<Entry>, String> {
         if flags & 1 != 0 {
             elog!("{}: {}: encrypted, skipped", path.display(), e.name);
             continue;
-        }
-        if e.csize == 0xFFFF_FFFF || e.usize == 0xFFFF_FFFF || e.local_offset == 0xFFFF_FFFF {
-            return Err(format!("{}: ZIP64 entries are not supported", e.name));
         }
         out.push(e);
     }
@@ -768,6 +815,22 @@ mod tests {
         std::fs::write(&p, &bad).unwrap();
         assert!(pages[0].read().unwrap_err().contains("CRC"));
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// ZIP64 records, as `zip -fz` (or zip reading from a pipe) writes them even for a small
+    /// archive: the end record and the entries' sizes point at ZIP64 fields.
+    #[test]
+    fn zip64_archives_open() {
+        let p = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/zip/zip64-fz.cbz"));
+        let pages = open(&[p.to_string_lossy().into_owned()]).unwrap();
+        let read: Vec<Vec<u8>> = pages.iter().map(|p| p.read().unwrap()).collect();
+        assert_eq!(read, [b"one".to_vec(), b"twotwotwotwo".to_vec()]);
+        // A ZIP64 extra field too short for the sizes it should hold is an error, not a panic.
+        let mut e = Entry { name: "p".into(), method: 0, crc: 0, csize: 3, usize: 0xFFFF_FFFF, local_offset: 0 };
+        assert!(zip64_extra(&[1, 0, 4, 0, 1, 2, 3, 4], &mut e).is_err());
+        assert!(zip64_extra(&[1, 0, 8, 0, 1, 2], &mut e).is_err());
+        zip64_extra(&[9, 0, 0, 0, 1, 0, 8, 0, 5, 0, 0, 0, 0, 0, 0, 0], &mut e).unwrap();
+        assert_eq!((e.usize, e.csize, e.local_offset), (5, 3, 0));
     }
 
     /// A book replaced while it is open (a new version copied over USB) reads its pages by name
