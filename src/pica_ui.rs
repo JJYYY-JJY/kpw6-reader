@@ -700,6 +700,9 @@ struct App {
     /// DELETE_WAIT): their folders go again once they end, so nothing they wrote late brings
     /// the comic back to 已下载.
     deleting: Vec<Download>,
+    /// Downloads stopped with a tap, kept until they end: the pages in flight still land, so a
+    /// delete of the comic meanwhile waits for them as it does for the running download.
+    stopping: Vec<Download>,
     dl_seen: Option<DlStatus>,
     /// An action tapped once that does something hard to undo on the second tap (退出 while
     /// downloading, 清空 最近阅读); any other tap in between takes it back.
@@ -778,6 +781,7 @@ impl App {
             dl: None,
             dl_queue: VecDeque::new(),
             deleting: Vec::new(),
+            stopping: Vec::new(),
             dl_seen: None,
             armed: None,
             cover_dirty: None,
@@ -2945,6 +2949,8 @@ impl App {
                 } else if let Some(dl) = self.dl.take_if(|d| d.id == id) {
                     dl.stop.store(true, Ordering::Relaxed);
                     outln!("download {id} stopped");
+                    self.stopping.retain(|d| !d.status().finished);
+                    self.stopping.push(dl);
                     self.start_queued();
                 } else if let Some(k) = self.dl_queue.iter().position(|q| q.0 == id) {
                     self.dl_queue.remove(k);
@@ -3210,7 +3216,9 @@ impl App {
                 }
                 let id = l.items.get(i).map(|c| c.id.clone()).ok_or("列表已经变了")?;
                 self.dl_queue.retain(|q| q.0 != id);
-                if let Some(dl) = self.dl.take_if(|d| d.id == id) {
+                self.stopping.retain(|d| !d.status().finished);
+                let stopped = self.stopping.iter().position(|d| d.id == id).map(|k| self.stopping.remove(k));
+                if let Some(dl) = self.dl.take_if(|d| d.id == id).or(stopped) {
                     dl.stop.store(true, Ordering::Relaxed);
                     // Let the pages in flight land first, so nothing is written after the delete.
                     let end = Instant::now() + DELETE_WAIT;
@@ -4351,6 +4359,61 @@ mod tests {
         pica_cli::mark_kept(&dir, id);
         a.finish_deletes().unwrap();
         assert!(cdir.exists() && a.deleting.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A download stopped with a tap and its comic deleted while pages are still in flight: the
+    /// delete waits for them as for the running download, so the comic does not come back.
+    #[test]
+    fn a_stopped_download_still_writing_is_waited_for_by_a_delete() {
+        if Fonts::for_test().is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("kpw6-dl-stopped-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
+        a.no_covers = true;
+        let c = comic(7);
+        let cdir = dir.join("cache").join(&c.id);
+        std::fs::create_dir_all(cdir.join("1")).unwrap();
+        std::fs::write(cdir.join("1").join("0001.jpg"), [0u8; 100]).unwrap();
+        let status = Arc::new(std::sync::Mutex::new(DlStatus::default()));
+        a.dl = Some(pica_cli::Download {
+            id: c.id.clone(),
+            orders: vec![1, 2],
+            status: status.clone(),
+            stop: Default::default(),
+        });
+        a.stack.push(View::Comic(ComicView {
+            comic: c.clone(),
+            desc: String::new(),
+            eps: (1..=2).map(|o| Ep { order: o, title: String::new() }).collect(),
+            screen: 0,
+            offline: false,
+            fav: None,
+            liked: None,
+            done: HashSet::new(),
+            comments: 0,
+            rev: false,
+            updated: String::new(),
+        }));
+        a.act(Act::Download).unwrap();
+        assert!(a.dl.is_none() && a.stopping.len() == 1);
+        a.stack.truncate(1);
+        a.act(Act::Cached).unwrap();
+        let i = match a.stack.last() {
+            Some(View::List(l)) => l.items.iter().position(|x| x.id == c.id).unwrap(),
+            _ => panic!("not a list"),
+        };
+        a.act(Act::Delete(i)).unwrap();
+        a.act(Act::Delete(i)).unwrap();
+        assert!(!cdir.exists() && a.stopping.is_empty() && a.deleting.len() == 1);
+        // The page in flight lands after the delete; it goes once the download ends.
+        std::fs::create_dir_all(cdir.join("1")).unwrap();
+        std::fs::write(cdir.join("1").join("0002.jpg"), [0u8; 100]).unwrap();
+        status.lock().unwrap().finished = true;
+        a.finish_deletes().unwrap();
+        assert!(!cdir.exists() && a.deleting.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
