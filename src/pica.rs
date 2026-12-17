@@ -841,7 +841,12 @@ impl Client {
                             Err(e) => errs.push(format!("{}: {e}", host_of(u))),
                         }
                     }
-                    // Not found on this server: no point retrying it.
+                    // A gateway that could not reach the server just now: asked again, as for a
+                    // network error.
+                    Ok(r) if matches!(r.status().as_u16(), 502..=504) => {
+                        errs.push(format!("{}: HTTP {}", host_of(u), r.status().as_u16()));
+                    }
+                    // Not found on this server (or refused): no point retrying it.
                     Ok(r) => {
                         errs.push(format!("{}: HTTP {}", host_of(u), r.status().as_u16()));
                         break;
@@ -1146,6 +1151,41 @@ mod tests {
             }
         });
         assert_eq!(c.image(&url).unwrap(), odd);
+    }
+
+    #[test]
+    fn an_image_server_gateway_error_is_asked_again() {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let whole: Vec<u8> = [&[0xFFu8, 0xD8][..], &[7; 50], &[0xFF, 0xD9]].concat();
+        // 503 first, then the picture; and a 404, which is not asked again.
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        let seen = Arc::new(AtomicUsize::new(0));
+        let (n, body) = (seen.clone(), whole.clone());
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let Ok(mut s) = s else { continue };
+                let mut b = [0u8; 4096];
+                let k = s.read(&mut b).unwrap_or(0);
+                let head = String::from_utf8_lossy(&b[..k]).to_string();
+                let first = n.fetch_add(1, SeqCst) == 0;
+                let (status, body): (&str, &[u8]) = if head.contains("/gone.jpg") {
+                    ("404 Not Found", b"no")
+                } else if first {
+                    ("503 Service Unavailable", b"busy")
+                } else {
+                    ("200 OK", &body)
+                };
+                let _ = s.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n", body.len()).as_bytes());
+                let _ = s.write_all(body);
+            }
+        });
+        let c = Client::new(Net::default(), None).unwrap();
+        assert_eq!(c.image(&format!("{base}/0001.jpg")).unwrap(), whole);
+        assert_eq!(seen.load(SeqCst), 2);
+        assert!(c.image(&format!("{base}/gone.jpg")).unwrap_err().contains("HTTP 404"));
+        assert_eq!(seen.load(SeqCst), 3);
     }
 
     /// A server that switches 收藏/喜欢 on each POST and then hangs up without answering (the
