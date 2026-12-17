@@ -439,42 +439,139 @@ pub fn is_image(name: &str) -> bool {
 }
 
 /// Natural order: digit runs compare by value ("p2" < "p10"), the rest by case-folded text.
+/// Full-width digits ("第１０話") are digits too, and so is a number in Chinese numerals right
+/// after 第 ("第十话" comes after "第九话" and level with "第10话").
 pub fn natural_cmp(a: &str, b: &str) -> Ordering {
-    let (mut a, mut b) = (a.as_bytes(), b.as_bytes());
+    let (mut a, mut b) = (Tokens::new(a), Tokens::new(b));
     // Case and leading zeros only break ties ("Vol 2" < "vol 10"; "p01" next to "p1").
     let mut tie = Ordering::Equal;
     loop {
-        match (a.first(), b.first()) {
+        match (a.next(), b.next()) {
             (None, None) => return tie,
             (None, _) => return Ordering::Less,
             (_, None) => return Ordering::Greater,
-            (Some(x), Some(y)) if x.is_ascii_digit() && y.is_ascii_digit() => {
-                let da = a.iter().take_while(|c| c.is_ascii_digit()).count();
-                let db = b.iter().take_while(|c| c.is_ascii_digit()).count();
-                let (na, nb) = (trim_zeros(&a[..da]), trim_zeros(&b[..db]));
+            (Some(Tok::Num(na, la)), Some(Tok::Num(nb, lb))) => {
                 // Longer digit string (without leading zeros) is the bigger number.
-                let o = na.len().cmp(&nb.len()).then_with(|| na.cmp(nb));
+                let o = na.len().cmp(&nb.len()).then_with(|| na.cmp(&nb));
                 if o != Ordering::Equal {
                     return o;
                 }
-                tie = tie.then(da.cmp(&db));
-                (a, b) = (&a[da..], &b[db..]);
+                tie = tie.then(la.cmp(&lb));
             }
-            (Some(x), Some(y)) => {
+            (x, y) => {
+                let (x, y) = (x.unwrap().ch(), y.unwrap().ch());
                 let o = x.to_ascii_lowercase().cmp(&y.to_ascii_lowercase());
                 if o != Ordering::Equal {
                     return o;
                 }
-                tie = tie.then(x.cmp(y));
-                (a, b) = (&a[1..], &b[1..]);
+                tie = tie.then(x.cmp(&y));
             }
         }
     }
 }
 
-fn trim_zeros(d: &[u8]) -> &[u8] {
-    let z = d.iter().take_while(|&&c| c == b'0').count();
-    &d[z.min(d.len().saturating_sub(1))..]
+/// What `natural_cmp` compares: a number (its digits without leading zeros, and how many
+/// characters it was written with), or any other character.
+enum Tok {
+    Num(String, usize),
+    Ch(char),
+}
+
+impl Tok {
+    /// A character to compare against a non-number by: a number sorts like the digit 0 would.
+    fn ch(self) -> char {
+        match self {
+            Tok::Num(..) => '0',
+            Tok::Ch(c) => c,
+        }
+    }
+}
+
+struct Tokens<'a> {
+    rest: std::iter::Peekable<std::str::Chars<'a>>,
+    after_di: bool,
+}
+
+impl<'a> Tokens<'a> {
+    fn new(s: &'a str) -> Self {
+        Tokens { rest: s.chars().peekable(), after_di: false }
+    }
+}
+
+/// An ASCII or full-width digit's value.
+fn digit(c: char) -> Option<u32> {
+    match c {
+        '0'..='9' => Some(c as u32 - '0' as u32),
+        '０'..='９' => Some(c as u32 - '０' as u32),
+        _ => None,
+    }
+}
+
+/// A Chinese numeral: Ok(digit) or Err(unit).
+fn chinese_numeral(c: char) -> Option<Result<u64, u64>> {
+    Some(match c {
+        '零' | '〇' => Ok(0),
+        '一' => Ok(1),
+        '二' | '两' => Ok(2),
+        '三' => Ok(3),
+        '四' => Ok(4),
+        '五' => Ok(5),
+        '六' => Ok(6),
+        '七' => Ok(7),
+        '八' => Ok(8),
+        '九' => Ok(9),
+        '十' => Err(10),
+        '百' => Err(100),
+        '千' => Err(1000),
+        _ => return None,
+    })
+}
+
+impl Iterator for Tokens<'_> {
+    type Item = Tok;
+
+    fn next(&mut self) -> Option<Tok> {
+        let c = *self.rest.peek()?;
+        let after_di = std::mem::replace(&mut self.after_di, c == '第');
+        if digit(c).is_some() {
+            let mut d = String::new();
+            let mut n = 0;
+            while let Some(v) = self.rest.peek().and_then(|&c| digit(c)) {
+                self.rest.next();
+                n += 1;
+                if !(d.is_empty() && v == 0) {
+                    d.push(char::from(b'0' + v as u8));
+                }
+            }
+            if d.is_empty() {
+                d.push('0');
+            }
+            return Some(Tok::Num(d, n));
+        }
+        if after_di && chinese_numeral(c).is_some() {
+            // 十二 = 12, 二十 = 20, 一百零五 = 105; digits alone read one by one (二〇二三 = 2023).
+            let (mut total, mut cur, mut digits, mut units, mut n) = (0u64, 0u64, 0u64, false, 0);
+            while let Some(v) = self.rest.peek().and_then(|&c| chinese_numeral(c)) {
+                self.rest.next();
+                n += 1;
+                match v {
+                    Ok(d) => {
+                        cur = d;
+                        digits = digits.saturating_mul(10).saturating_add(d);
+                    }
+                    Err(u) => {
+                        units = true;
+                        total = total.saturating_add(if cur == 0 { 1 } else { cur }.saturating_mul(u));
+                        cur = 0;
+                    }
+                }
+            }
+            let v = if units { total.saturating_add(cur) } else { digits };
+            return Some(Tok::Num(v.to_string(), n));
+        }
+        self.rest.next();
+        Some(Tok::Ch(c))
+    }
 }
 
 fn u16le(b: &[u8], o: usize) -> u16 {
@@ -711,6 +808,56 @@ mod tests {
         assert_eq!(natural_cmp("bad", "Book"), Ordering::Less);
         assert_eq!(natural_cmp("p01b", "p1a"), Ordering::Greater);
         assert_eq!(natural_cmp("abc", "ABC"), Ordering::Greater);
+    }
+
+    /// Chapters numbered in full-width digits, or in Chinese numerals after 第, in reading order;
+    /// and the order stays consistent (sorting never sees a < b < c < a).
+    #[test]
+    fn full_width_and_chinese_numbers_in_order() {
+        let mut v = vec!["第１０話", "第２話", "第１話"];
+        v.sort_by(|a, b| natural_cmp(a, b));
+        assert_eq!(v, ["第１話", "第２話", "第１０話"]);
+        let mut v = vec!["第十一话", "第二话", "第十话", "第一百零五话", "第九话", "第二十话", "第一话", "第两百话"];
+        v.sort_by(|a, b| natural_cmp(a, b));
+        assert_eq!(v, ["第一话", "第二话", "第九话", "第十话", "第十一话", "第二十话", "第一百零五话", "第两百话"]);
+        let mut v = vec!["第11话", "第十话", "第9话", "第二〇二三期", "第2024期"];
+        v.sort_by(|a, b| natural_cmp(a, b));
+        assert_eq!(v, ["第9话", "第十话", "第11话", "第二〇二三期", "第2024期"]);
+        // Not after 第, Chinese numerals are just text.
+        assert_eq!(natural_cmp("三体", "九州"), '三'.cmp(&'九'));
+        // A total order over a mix of everything.
+        let all = [
+            "第十话",
+            "第10话",
+            "第１０话",
+            "第010话",
+            "第九话",
+            "第9话",
+            "第",
+            "第话",
+            "x",
+            "X",
+            "0",
+            "00",
+            "第二",
+            "第十",
+            "a1",
+            "a01",
+            "a１",
+            "第一百",
+            "第百",
+        ];
+        for a in all {
+            assert_eq!(natural_cmp(a, a), Ordering::Equal);
+            for b in all {
+                assert_eq!(natural_cmp(a, b), natural_cmp(b, a).reverse(), "{a} {b}");
+                for c in all {
+                    if natural_cmp(a, b).is_le() && natural_cmp(b, c).is_le() {
+                        assert!(natural_cmp(a, c).is_le(), "{a} <= {b} <= {c}");
+                    }
+                }
+            }
+        }
     }
 
     /// Table-driven reference for the C/ACLE version.
