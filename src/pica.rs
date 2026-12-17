@@ -446,8 +446,9 @@ pub fn image_url(file_server: &str, path: &str) -> String {
 }
 
 /// Images of one `pages?page=` response, in reading order, the number of response pages, the
-/// chapter's title and its number of images (0 when the reply does not say).
-pub fn pages_from(data: &Value) -> Result<(Vec<Media>, u64, String, u64)> {
+/// chapter's title, its number of images (0 when the reply does not say) and how many images this
+/// reply listed (those left out included).
+pub fn pages_from(data: &Value) -> Result<(Vec<Media>, u64, String, u64, u64)> {
     let p = data.get("pages").ok_or_else(|| other("响应里没有 pages"))?;
     let docs = p.get("docs").and_then(Value::as_array).ok_or_else(|| other("响应里没有 pages.docs"))?;
     let mut out = Vec::new();
@@ -471,7 +472,7 @@ pub fn pages_from(data: &Value) -> Result<(Vec<Media>, u64, String, u64)> {
         out.push(Media { url, name });
     }
     let ep_title = data.get("ep").map(|e| s(e, "title")).unwrap_or_default();
-    Ok((out, n(p, "pages").max(1), ep_title, n(p, "total")))
+    Ok((out, n(p, "pages").max(1), ep_title, n(p, "total"), docs.len() as u64))
 }
 
 /// Seconds until a JWT's `exp`, if the token is one (no signature check: display only).
@@ -799,22 +800,25 @@ impl Client {
         Ok(all)
     }
 
-    /// All images of chapter `order` (1 = oldest) and the chapter's title.
-    pub fn pages(&self, id: &str, order: u64) -> Result<(String, Vec<Media>)> {
+    /// All images of chapter `order` (1 = oldest), the chapter's title, and whether the replies
+    /// listed fewer images than they count (a page came back empty).
+    pub fn pages(&self, id: &str, order: u64) -> Result<(String, Vec<Media>, bool)> {
         check_id(id)?;
-        let (mut all, mut title) = (Vec::new(), String::new());
+        let (mut all, mut title, mut count, mut listed) = (Vec::new(), String::new(), 0, 0);
         let mut page = 1;
         loop {
-            let (media, pages, t, total) =
+            let (media, pages, t, total, docs) =
                 pages_from(&self.call("GET", &format!("comics/{id}/order/{order}/pages?page={page}"), None)?)?;
             if title.is_empty() {
                 title = t;
             }
             all.extend(media);
+            count = count.max(total);
+            listed += docs;
             // Every image the reply counts is here: no more pages, whatever its page count says
             // (one that counts too many would cost a request per empty page, up to 100). An empty
             // page short of that count does not end the chapter.
-            let got_all = total > 0 && all.len() as u64 >= total;
+            let got_all = total > 0 && listed >= total;
             if page >= pages || page >= 100 || got_all {
                 break;
             }
@@ -823,7 +827,7 @@ impl Client {
         if all.is_empty() {
             return Err(other(format!("第 {order} 话没有图片")));
         }
-        Ok((title, all))
+        Ok((title, all, count > 0 && listed < count))
     }
 
     /// Download an image (no API headers: the image servers are plain static hosts). When the
@@ -1167,13 +1171,34 @@ mod tests {
         let names = |m: &[Media]| m.iter().map(|m| m.name.clone()).collect::<Vec<_>>();
         let (api, seen) = chapter_server(vec![5, 2], 7, 100);
         let c = Client::new(Net { api, ..Net::default() }, Some("t".into())).unwrap();
-        let (title, got) = c.pages(id, 1).unwrap();
+        let (title, got, _) = c.pages(id, 1).unwrap();
         assert_eq!((title.as_str(), got.len(), seen.load(SeqCst)), ("第1话", 7, 2));
         let (api, seen) = chapter_server(vec![5, 0, 5], 10, 3);
         let c = Client::new(Net { api, ..Net::default() }, Some("t".into())).unwrap();
-        let (_, got) = c.pages(id, 1).unwrap();
+        let (_, got, _) = c.pages(id, 1).unwrap();
         assert_eq!(names(&got), (0..10).map(|i| format!("p{i}.jpg")).collect::<Vec<_>>());
         assert_eq!(seen.load(SeqCst), 3);
+    }
+
+    /// A chapter listed with fewer images than its replies count is read, but its list is not
+    /// kept: it is not taken as downloaded whole, and the next time the list is asked for again.
+    #[test]
+    fn a_chapter_listed_short_is_not_kept() {
+        let id = "5822a6e3ad7ede654696e482";
+        let dir = std::env::temp_dir().join(format!("kpw6-short-chapter-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let manifest = dir.join("cache").join(id).join("1").join("pages.tsv");
+        let (api, _) = chapter_server(vec![5, 0], 7, 2);
+        let c = Client::new(Net { api, ..Net::default() }, Some("t".into())).unwrap();
+        let (_, pages) = crate::pica_cli::chapter(Some(&c), &dir, id, 1).unwrap();
+        assert_eq!(pages.len(), 5);
+        assert!(!manifest.exists());
+        let (api, _) = chapter_server(vec![5, 2], 7, 2);
+        let c = Client::new(Net { api, ..Net::default() }, Some("t".into())).unwrap();
+        let (_, pages) = crate::pica_cli::chapter(Some(&c), &dir, id, 1).unwrap();
+        assert_eq!(pages.len(), 7);
+        assert!(manifest.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
