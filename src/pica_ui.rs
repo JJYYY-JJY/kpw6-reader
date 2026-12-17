@@ -2241,19 +2241,11 @@ impl App {
         comics_from_tsv(&crate::atomic::read_text(&self.recent_path()).unwrap_or_default())
     }
 
-    /// The book of the local shelf read last, when it was read after any comic (and is still
-    /// there): its folder and itself.
+    /// The book of the local shelf read last that is still there, when it was read after any
+    /// comic: its folder and itself.
     fn last_local(&self) -> Option<(PathBuf, shelf::Item)> {
-        let key = crate::progress::latest(Path::new(&self.state))?;
-        if key.starts_with("pica:") || key.contains('|') {
-            return None;
-        }
-        let path = PathBuf::from(key);
-        let root = std::fs::canonicalize(shelf::root()).ok()?;
+        let path = shelf::last_read(Path::new(&self.state), &shelf::root())?;
         let dir = path.parent()?.to_path_buf();
-        if !path.starts_with(&root) || !path.exists() {
-            return None;
-        }
         let n = book::open(&[path.to_string_lossy().into_owned()]).ok()?.len();
         let name = path.file_name()?.to_string_lossy().into_owned();
         (n > 0).then_some((dir, shelf::Item { path, name, kind: shelf::Kind::Book(n) }))

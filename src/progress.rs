@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 /// not push the local books' places out.
 const MAX_BOOKS: usize = 200;
 
-fn online(key: &str) -> bool {
+pub(crate) fn online(key: &str) -> bool {
     key.starts_with("pica:")
 }
 
@@ -107,11 +107,6 @@ pub fn keys(path: &Path) -> Vec<String> {
     crate::atomic::read_text(path)
         .map(|s| s.lines().filter_map(|l| l.split('\t').next().filter(|k| !k.is_empty()).map(str::to_owned)).collect())
         .unwrap_or_default()
-}
-
-/// The key of the book saved last (the file keeps the most recent first).
-pub fn latest(path: &Path) -> Option<String> {
-    crate::atomic::read_text(path).ok()?.lines().next()?.split('\t').next().filter(|k| !k.is_empty()).map(str::to_owned)
 }
 
 /// Where a saved position lands in the current list of page names: the same index if the name
@@ -216,7 +211,7 @@ mod tests {
         raw.extend_from_slice(b"/books/c\xff.cbz\t1\t0\tp\xfe\n");
         fs::write(&path, raw).unwrap();
         assert_eq!(a.load(), Some((3, 1, "p4".into())));
-        assert_eq!(latest(&path).as_deref(), Some("/books/b.cbz"));
+        assert_eq!(keys(&path).first().map(String::as_str), Some("/books/b.cbz"));
         Progress::new(&path, &["/books/d.cbz".into()]).save(0, 0, "p1").unwrap();
         assert_eq!((a.load(), b.load()), (Some((3, 1, "p4".into())), Some((7, 0, "p8".into()))));
         assert_eq!(keys(&path).len(), 4);
@@ -241,7 +236,7 @@ mod tests {
         assert_eq!(chapter(30).load(), None);
         assert_eq!(chapter(31).load(), Some((9, 0, "0010.jpg".into())));
         assert_eq!(keys(&path).len(), MAX_BOOKS + 1);
-        assert!(latest(&path).unwrap().ends_with(&format!(":{}", MAX_BOOKS + 30)));
+        assert!(keys(&path)[0].ends_with(&format!(":{}", MAX_BOOKS + 30)));
         // Local books still fall off after MAX_BOOKS of their own.
         for i in 0..MAX_BOOKS {
             Progress::new(&path, &[format!("/books/v{i}.cbz")]).save(0, 0, "p").unwrap();
