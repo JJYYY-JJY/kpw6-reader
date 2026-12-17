@@ -624,20 +624,32 @@ pub(crate) fn chapter(
 ) -> Result<(String, Vec<(String, String)>), String> {
     let cdir = dir.join("cache").join(id).join(order.to_string());
     let manifest = cdir.join("pages.tsv");
+    let stale = cdir.join(STALE);
     // Read lossily: a damaged byte in the title line must not cost a chapter that reads offline.
+    let mut saved = None;
     if let Ok(text) = crate::atomic::read_text(&manifest) {
         let mut lines = text.lines();
         let title = lines.next().and_then(|l| l.strip_prefix("title\t")).unwrap_or_default().to_string();
         // A list with any line that is not a page entry is not used (it is fetched again).
         let pages: Option<Vec<(String, String)>> = lines.map(page_entry).collect();
         match pages {
-            Some(pages) if !pages.is_empty() => return Ok((title, pages)),
+            // A list whose images the server no longer has is asked for again when it can be
+            // (the chapter was uploaded again); offline, or when that fails, it still reads.
+            Some(pages) if !pages.is_empty() && (c.is_none() || !stale.exists()) => return Ok((title, pages)),
+            Some(pages) if !pages.is_empty() => saved = Some((title, pages)),
             Some(_) => {}
             None => eprintln!("pica: {} has a bad line, fetching the page list again", manifest.display()),
         }
     }
     let c = c.ok_or("没有缓存的页面列表，需要联网")?;
-    let (title, media, short) = c.pages(id, order)?;
+    let (title, media, short) = match (c.pages(id, order), saved) {
+        (Ok(got), _) => got,
+        (Err(e), Some(saved)) => {
+            eprintln!("pica: {id}/{order}: page list not fetched again ({e}), using the saved one");
+            return Ok(saved);
+        }
+        (Err(e), None) => return Err(e.to_string()),
+    };
     let pages: Vec<(String, String)> =
         media.iter().enumerate().map(|(i, m)| (format!("{:04}.{}", i + 1, ext_of(&m.name)), m.url.clone())).collect();
     let mut text = format!("title\t{}\n", title.replace(['\t', '\n'], " "));
@@ -650,6 +662,7 @@ pub(crate) fn chapter(
         eprintln!("pica: {id}/{order}: fewer images listed than counted, not keeping the list");
     } else {
         save(&manifest, &text)?;
+        let _ = std::fs::remove_file(&stale);
     }
     Ok((title, pages))
 }
@@ -668,6 +681,29 @@ fn clean_stale_tmp(cdir: &Path) {
     }
 }
 
+/// Beside a chapter's pages.tsv: an image server said one of its images is gone (HTTP 404 or
+/// 410), so the list is asked for again the next time the chapter opens online.
+const STALE: &str = "pages.stale";
+
+/// A chapter's image downloads: one that the server says is gone marks the chapter's list as
+/// stale.
+struct ChapterFetch {
+    inner: Arc<dyn Fetch>,
+    stale: PathBuf,
+}
+
+impl Fetch for ChapterFetch {
+    fn fetch(&self, url: &str) -> Result<Vec<u8>, String> {
+        let r = self.inner.fetch(url);
+        if let Err(e) = &r {
+            if e.contains("HTTP 404") || e.contains("HTTP 410") {
+                let _ = save(&self.stale, "");
+            }
+        }
+        r
+    }
+}
+
 pub(crate) fn remote_pages(
     dir: &Path,
     id: &str,
@@ -677,6 +713,7 @@ pub(crate) fn remote_pages(
 ) -> Vec<Page> {
     let cdir = dir.join("cache").join(id).join(order.to_string());
     clean_stale_tmp(&cdir);
+    let fetch: Arc<dyn Fetch> = Arc::new(ChapterFetch { inner: fetch, stale: cdir.join(STALE) });
     list.iter()
         .map(|(f, u)| {
             Page::Remote(Arc::new(Remote {
@@ -1777,6 +1814,37 @@ pub(crate) mod tests {
         remove_cached(&dir, "aaa").unwrap();
         assert_eq!(cached(&dir).len(), 1);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// An image the server says is gone marks the chapter's list as stale: online, the next open
+    /// asks for the list again (the chapter was uploaded again); offline the saved list still reads.
+    #[test]
+    fn a_page_list_with_a_gone_image_is_asked_for_again() {
+        let f = fake();
+        let dir = std::env::temp_dir().join(format!("kpw6-stale-list-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let c = Client::new(net_for(&f), Some("TOKEN123".into())).unwrap();
+        let fetch: Arc<dyn Fetch> = Arc::new(Images(Client::new(net_for(&f), None).unwrap()));
+        let id = "aaaaaaaaaaaaaaaaaaaaaaaa";
+        let edir = dir.join("cache").join(id).join("1");
+        chapter(Some(&c), &dir, id, 1).unwrap();
+        // The list as saved before the chapter was uploaded again: its first image is gone.
+        let old = format!("title\tChapter 1\n0001.jpg\t{}static/missing-old.jpg\n", f.api);
+        save(&edir.join("pages.tsv"), &old).unwrap();
+        let (_, list) = chapter(Some(&c), &dir, id, 1).unwrap();
+        let pages = remote_pages(&dir, id, 1, &list, fetch.clone());
+        assert!(pages[0].read().unwrap_err().contains("HTTP 404"));
+        assert!(edir.join(STALE).exists());
+        // Offline: the saved list, as before.
+        assert_eq!(chapter(None, &dir, id, 1).unwrap().1, list);
+        // Online: the list as the server has it now, kept, and no longer stale.
+        let (_, fresh) = chapter(Some(&c), &dir, id, 1).unwrap();
+        assert_eq!(fresh.len(), 3);
+        assert!(fresh[0].1.ends_with("/static/c1p0.jpg"), "{}", fresh[0].1);
+        assert!(!edir.join(STALE).exists());
+        assert_eq!(chapter(None, &dir, id, 1).unwrap().1, fresh);
+        assert_eq!(remote_pages(&dir, id, 1, &fresh, fetch)[0].read().unwrap(), b"IMG:c1p0.jpg");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
