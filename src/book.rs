@@ -455,6 +455,25 @@ pub fn is_image(name: &str) -> bool {
 /// after 第, 卷 or 册 ("第十话" comes after "第九话" and level with "第10话"; "卷十" after "卷二"). 上, 中 and 下 ending a
 /// volume's name ("上卷", "(中)", "下") come in that order, not in code-point order (上 < 下 < 中).
 pub fn natural_cmp(a: &str, b: &str) -> Ordering {
+    // Names on a shelf share long prefixes ("进击的巨人 第"), so start where they differ. Back up
+    // over any character that changes how what follows reads: a digit or Chinese numeral (part of
+    // the number that may differ), 第/卷/册/冊 (whether the next numerals count), and 上/中/下
+    // (whether it is a part depends on the next character).
+    let mut at = a.bytes().zip(b.bytes()).take_while(|(x, y)| x == y).count();
+    while !a.is_char_boundary(at) {
+        at -= 1;
+    }
+    while let Some(c) = a[..at].chars().next_back() {
+        if digit(c).is_none() && chinese_numeral(c).is_none() && !"第卷册冊上中下".contains(c) {
+            break;
+        }
+        at -= c.len_utf8();
+    }
+    from_start(&a[at..], &b[at..])
+}
+
+/// `natural_cmp` reading both names from their first character.
+fn from_start(a: &str, b: &str) -> Ordering {
     let (mut a, mut b) = (Tokens::new(a), Tokens::new(b));
     // Case and leading zeros only break ties ("Vol 2" < "vol 10"; "p01" next to "p1").
     let mut tie = Ordering::Equal;
@@ -464,8 +483,7 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
             (None, _) => return Ordering::Less,
             (_, None) => return Ordering::Greater,
             (Some(Tok::Num(na, la)), Some(Tok::Num(nb, lb))) => {
-                // Longer digit string (without leading zeros) is the bigger number.
-                let o = na.len().cmp(&nb.len()).then_with(|| na.cmp(&nb));
+                let o = na.cmp_value(&nb);
                 if o != Ordering::Equal {
                     return o;
                 }
@@ -483,16 +501,17 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
     }
 }
 
-/// What `natural_cmp` compares: a number (its digits without leading zeros, and how many
-/// characters it was written with), or any other character.
-enum Tok {
-    Num(String, usize),
+/// What `natural_cmp` compares: a number (and how many characters it was written with), or any
+/// other character. Nothing here allocates: a shelf of thousands of books is sorted with tens of
+/// thousands of comparisons.
+enum Tok<'a> {
+    Num(Number<'a>, usize),
     Ch(char),
     /// 上 (0), 中 (1) or 下 (2) marking a part of a volume.
     Part(u32),
 }
 
-impl Tok {
+impl Tok<'_> {
     /// The character it was written with: a number counts as the digit 0.
     fn ch(&self) -> char {
         match self {
@@ -512,14 +531,64 @@ impl Tok {
     }
 }
 
+/// A number in a name: its run of (ASCII or full-width) digits as written, or the value of
+/// Chinese numerals.
+#[derive(Clone, Copy)]
+enum Number<'a> {
+    Digits(&'a str),
+    Value(u64),
+}
+
+impl Number<'_> {
+    /// Its digits without leading zeros ("0" for zero), in `buf` for a value.
+    fn significant<'b>(&'b self, buf: &'b mut [u8; 20]) -> &'b str {
+        let s = match *self {
+            Number::Digits(s) => s,
+            Number::Value(mut v) => {
+                let mut i = buf.len();
+                loop {
+                    i -= 1;
+                    buf[i] = b'0' + (v % 10) as u8;
+                    v /= 10;
+                    if v == 0 {
+                        break;
+                    }
+                }
+                std::str::from_utf8(&buf[i..]).unwrap()
+            }
+        };
+        match s.trim_start_matches(|c| digit(c) == Some(0)) {
+            "" => "0",
+            s => s,
+        }
+    }
+
+    /// By value: more digits is bigger, then digit by digit.
+    fn cmp_value(&self, other: &Self) -> Ordering {
+        let (mut ba, mut bb) = ([0u8; 20], [0u8; 20]);
+        let (a, b) = (self.significant(&mut ba), other.significant(&mut bb));
+        a.chars().count().cmp(&b.chars().count()).then_with(|| a.chars().map(digit).cmp(b.chars().map(digit)))
+    }
+}
+
 struct Tokens<'a> {
-    rest: std::iter::Peekable<std::str::Chars<'a>>,
+    s: &'a str,
     after_marker: bool,
 }
 
 impl<'a> Tokens<'a> {
     fn new(s: &'a str) -> Self {
-        Tokens { rest: s.chars().peekable(), after_marker: false }
+        Tokens { s, after_marker: false }
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.s.chars().next()
+    }
+
+    fn bump(&mut self) {
+        let mut c = self.s.chars();
+        c.next();
+        self.s = c.as_str();
     }
 }
 
@@ -552,32 +621,23 @@ fn chinese_numeral(c: char) -> Option<Result<u64, u64>> {
     })
 }
 
-impl Iterator for Tokens<'_> {
-    type Item = Tok;
+impl<'a> Iterator for Tokens<'a> {
+    type Item = Tok<'a>;
 
-    fn next(&mut self) -> Option<Tok> {
-        let c = *self.rest.peek()?;
+    fn next(&mut self) -> Option<Tok<'a>> {
+        let c = self.peek()?;
         let after_marker = std::mem::replace(&mut self.after_marker, matches!(c, '第' | '卷' | '册' | '冊'));
         if digit(c).is_some() {
-            let mut d = String::new();
-            let mut n = 0;
-            while let Some(v) = self.rest.peek().and_then(|&c| digit(c)) {
-                self.rest.next();
-                n += 1;
-                if !(d.is_empty() && v == 0) {
-                    d.push(char::from(b'0' + v as u8));
-                }
-            }
-            if d.is_empty() {
-                d.push('0');
-            }
-            return Some(Tok::Num(d, n));
+            let run = self.s.find(|c| digit(c).is_none()).unwrap_or(self.s.len());
+            let (d, rest) = self.s.split_at(run);
+            self.s = rest;
+            return Some(Tok::Num(Number::Digits(d), d.chars().count()));
         }
         if after_marker && chinese_numeral(c).is_some() {
             // 十二 = 12, 二十 = 20, 一百零五 = 105; digits alone read one by one (二〇二三 = 2023).
             let (mut total, mut cur, mut digits, mut units, mut n) = (0u64, 0u64, 0u64, false, 0);
-            while let Some(v) = self.rest.peek().and_then(|&c| chinese_numeral(c)) {
-                self.rest.next();
+            while let Some(v) = self.peek().and_then(chinese_numeral) {
+                self.bump();
                 n += 1;
                 match v {
                     Ok(d) => {
@@ -592,14 +652,14 @@ impl Iterator for Tokens<'_> {
                 }
             }
             let v = if units { total.saturating_add(cur) } else { digits };
-            return Some(Tok::Num(v.to_string(), n));
+            return Some(Tok::Num(Number::Value(v), n));
         }
-        self.rest.next();
+        self.bump();
         if let Some(n) = ['上', '中', '下'].iter().position(|&p| p == c) {
             // Only where it ends the name or comes right before 卷/册/部/篇/集, a closing bracket or
             // the extension: 上海 and 中国 stay words.
             let ends = |c: Option<&char>| c.is_none_or(|c| "卷册冊部篇集)）]】」』.".contains(*c) || c.is_whitespace());
-            if ends(self.rest.peek()) {
+            if ends(self.peek().as_ref()) {
                 return Some(Tok::Part(n as u32));
             }
         }
@@ -855,6 +915,32 @@ mod tests {
 
     /// Chapters numbered in full-width digits, or in Chinese numerals after 第, in reading order;
     /// and the order stays consistent (sorting never sees a < b < c < a).
+    #[test]
+    fn skipping_a_shared_prefix_changes_no_order() {
+        // natural_cmp starts where two names differ; it must agree with reading from the start.
+        let alphabet: Vec<char> = "aA0１09第卷册冊上中下一二十百零〇)】. 海国x".chars().collect();
+        let mut x: u64 = 7;
+        let mut rand = |n: usize| {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (x >> 33) as usize % n
+        };
+        for _ in 0..20000 {
+            let a: String = (0..rand(9)).map(|_| alphabet[rand(alphabet.len())]).collect();
+            let mut b: Vec<char> = a.chars().collect();
+            for _ in 0..1 + rand(3) {
+                let c = alphabet[rand(alphabet.len())];
+                match rand(3) {
+                    0 if !b.is_empty() => b.truncate(rand(b.len())),
+                    1 => b.insert(rand(b.len() + 1), c),
+                    _ => b.push(c),
+                }
+            }
+            let b: String = b.into_iter().collect();
+            assert_eq!(natural_cmp(&a, &b), from_start(&a, &b), "{a:?} {b:?}");
+            assert_eq!(natural_cmp(&b, &a), from_start(&b, &a), "{b:?} {a:?}");
+        }
+    }
+
     #[test]
     fn full_width_and_chinese_numbers_in_order() {
         let mut v = vec!["第１０話", "第２話", "第１話"];
