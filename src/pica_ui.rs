@@ -472,16 +472,10 @@ impl ReaderDownloads {
             );
             self.ended.borrow_mut().push((d.id.clone(), st.clone()));
             let ended = dl.take();
-            if st.logged_out {
+            // Stopped for the login or for space: the rest waits (kept in downloads.tsv).
+            if st.logged_out || st.low_space {
                 if let Some(d) = ended {
-                    requeue_logged_out(&self.dir, &d, queue);
-                }
-                return false;
-            }
-            if st.low_space {
-                if !queue.is_empty() {
-                    outln!("download queue dropped ({} comics): low space", queue.len());
-                    queue.clear();
+                    requeue(&self.dir, &d, queue, if st.logged_out { "a login" } else { "free space" });
                 }
                 return false;
             }
@@ -490,9 +484,11 @@ impl ReaderDownloads {
     }
 }
 
-/// A download the server's login turned down: the chapters it did not get go back to the front
-/// of the queue (with any of the comic's waiting there), which waits for a new login.
-fn requeue_logged_out(dir: &Path, d: &Download, queue: &mut VecDeque<QueuedDownload>) {
+/// A download stopped by the server's login turning it down, or by the Kindle running low on
+/// space: the chapters it did not get go back to the front of the queue (with any of the comic's
+/// waiting there), which waits for a new login or for space freed (a delete in 已下载, or the next
+/// start).
+fn requeue(dir: &Path, d: &Download, queue: &mut VecDeque<QueuedDownload>, waits_for: &str) {
     let done = pica_cli::complete_eps(dir, &d.id);
     let mut todo: Vec<u64> = d.orders.iter().copied().filter(|o| !done.contains(o)).collect();
     if let Some(k) = queue.iter().position(|q| q.0 == d.id) {
@@ -504,7 +500,7 @@ fn requeue_logged_out(dir: &Path, d: &Download, queue: &mut VecDeque<QueuedDownl
         }
     }
     if !todo.is_empty() {
-        outln!("download {} waits for a login ({} chapters)", d.id, todo.len());
+        outln!("download {} waits for {waits_for} ({} chapters)", d.id, todo.len());
         queue.push_front((d.id.clone(), todo));
     }
 }
@@ -3464,10 +3460,12 @@ impl App {
                         self.deleting.push(dl);
                     }
                 }
-                // The download stopped here was holding up the queue (even if the delete fails).
-                self.start_queued();
                 self.busy("正在删除…");
-                pica_cli::remove_cached(&self.dir, &id)?;
+                let gone = pica_cli::remove_cached(&self.dir, &id);
+                // The download stopped here was holding up the queue, or the queue waited for
+                // the space this frees (started either way, even if the delete failed).
+                self.start_queued();
+                gone?;
                 outln!("deleted cache {id}");
                 self.refresh_cached();
                 Ok(Flow::Redraw(true))
@@ -3616,21 +3614,21 @@ impl App {
         );
         if st.finished && st.logged_out {
             if let Some(d) = self.dl.take() {
-                requeue_logged_out(&self.dir, &d, &mut self.dl_queue);
+                requeue(&self.dir, &d, &mut self.dl_queue, "a login");
             }
             self.say_logged_out();
             self.render();
             return self.present(false);
         }
         if st.finished {
-            self.dl = None;
             if st.low_space {
-                // The ones waiting would stop at once too.
-                if !self.dl_queue.is_empty() {
-                    outln!("download queue dropped ({} comics): low space", self.dl_queue.len());
-                    self.dl_queue.clear();
+                // The ones waiting would stop at once too: they wait (with what this one did not
+                // get) for space freed, kept in downloads.tsv.
+                if let Some(d) = self.dl.take() {
+                    requeue(&self.dir, &d, &mut self.dl_queue, "free space");
                 }
             } else {
+                self.dl = None;
                 self.start_queued();
             }
         }
@@ -3817,7 +3815,7 @@ impl App {
     /// while the reader was open.
     fn say_low_space(&mut self) {
         if let Some(n) = self.low_space.take() {
-            let msg = format!("Kindle 剩余空间不到 {}，下载停了（已下完 {n} 话）。\n\n可以在主页“已下载”里删掉不看的漫画，再回来点“下载全部”接着下。", pica_cli::human_bytes(pica_cli::MIN_FREE));
+            let msg = format!("Kindle 剩余空间不到 {}，下载停了（已下完 {n} 话）。\n\n可以在主页“已下载”里删掉不看的漫画，没下完的会接着下（下次打开时也会）。", pica_cli::human_bytes(pica_cli::MIN_FREE));
             self.stack.push(View::Message(msg));
         }
     }
@@ -4712,6 +4710,62 @@ mod tests {
         let mut a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
         a.resume_downloads();
         assert!(a.dl.is_none() && a.dl_queue.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The Kindle running low on space stops a download: what it did not get and the comics
+    /// queued behind it wait (in downloads.tsv too), with the app open or the reader, and go on
+    /// at the next start, instead of being dropped.
+    #[test]
+    fn downloads_stopped_for_space_wait_for_it() {
+        if Fonts::for_test().is_none() {
+            return;
+        }
+        let f = pica_cli::tests::fake();
+        let dir = pica_cli::tests::dl_dir(&f, "pica-low-space");
+        let (first, next) = ("bbbbbbbbbbbbbbbbbbbbbbbb", "aaaaaaaaaaaaaaaaaaaaaaaa");
+        // A download as one that ran out of space ends (free space can't be made low here).
+        let out_of_space = |id: &str, orders: Vec<u64>| Download {
+            id: id.into(),
+            orders: orders.clone(),
+            status: Arc::new(std::sync::Mutex::new(pica_cli::DlStatus {
+                eps_total: orders.len(),
+                finished: true,
+                low_space: true,
+                ..Default::default()
+            })),
+            stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        let want = [(first.to_string(), vec![1, 2, 3]), (next.to_string(), vec![1])];
+        let mut a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
+        a.no_covers = true;
+        a.dl = Some(out_of_space(first, vec![1, 2]));
+        a.dl_queue.push_back((next.into(), vec![1]));
+        a.dl_queue.push_back((first.into(), vec![3]));
+        a.update_download().unwrap();
+        assert!(a.dl.is_none(), "nothing starts while space is low");
+        assert_eq!(a.dl_queue.iter().cloned().collect::<Vec<_>>(), want);
+        assert!(matches!(a.stack.last(), Some(View::Message(m)) if m.contains("接着下")));
+        a.save_downloads();
+        assert_eq!(std::fs::read_to_string(dir.join("downloads.tsv")).unwrap(), format!("{first}\t1,2,3\n{next}\t1\n"));
+        // The same while the reader is open.
+        let mut b = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
+        b.dl = Some(out_of_space(first, vec![1, 2]));
+        b.dl_queue.push_back((next.into(), vec![1]));
+        b.dl_queue.push_back((first.into(), vec![3]));
+        let r = b.take_downloads();
+        assert!(!r.busy(), "nothing starts while space is low");
+        b.put_downloads(r);
+        assert!(b.dl.is_none());
+        assert_eq!(b.dl_queue.iter().cloned().collect::<Vec<_>>(), want);
+        assert_eq!(b.low_space, Some(0));
+        // The next start goes on with them.
+        let mut c = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
+        c.resume_downloads();
+        let d = c.dl.as_ref().expect("resumed");
+        assert_eq!((d.id.as_str(), d.orders.as_slice()), (first, &[1, 2, 3][..]));
+        assert_eq!(c.dl_queue.iter().cloned().collect::<Vec<_>>(), want[1..]);
+        pica_cli::tests::finish(d, 20);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
