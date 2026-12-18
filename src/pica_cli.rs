@@ -642,6 +642,8 @@ pub(crate) fn chapter(
         }
     }
     let c = c.ok_or("没有缓存的页面列表，需要联网")?;
+    // The stale list's pages, to tell which cached files are of the old upload.
+    let before: Vec<(String, String)> = saved.as_ref().map(|s| s.1.clone()).unwrap_or_default();
     let (title, media, short) = match (c.pages(id, order), saved) {
         (Ok(got), _) => got,
         (Err(e), Some(saved)) => {
@@ -652,6 +654,17 @@ pub(crate) fn chapter(
     };
     let pages: Vec<(String, String)> =
         media.iter().enumerate().map(|(i, m)| (format!("{:04}.{}", i + 1, ext_of(&m.name)), m.url.clone())).collect();
+    // Uploaded again: a page cached from the old list under a name the new one gives another
+    // image (or drops) goes, or the old image would show (and count as downloaded) in its place.
+    for (f, u) in &before {
+        if !pages.contains(&(f.clone(), u.clone())) {
+            match std::fs::remove_file(cdir.join(f)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => eprintln!("pica: {id}/{order}/{f}: old page not removed: {e}"),
+            }
+        }
+    }
     let mut text = format!("title\t{}\n", title.replace(['\t', '\n'], " "));
     for (f, u) in &pages {
         text += &format!("{f}\t{u}\n");
@@ -1997,6 +2010,40 @@ pub(crate) mod tests {
         assert!(!edir.join(STALE).exists());
         assert_eq!(chapter(None, &dir, id, 1).unwrap().1, fresh);
         assert_eq!(remote_pages(&dir, id, 1, &fresh, fetch)[0].read().unwrap(), b"IMG:c1p0.jpg");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A chapter uploaded again: the pages cached from its old list are not shown under the new
+    /// one (the same file names, other images), and the chapter is not counted downloaded with
+    /// them.
+    #[test]
+    fn a_chapter_uploaded_again_shows_none_of_its_old_pages() {
+        let f = fake();
+        let dir = std::env::temp_dir().join(format!("kpw6-reupload-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let c = Client::new(net_for(&f), Some("TOKEN123".into())).unwrap();
+        let fetch: Arc<dyn Fetch> = Arc::new(Images(Client::new(net_for(&f), None).unwrap()));
+        let id = "aaaaaaaaaaaaaaaaaaaaaaaa";
+        let edir = dir.join("cache").join(id).join("1");
+        // The old upload: 3 pages, the first 2 read (cached), the third gone from the server now.
+        let old = format!(
+            "title\tChapter 1\n0001.jpg\t{a}static/old0.jpg\n0002.jpg\t{a}static/old1.jpg\n0003.jpg\t{a}static/missing-old2.jpg\n",
+            a = f.api
+        );
+        save(&edir.join("pages.tsv"), &old).unwrap();
+        let (_, list) = chapter(Some(&c), &dir, id, 1).unwrap();
+        let pages = remote_pages(&dir, id, 1, &list, fetch.clone());
+        assert_eq!(pages[0].read().unwrap(), b"IMG:old0.jpg");
+        assert_eq!(pages[1].read().unwrap(), b"IMG:old1.jpg");
+        assert!(pages[2].read().is_err() && edir.join(STALE).exists());
+        // Opened online again: the new list, and every page from it.
+        let (_, fresh) = chapter(Some(&c), &dir, id, 1).unwrap();
+        assert!(fresh[0].1.ends_with("/static/c1p0.jpg"), "{}", fresh[0].1);
+        assert!(!complete_eps(&dir, id).contains(&1), "counted downloaded with the old pages");
+        let pages = remote_pages(&dir, id, 1, &fresh, fetch);
+        let got: Vec<Vec<u8>> = pages.iter().map(|p| p.read().unwrap()).collect();
+        assert_eq!(got, [b"IMG:c1p0.jpg".to_vec(), b"IMG:c1p1.jpg".to_vec(), b"IMG:c1p2.jpg".to_vec()]);
+        assert!(complete_eps(&dir, id).contains(&1));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
