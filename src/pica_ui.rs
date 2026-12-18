@@ -648,19 +648,51 @@ impl Covers {
             let r = Remote { name: format!("cover {id}"), url, cache: self.dir.join(&id), fetch: self.fetch.clone() };
             let tx = self.tx.clone();
             std::thread::spawn(move || {
-                let bytes = match &local {
-                    Some(p) => book::open(std::slice::from_ref(p))
-                        .and_then(|pages| pages.first().ok_or("没有图片".to_string())?.read()),
-                    None => r.read(),
+                let decode = |b: Vec<u8>| {
+                    decode_gray_with(&b, WebpDecoder::Libwebp, true).map(|g| {
+                        let (w, h) = pipeline::fit(g.w, g.h, 400, 540);
+                        if w < g.w {
+                            pipeline::resample_rect(
+                                &g,
+                                pipeline::Rect { x: 0, y: 0, w: g.w, h: g.h },
+                                w,
+                                h,
+                                Filter::Tent,
+                            )
+                        } else {
+                            g
+                        }
+                    })
                 };
-                let g = bytes.and_then(|b| decode_gray_with(&b, WebpDecoder::Libwebp, true)).map(|g| {
-                    let (w, h) = pipeline::fit(g.w, g.h, 400, 540);
-                    if w < g.w {
-                        pipeline::resample_rect(&g, pipeline::Rect { x: 0, y: 0, w: g.w, h: g.h }, w, h, Filter::Tent)
-                    } else {
-                        g
-                    }
-                });
+                let g = match &local {
+                    Some(p) => book::open(std::slice::from_ref(p))
+                        .and_then(|pages| pages.first().ok_or("没有图片".to_string())?.read())
+                        .and_then(decode),
+                    None => (|| {
+                        let got = r.ensure_cached()?;
+                        let downloaded = got.is_some();
+                        let b = match got {
+                            Some(b) => b,
+                            None => r.read()?,
+                        };
+                        match decode(b) {
+                            Ok(g) => Ok(g),
+                            // The copy kept on disk does not decode (damaged inside, or not a
+                            // picture): dropped and downloaded once more.
+                            Err(e) if !downloaded => {
+                                elog!("{}: {e}", r.name);
+                                r.discard();
+                                r.read().and_then(decode).inspect_err(|_| r.discard())
+                            }
+                            // Just downloaded and does not decode: not kept, so the next start of
+                            // the reader tries again.
+                            Err(e) => {
+                                r.discard();
+                                Err(e)
+                            }
+                        }
+                    })(),
+                };
                 if let Err(e) = &g {
                     elog!("{}: {e}", r.name);
                 }
@@ -5258,6 +5290,57 @@ mod tests {
         // A new version over it: the new first page, not the one kept in memory.
         std::fs::write(&book, crate::book::tests::zip(&[("1.png", &png(16), false)])).unwrap();
         assert_eq!(load(&mut c), Some(16));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An online cover kept on disk that does not decode (a whole-looking file with damage
+    /// inside, or not a picture at all) is downloaded again, not shown blank on every visit; one
+    /// cut short is downloaded again too.
+    #[test]
+    fn a_broken_online_cover_on_disk_is_downloaded_again() {
+        struct Png(Vec<u8>, std::sync::atomic::AtomicUsize);
+        impl Fetch for Png {
+            fn fetch(&self, _: &str) -> Result<Vec<u8>, String> {
+                self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(self.0.clone())
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("kpw6-cover-broken-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("covers")).unwrap();
+        let f = dir.join("p.png");
+        ui::write_png(&Gray { w: 8, h: 8, px: vec![255; 64] }, f.to_str().unwrap()).unwrap();
+        let net = Arc::new(Png(std::fs::read(&f).unwrap(), std::sync::atomic::AtomicUsize::new(0)));
+        let load = |id: &str| {
+            // A new Covers each time: as on the next start of the reader.
+            let mut c = Covers::new(dir.join("covers"), net.clone());
+            c.want(id, "https://img.example/cover.jpg");
+            for _ in 0..500 {
+                c.poll();
+                if !c.busy() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            c.mem.get(id).map(|g| g.w)
+        };
+        let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0];
+        jpeg.extend_from_slice(&[0x55; 300]);
+        jpeg.extend_from_slice(&[0xFF, 0xD9]);
+        let cases: [(&str, Vec<u8>); 3] = [
+            ("damaged", jpeg),
+            ("garbage", b"not a picture at all".to_vec()),
+            ("cut", net.0[..net.0.len() / 2].to_vec()),
+        ];
+        for (id, bytes) in cases {
+            std::fs::write(dir.join("covers").join(id), &bytes).unwrap();
+            let before = net.1.load(std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(load(id), Some(8), "{id}");
+            assert_eq!(net.1.load(std::sync::atomic::Ordering::SeqCst), before + 1, "{id}");
+            // Kept whole now: the next start shows it with no download.
+            assert_eq!(load(id), Some(8), "{id}");
+            assert_eq!(net.1.load(std::sync::atomic::Ordering::SeqCst), before + 1, "{id}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
