@@ -1800,6 +1800,61 @@ mod tests {
     }
 
     #[test]
+    fn pages_of_odd_sizes_come_out_on_screen() {
+        // A page one pixel across, a line, a sliver of a spread, a strip one pixel wide or with
+        // a single pixel of ink: whatever the settings, each comes out as a picture that fits
+        // the screen, and pressing on it zooms or says why not, never a crash.
+        let dir = std::env::temp_dir().join(format!("kpw6-odd-sizes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (w, h) = (1272, 1696);
+        let sizes = [(1, 1), (2, 1), (1, 2), (3, 2), (2, 3), (1, 4000), (4000, 1), (200, 4000), (4000, 200), (201, 2)];
+        let fills: [fn(usize, usize, usize) -> u8; 3] = [
+            |_, _, _| 255,
+            |i, _, _| (i.wrapping_mul(2654435761) >> 7) as u8,
+            |i, pw, ph| if i == (ph / 2) * pw + pw / 2 { 0 } else { 255 },
+        ];
+        let settings: [&[&str]; 5] = [
+            &[],
+            &["--no-crop", "--no-levels"],
+            &["--rotate-spreads", "--sharpen", "0"],
+            &["--no-strip", "--ltr"],
+            &["--dither", "none", "--no-crop", "--no-split"],
+        ];
+        let mut zoomed = 0;
+        for (pw, ph) in sizes {
+            for (k, fill) in fills.iter().enumerate() {
+                let path = dir.join(format!("{pw}x{ph}-{k}.png"));
+                let px = (0..pw * ph).map(|i| fill(i, pw, ph)).collect();
+                ui::write_png(&Gray { w: pw, h: ph, px }, path.to_str().unwrap()).unwrap();
+                for extra in settings {
+                    let mut args = vec![path.to_str().unwrap().to_string()];
+                    args.extend(extra.iter().map(|s| s.to_string()));
+                    let o = parse(&args).unwrap();
+                    let at = format!("{pw}x{ph} fill {k} {extra:?}");
+                    let pages =
+                        prepare(&o.pages[0], w, h, &o, &mut Timings::default()).unwrap_or_else(|e| panic!("{at}: {e}"));
+                    assert!(!pages.is_empty(), "{at}: no pages");
+                    for g in &pages {
+                        assert!(g.w >= 1 && g.h >= 1 && g.w <= w && g.h <= h, "{at}: {}x{}", g.w, g.h);
+                        assert_eq!(g.px.len(), g.w * g.h, "{at}");
+                    }
+                    for part in 0..pages.len() {
+                        if let Ok(mut z) = Zoom::new(&o, 0, part, 0.5, 0.5, w, h) {
+                            zoomed += 1;
+                            z.pan(1.0, -1.0, w, h);
+                            let g = z.render(w, h, &o);
+                            assert!(g.w >= 1 && g.h >= 1 && g.w <= w && g.h <= h, "{at} zoom: {}x{}", g.w, g.h);
+                        }
+                    }
+                }
+            }
+        }
+        assert!(zoomed > 0, "no page zoomed at all");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn a_book_with_no_pages_is_an_error_not_a_crash() {
         let dir = std::env::temp_dir().join(format!("kpw6-nopages-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
