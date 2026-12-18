@@ -3421,7 +3421,8 @@ impl App {
                 }
                 if matches!(src, Source::Random) {
                     self.busy("正在换一批…");
-                    let (got, _) = self.fetch_list(&src, 1, "")?;
+                    // Not fetched (no network): the batch shown stays.
+                    let (got, _) = self.fetch_list(&src, 1, "").map_err(|e| offline_note(e, false))?;
                     outln!("random {} comics", got.comics.len());
                     if let Some(View::List(l)) = self.stack.last_mut() {
                         (l.total, l.items, l.screen) = (got.comics.len(), got.comics, 0);
@@ -5152,6 +5153,40 @@ mod tests {
     /// A comic's details opened with no network (from what is saved) can be had again in place
     /// once the network is back: its 离线 mark is a button, and with the server still out of
     /// reach the saved details stay.
+    #[test]
+    fn another_random_batch_replaces_the_last_or_keeps_it_offline() {
+        if Fonts::for_test().is_none() {
+            return;
+        }
+        use std::sync::atomic::Ordering;
+        let f = pica_cli::tests::fake();
+        let dir = pica_cli::tests::dl_dir(&f, "pica-random");
+        let mut a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
+        a.no_covers = true;
+        a.open_list("随机本子", Source::Random).unwrap();
+        let ids = |a: &App| match a.stack.last() {
+            Some(View::List(l)) => (l.items.iter().map(|c| c.id.clone()).collect::<Vec<_>>(), l.total, l.screen),
+            _ => panic!("no list"),
+        };
+        let (first, total, _) = ids(&a);
+        assert_eq!((first.len(), total), (20, 20));
+        a.render();
+        assert!(a.hits.iter().any(|(_, x)| *x == Act::Sort), "no 换一批");
+        a.act(Act::Next).unwrap();
+        // 换一批: the new batch in place of the last, from its first screen, none of the last kept.
+        a.act(Act::Sort).unwrap();
+        let (second, total, screen) = ids(&a);
+        assert_eq!((second.len(), total, screen), (20, 20, 0));
+        assert!(second.iter().all(|id| !first.contains(id)), "the last batch mixed in");
+        // No network: the batch shown stays, and the error says there is no copy to show.
+        f.down.store(true, Ordering::SeqCst);
+        let Err(e) = a.act(Act::Sort) else { panic!("换一批 offline did not fail") };
+        assert!(!e.is_empty());
+        assert_eq!(ids(&a).0, second);
+        a.render();
+        check_hits(&a);
+    }
+
     #[test]
     fn a_comic_the_server_lists_twice_is_listed_once() {
         if Fonts::for_test().is_none() {

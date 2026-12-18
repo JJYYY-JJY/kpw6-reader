@@ -1703,10 +1703,13 @@ pub(crate) mod tests {
         let favs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new((1..=45).map(|i| format!("f{i:023x}")).collect()));
         let down = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let is_down = down.clone();
+        // 随机本子: each ask a new batch of 20.
+        let batches = Arc::new(AtomicUsize::new(0));
         std::thread::spawn(move || {
             for s in l.incoming() {
                 let Ok(mut s) = s else { continue };
-                let (hits, server, favs, is_down) = (hits.clone(), server.clone(), favs.clone(), is_down.clone());
+                let (hits, server, favs, is_down, batches) =
+                    (hits.clone(), server.clone(), favs.clone(), is_down.clone(), batches.clone());
                 std::thread::spawn(move || {
                     let mut buf = Vec::new();
                     let mut tmp = [0u8; 4096];
@@ -1875,6 +1878,12 @@ pub(crate) mod tests {
                             } else {
                                 (500, "application/json", br#"{"code":500,"message":"no such page"}"#.to_vec())
                             }
+                        } else if path == "comics/random" {
+                            let k = batches.fetch_add(1, Ordering::SeqCst);
+                            let docs: Vec<serde_json::Value> = (0..20usize)
+                                .map(|i| serde_json::json!({ "_id": format!("7{k:03x}{i:020x}"), "title": format!("随机 {k}-{i}"), "epsCount": 1 }))
+                                .collect();
+                            j(serde_json::json!({ "code": 200, "message": "success", "data": { "comics": docs } }))
                         } else if let Some(q) = path.strip_prefix("comics/advanced-search?page=") {
                             // Search: 2 pages of 20, as the real server gives them now and then:
                             // page 1 lists one comic twice, page 2 starts with page 1's last
