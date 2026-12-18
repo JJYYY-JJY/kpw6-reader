@@ -1700,6 +1700,9 @@ pub(crate) mod tests {
                         };
                         if img.starts_with("missing") {
                             (404, "text/plain", b"no".to_vec())
+                        } else if img.starts_with("errpage") || (img.starts_with("errfirst") && seen == 1) {
+                            // A proxy's or a CDN's error page sent as a success.
+                            (200, "text/html", b"\n<!DOCTYPE html><html><body>502 Bad Gateway</body></html>".to_vec())
                         } else if img.starts_with("flaky") && seen == 1 {
                             // A bad moment: the first time only.
                             (503, "text/plain", b"busy".to_vec())
@@ -2044,6 +2047,31 @@ pub(crate) mod tests {
         let got: Vec<Vec<u8>> = pages.iter().map(|p| p.read().unwrap()).collect();
         assert_eq!(got, [b"IMG:c1p0.jpg".to_vec(), b"IMG:c1p1.jpg".to_vec(), b"IMG:c1p2.jpg".to_vec()]);
         assert!(complete_eps(&dir, id).contains(&1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An image server (or a proxy before it) that answers 200 with an error page instead of the
+    /// picture: it is asked again, and an error page is never kept as the page, where it would
+    /// count as downloaded and fail to show for good.
+    #[test]
+    fn an_error_page_sent_as_a_picture_is_not_kept() {
+        let f = fake();
+        let dir = std::env::temp_dir().join(format!("kpw6-errpage-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let fetch: Arc<dyn Fetch> = Arc::new(Images(Client::new(net_for(&f), None).unwrap()));
+        let list = [
+            ("0001.jpg".to_string(), format!("{}static/errfirst-1.jpg", f.api)),
+            ("0002.jpg".to_string(), format!("{}static/errpage-2.jpg", f.api)),
+        ];
+        let pages = remote_pages(&dir, "aaaaaaaaaaaaaaaaaaaaaaaa", 1, &list, fetch);
+        let edir = dir.join("cache").join("aaaaaaaaaaaaaaaaaaaaaaaa").join("1");
+        assert_eq!(pages[0].read().unwrap(), b"IMG:errfirst-1.jpg", "asked again");
+        let e = pages[1].read().unwrap_err();
+        assert!(e.contains("不是图片"), "{e}");
+        assert!(!edir.join("0002.jpg").exists(), "the error page kept as the page");
+        // One kept by an older version: not whole, so it is downloaded again.
+        std::fs::write(edir.join("0002.jpg"), "<html><body>502</body></html>").unwrap();
+        assert!(!crate::book::cached_whole(&edir.join("0002.jpg")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
