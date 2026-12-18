@@ -2251,6 +2251,30 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A different image quality chosen in 设置 after a download: the chapters already here
+    /// stay downloaded (their saved page lists are kept, nothing is fetched again), and one
+    /// left half done gets only its missing pages.
+    #[test]
+    fn a_new_image_quality_does_not_download_again() {
+        let f = fake();
+        let dir = dl_dir(&f, "pica-quality");
+        let id = "bbbbbbbbbbbbbbbbbbbbbbbb";
+        let d = Download::start(&dir, id, vec![2, 3]).unwrap();
+        assert_eq!(tests::finish(&d, 20).eps_done, 2);
+        // Chapter 3 lost a page (a download cut off).
+        std::fs::remove_file(dir.join("cache").join(id).join("3").join("0002.jpg")).unwrap();
+        cycle_net(&dir, "quality").unwrap();
+        assert_ne!(load_net(&dir).quality, "original");
+        assert_eq!(complete_eps(&dir, id), HashSet::from([2]));
+        let before = f.image_hits.lock().unwrap().len();
+        let d = Download::start(&dir, id, vec![2, 3]).unwrap();
+        let st = tests::finish(&d, 20);
+        assert_eq!((st.eps_done, st.eps_failed), (2, 0));
+        assert_eq!(f.image_hits.lock().unwrap()[before..], ["b3p1.jpg"], "only the missing page");
+        assert_eq!(complete_eps(&dir, id), HashSet::from([2, 3]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A damaged downloads.tsv (a bad byte from a flash or FAT error, or a last line cut off by
     /// a power loss) costs only what is damaged: the rest of the queue still comes back.
     #[test]
