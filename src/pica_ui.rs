@@ -780,6 +780,9 @@ struct App {
     /// The comics of 追更 as last looked (at the start, or the list opened): id, chapters now.
     updates: RefCell<Option<HashMap<String, u64>>>,
     updates_rx: Option<mpsc::Receiver<Vec<Comic>>>,
+    /// Comics taken out of the favourites since the app started (and not added back): the look
+    /// at 追更 begun then may still find them.
+    fav_off: HashSet<String>,
 }
 
 impl App {
@@ -841,6 +844,7 @@ impl App {
             dl_saved: None,
             updates: RefCell::new(None),
             updates_rx: None,
+            fav_off: HashSet::new(),
             settings,
             settings_unsaved_said: false,
             dl: None,
@@ -2396,6 +2400,13 @@ impl App {
         })
     }
 
+    /// What the look at 追更 begun in the background at the start found, for 追更 · N at home.
+    /// Comics taken out of the favourites since it began are left out.
+    fn got_updates(&self, up: &[Comic]) {
+        let up = up.iter().filter(|c| !self.fav_off.contains(&c.id));
+        *self.updates.borrow_mut() = Some(up.map(|c| (c.id.clone(), c.eps)).collect());
+    }
+
     fn fav_updates(&self) -> Result<Vec<Comic>, String> {
         let up = find_updates(self.api()?, &self.recent())?;
         *self.updates.borrow_mut() = Some(up.iter().map(|c| (c.id.clone(), c.eps)).collect());
@@ -3107,6 +3118,9 @@ impl App {
                     if let Some(up) = self.updates.borrow_mut().as_mut() {
                         up.remove(&id);
                     }
+                    self.fav_off.insert(id.clone());
+                } else {
+                    self.fav_off.remove(&id);
                 }
                 let rows = self.rows_per_screen();
                 for view in self.stack.iter_mut() {
@@ -3993,7 +4007,7 @@ impl App {
             match self.updates_rx.as_ref().map(|rx| rx.try_recv()) {
                 Some(Ok(up)) => {
                     self.updates_rx = None;
-                    *self.updates.borrow_mut() = Some(up.iter().map(|c| (c.id.clone(), c.eps)).collect());
+                    self.got_updates(&up);
                     if matches!(self.stack.last(), Some(View::Home)) {
                         self.render();
                         self.present(false)?;
@@ -4898,6 +4912,53 @@ mod tests {
         assert_eq!(state(&a), (rows, 0));
         assert_eq!(rows_shown(&a), rows, "the screen before, full");
         assert!(!a.hits.iter().any(|(_, x)| *x == Act::Next), "no screen after it");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A comic taken out of the favourites while 追更 is looked at in the background (from the
+    /// start: it goes through every page of 我的收藏) is not counted in 追更 · N when that look
+    /// comes back with it; one added back is, as the look found it.
+    #[test]
+    fn a_follow_check_under_way_does_not_bring_back_a_comic_taken_out() {
+        if Fonts::for_test().is_none() {
+            return;
+        }
+        let f = pica_cli::tests::fake();
+        let dir = pica_cli::tests::dl_dir(&f, "pica-fav-race");
+        let mut a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
+        a.no_covers = true;
+        let fav = |i: usize| format!("f{i:023x}");
+        let (mut c3, mut c4) = (comic(3), comic(4));
+        (c3.id, c4.id) = (fav(3), fav(4));
+        a.add_recent(&Comic { eps: 2, ..c3.clone() }, 2);
+        a.add_recent(&Comic { eps: 2, ..c4.clone() }, 2);
+        let switch = |a: &mut App, c: &Comic| {
+            a.stack.truncate(1);
+            a.stack.push(View::Comic(ComicView {
+                comic: c.clone(),
+                desc: String::new(),
+                eps: Vec::new(),
+                screen: 0,
+                offline: false,
+                fav: None,
+                liked: None,
+                done: HashSet::new(),
+                comments: 0,
+                rev: false,
+                updated: String::new(),
+            }));
+            a.act(Act::ToggleFav).unwrap();
+            a.stack.truncate(1);
+        };
+        // The look found both with 5 chapters, but the 3rd left the favourites before it came back.
+        let found = [Comic { eps: 5, ..c3.clone() }, Comic { eps: 5, ..c4.clone() }];
+        switch(&mut a, &c3);
+        a.got_updates(&found);
+        assert_eq!(a.news(), 1, "only the favourite left");
+        // Back in the favourites (before the look came back): counted again.
+        switch(&mut a, &c3);
+        a.got_updates(&found);
+        assert_eq!(a.news(), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
