@@ -1,8 +1,9 @@
 name: CI
 
+# Pull requests only: main changes only by squash-merging a pull request whose checks passed,
+# so running everything again on the merge commit doubled the Actions minutes (a private repo
+# has a monthly allowance). Run it on main by hand (workflow_dispatch) when wanted.
 on:
-  push:
-    branches: [main]
   pull_request:
   workflow_dispatch:
 
@@ -11,7 +12,7 @@ permissions:
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
@@ -49,37 +50,6 @@ jobs:
       # so the generated pages do not change what those test.
       - run: sudo apt-get install -y -q --no-install-recommends python3-pil && python3 tools/gen_testpages.py >/dev/null
       - run: cargo build --locked && sh tools/test-pica-cli.sh
-
-  # The test suite on the Kindle's architecture: 32-bit armv7 (usize is 4 bytes, the 16-byte
-  # input_event, the NEON kernels of simd.c, libjpeg-turbo and libwebp), built with the same
-  # zig toolchain as kindle-build and run under qemu user-mode emulation.
-  armv7-test:
-    name: armv7-test
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          submodules: true
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: armv7-unknown-linux-musleabihf
-      - uses: Swatinem/rust-cache@v2
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - run: pip install ziglang==0.17.1
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-zigbuild@0.25.0
-      # qemu-arm runs the static musl test binary; it sees the host's fonts like a native run.
-      - run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-user fonts-noto-cjk fonts-dejavu-core
-      # Lint the build we ship too: code under cfg(target_arch = "arm") or a 32-bit
-      # pointer width is never seen by the host clippy job.
-      - run: rustup component add clippy && cargo-zigbuild clippy --locked --all-targets --target armv7-unknown-linux-musleabihf -- -D warnings
-      - run: cargo-zigbuild test --locked --target armv7-unknown-linux-musleabihf
-        env:
-          CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_RUNNER: qemu-arm
-          KPW6_REQUIRE_FONTS: "1"
 
   # The scripts that run on the Kindle (busybox sh, so POSIX sh only), and kpw6-run.sh's behaviour.
   shellcheck:
@@ -143,3 +113,16 @@ jobs:
           name: kpw6-armv7
           path: target/armv7-unknown-linux-musleabihf/release/kpw6
           retention-days: 14
+      # The test suite on the Kindle's architecture too: 32-bit armv7 (usize is 4 bytes, the
+      # 16-byte input_event, the NEON kernels of simd.c, libjpeg-turbo and libwebp), built with
+      # the zig toolchain above and run under qemu user-mode emulation. In this job rather than a
+      # job of its own, so the toolchain is set up once (each job costs its setup in minutes).
+      # qemu-arm runs the static musl test binary; it sees the host's fonts like a native run.
+      - run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-user fonts-noto-cjk fonts-dejavu-core
+      # Lint the build we ship too: code under cfg(target_arch = "arm") or a 32-bit
+      # pointer width is never seen by the host clippy job.
+      - run: rustup component add clippy && cargo-zigbuild clippy --locked --all-targets --target armv7-unknown-linux-musleabihf -- -D warnings
+      - run: cargo-zigbuild test --locked --target armv7-unknown-linux-musleabihf
+        env:
+          CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_RUNNER: qemu-arm
+          KPW6_REQUIRE_FONTS: "1"
