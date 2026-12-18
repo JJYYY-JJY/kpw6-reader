@@ -5125,6 +5125,53 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 收藏 or 喜欢 tapped while the server cannot be had: an error, and nothing shows as switched
+    /// (the button, the count, 我的收藏 open below and its offline copy, 追更); tapped again with
+    /// the server back, it switches.
+    #[test]
+    fn a_favourite_or_like_that_fails_switches_nothing() {
+        if Fonts::for_test().is_none() {
+            return;
+        }
+        use std::sync::atomic::Ordering;
+        let f = pica_cli::tests::fake();
+        let dir = pica_cli::tests::dl_dir(&f, "pica-toggle-fails");
+        let mut a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
+        a.no_covers = true;
+        let id = "aaaaaaaaaaaaaaaaaaaaaaaa";
+        // 我的收藏 open (and kept for offline), the comic's details on top of it.
+        a.act(Act::Fav).unwrap();
+        let kept = a.saved_list_path(&Source::Fav).unwrap();
+        let kept_before = std::fs::read_to_string(&kept).unwrap();
+        a.open_comic(id).unwrap();
+        let state = |a: &App| {
+            let Some(View::Comic(v)) = a.stack.last() else { panic!("no comic on top") };
+            let fav_list = a.stack.iter().find_map(|v| match v {
+                View::List(l) if matches!(l.src, Source::Fav) => Some((l.items.len(), l.total)),
+                _ => None,
+            });
+            (v.fav, v.liked, v.comic.likes, fav_list, a.fav_off.len())
+        };
+        let before = state(&a);
+        f.down.store(true, Ordering::SeqCst);
+        let Err(e) = a.act(Act::ToggleFav) else { panic!("switched with the server out of reach") };
+        assert!(!e.is_empty());
+        assert!(a.act(Act::ToggleLike).is_err());
+        assert_eq!(state(&a), before);
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), kept_before);
+        a.render();
+        check_hits(&a);
+        assert!(a.hits.iter().any(|(_, x)| *x == Act::ToggleFav), "still offered");
+        // The server back: 收藏 switches, and 我的收藏 below has it first.
+        f.down.store(false, Ordering::SeqCst);
+        a.act(Act::ToggleFav).unwrap();
+        let after = state(&a);
+        assert_eq!(after.0, Some(true));
+        assert_eq!(after.3, before.3.map(|(n, t)| (n + 1, t + 1)));
+        assert_eq!(comics_from_tsv(&std::fs::read_to_string(&kept).unwrap())[0].id, id);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A comic with new chapters taken out of the favourites is no longer counted in 追更 · N on
     /// the home screen, nor listed in 追更 if that is open, before 追更 is looked at again.
     #[test]
