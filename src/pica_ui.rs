@@ -2592,7 +2592,16 @@ impl App {
     /// The comics in the cache as a listing: complete chapters and size per comic, the total and
     /// the space left in the header.
     fn cached_view(&self) -> ListView {
-        let all = pica_cli::cached(&self.dir);
+        // Only looked at (details saved, no chapter, not downloaded): not downloaded.
+        let all: Vec<pica_cli::Cached> = pica_cli::cached(&self.dir)
+            .into_iter()
+            .filter(|c| {
+                c.chapters > 0
+                    || c.kept
+                    || self.dl.as_ref().is_some_and(|d| d.id == c.comic.id)
+                    || self.dl_queue.iter().any(|q| q.0 == c.comic.id)
+            })
+            .collect();
         let total: u64 = all.iter().map(|c| c.bytes).sum();
         let free =
             pica_cli::free_bytes(&self.dir).map(|f| format!(" · 剩 {}", pica_cli::human_bytes(f))).unwrap_or_default();
@@ -4766,6 +4775,53 @@ mod tests {
         assert_eq!((d.id.as_str(), d.orders.as_slice()), (first, &[1, 2, 3][..]));
         assert_eq!(c.dl_queue.iter().cloned().collect::<Vec<_>>(), want[1..]);
         pica_cli::tests::finish(d, 20);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A comic only opened to its details online (no chapter read or downloaded): not in 已下载,
+    /// and its folder (details and chapter list) is cleaned away later, while one downloading or
+    /// queued, one downloaded and one with a chapter read are kept.
+    #[test]
+    fn a_comic_only_looked_at_is_not_downloaded() {
+        if Fonts::for_test().is_none() {
+            return;
+        }
+        let f = pica_cli::tests::fake();
+        let dir = pica_cli::tests::dl_dir(&f, "pica-looked-at");
+        let mut a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
+        a.no_covers = true;
+        let id = "aaaaaaaaaaaaaaaaaaaaaaaa";
+        a.open_comic(id).unwrap();
+        let cdir = dir.join("cache").join(id);
+        assert!(cdir.join("comic.json").is_file() && cdir.join("eps.tsv").is_file());
+        let listed = |a: &App| a.cached_view().items.iter().map(|c| c.id.clone()).collect::<Vec<_>>();
+        assert!(listed(&a).is_empty(), "only looked at, yet in 已下载");
+        // Queued for download: listed (as waiting).
+        a.dl_queue.push_back((id.into(), vec![1, 2]));
+        assert_eq!(listed(&a), [id]);
+        a.dl_queue.clear();
+        // Others: downloaded on purpose (no chapter in yet), and one with a chapter read online.
+        let (kept, read) = ("c".repeat(24), "d".repeat(24));
+        pica_cli::mark_kept(&dir, &kept);
+        std::fs::write(dir.join("cache").join(&kept).join("comic.json"), "{}").unwrap();
+        std::fs::create_dir_all(dir.join("cache").join(&read).join("3")).unwrap();
+        std::fs::write(dir.join("cache").join(&read).join("3").join("pages.tsv"), "").unwrap();
+        pica_cli::touch_chapter(&dir, &read, 3);
+        // Cleaned once it is old (not while it may be on screen).
+        std::fs::write(dir.join("cache").join(".kept-v1"), b"").unwrap();
+        pica_cli::trim_reading_cache(&dir, u64::MAX);
+        assert!(cdir.exists(), "cleaned while it may still be open");
+        let old = std::time::SystemTime::now() - Duration::from_secs(2 * 3600);
+        for p in [cdir.join("comic.json"), cdir.join("eps.tsv"), cdir.clone()] {
+            std::fs::File::open(&p).unwrap().set_modified(old).unwrap();
+        }
+        pica_cli::trim_reading_cache(&dir, u64::MAX);
+        assert!(!cdir.exists(), "only looked at, its folder stays for good");
+        assert!(dir.join("cache").join(&kept).join("comic.json").exists());
+        assert!(dir.join("cache").join(&read).join("3").exists());
+        let mut l = listed(&a);
+        l.sort();
+        assert_eq!(l, [kept, read]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
