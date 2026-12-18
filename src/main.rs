@@ -1770,7 +1770,9 @@ mod tests {
             prepare(&book::Page::File(w), 1272, 1696, &o, &mut Timings::default()).unwrap()
         };
         let mut r = Reader::new(&o, 1272, 1696);
-        r.retry = Duration::from_millis(50);
+        // No wait counted in time: a slow machine (armv7 under emulation) takes longer than any
+        // short wait just to make the pages.
+        r.retry = Duration::from_secs(3600);
         let d = &mut NullScreen(Duration::ZERO);
         // Offline: the cut-short copy is what there is, and it shows.
         assert_eq!(r.show(d, (0, 0), true, false).unwrap(), (0, 0));
@@ -1781,7 +1783,7 @@ mod tests {
         assert_eq!(r.show(d, (0, 0), false, false).unwrap(), (0, 0));
         assert_eq!(net.2.load(Ordering::SeqCst), tries);
         // Back online, a while later; on to the next page and back again: the page comes whole.
-        std::thread::sleep(Duration::from_millis(80));
+        r.retry = Duration::ZERO;
         net.1.store(true, Ordering::SeqCst);
         assert_eq!(r.show(d, (1, 0), true, false).unwrap(), (1, 0));
         for _ in 0..500 {
