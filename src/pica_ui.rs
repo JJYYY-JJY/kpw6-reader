@@ -2414,6 +2414,28 @@ impl App {
         Some(self.dir.join("cache").join("lists").join(format!("{name}.tsv")))
     }
 
+    /// 收藏 switched on comic `id`: 我的收藏 kept for offline follows, without it, or with
+    /// `added` first (newest added first, as it is kept). Nothing kept yet: nothing to change.
+    fn keep_offline_favourite(&self, id: &str, added: Option<Comic>) {
+        let Some(path) = self.saved_list_path(&Source::Fav) else { return };
+        let Ok(text) = crate::atomic::read_text(&path) else { return };
+        let mut comics = comics_from_tsv(&text);
+        let before = comics.len();
+        comics.retain(|c| c.id != id);
+        let changed = match added {
+            Some(c) => {
+                comics.insert(0, c);
+                true
+            }
+            None => comics.len() != before,
+        };
+        if changed {
+            if let Err(e) = pica_cli::save(&path, &comics.iter().map(comic_tsv).collect::<String>()) {
+                elog!("save list: {e}");
+            }
+        }
+    }
+
     /// A list saved by `open_list`, and the header text that says it is (when it was saved).
     fn saved_list(path: &Path, title: &str) -> Option<(Listing, String)> {
         let comics = comics_from_tsv(&crate::atomic::read_text(path).ok()?);
@@ -3102,6 +3124,7 @@ impl App {
                     }
                     l.confirm = None;
                 }
+                self.keep_offline_favourite(&id, now.then_some(comic).flatten());
                 outln!("favourite {id} {now}");
                 Ok(Flow::Redraw(false))
             }
@@ -4694,6 +4717,59 @@ mod tests {
         let mut want: Vec<String> = vec![fav(3)];
         want.extend((1..=45).filter(|&i| i != 3).map(fav));
         assert_eq!(ids(&a), want, "added back first, nothing twice");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 我的收藏 kept for reading offline follows 收藏: a comic taken out of the favourites is
+    /// not in it, one added back is first in it, though 我的收藏 was not opened online since.
+    #[test]
+    fn the_offline_favourites_follow_a_change() {
+        if Fonts::for_test().is_none() {
+            return;
+        }
+        let f = pica_cli::tests::fake();
+        let dir = pica_cli::tests::dl_dir(&f, "pica-fav-offline");
+        let mut a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
+        a.no_covers = true;
+        let fav = |i: usize| format!("f{i:023x}");
+        let mut c = comic(3);
+        c.id = fav(3);
+        let switch = |a: &mut App, c: &Comic| {
+            a.stack.truncate(1);
+            a.stack.push(View::Comic(ComicView {
+                comic: c.clone(),
+                desc: String::new(),
+                eps: Vec::new(),
+                screen: 0,
+                offline: false,
+                fav: None,
+                liked: None,
+                done: HashSet::new(),
+                comments: 0,
+                rev: false,
+                updated: String::new(),
+            }));
+            a.act(Act::ToggleFav).unwrap();
+            a.stack.truncate(1);
+        };
+        // 我的收藏 seen online once (so kept), then a comic out of it from its own screen
+        // (opened from somewhere else, 我的收藏 not open).
+        a.act(Act::Fav).unwrap();
+        a.stack.truncate(1);
+        switch(&mut a, &c);
+        // What 我的收藏 shows with no network (the copy kept, as open_list reads it back).
+        let offline = |a: &App| {
+            let (l, right) = App::saved_list(&a.saved_list_path(&Source::Fav).unwrap(), "我的收藏").unwrap();
+            assert!(right.starts_with("离线"), "{right}");
+            l.comics.into_iter().map(|c| c.id).collect::<Vec<_>>()
+        };
+        let kept = offline(&a);
+        assert!(!kept.contains(&fav(3)), "taken out, still kept: {kept:?}");
+        assert_eq!(kept.len(), 19);
+        // Added back: first.
+        switch(&mut a, &c);
+        let kept = offline(&a);
+        assert_eq!((kept.len(), kept[0].as_str()), (20, fav(3).as_str()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
