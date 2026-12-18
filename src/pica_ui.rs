@@ -4681,6 +4681,40 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A chapter taken down on the server since it was queued: it fails (tried once more at the
+    /// end, as any failure is) and its download ends, the comics after it in the queue are
+    /// downloaded, and nothing is left in downloads.tsv to come back at the next start.
+    #[test]
+    fn a_queued_chapter_taken_down_since_does_not_hold_up_the_queue() {
+        if Fonts::for_test().is_none() {
+            return;
+        }
+        let f = pica_cli::tests::fake();
+        let dir = pica_cli::tests::dl_dir(&f, "pica-gone-ep");
+        let mut a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
+        a.no_covers = true;
+        let (first, next) = ("bbbbbbbbbbbbbbbbbbbbbbbb", "aaaaaaaaaaaaaaaaaaaaaaaa");
+        a.dl_queue.push_back((first.into(), vec![99, 2]));
+        a.dl_queue.push_back((next.into(), vec![1]));
+        a.start_queued();
+        let st = pica_cli::tests::finish(a.dl.as_ref().expect("started"), 20);
+        assert_eq!((st.eps_done, st.eps_failed, st.finished, st.logged_out), (1, 1, true, false));
+        a.update_download().unwrap();
+        let d = a.dl.as_ref().expect("the next comic started");
+        assert_eq!((d.id.as_str(), d.orders.as_slice()), (next, &[1][..]));
+        assert!(a.dl_queue.is_empty());
+        let st = pica_cli::tests::finish(d, 20);
+        assert_eq!((st.eps_done, st.eps_failed), (1, 0));
+        a.update_download().unwrap();
+        assert!(a.dl.is_none() && a.dl_queue.is_empty());
+        a.save_downloads();
+        assert!(!dir.join("downloads.tsv").exists(), "the gone chapter would come back at the next start");
+        let mut a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
+        a.resume_downloads();
+        assert!(a.dl.is_none() && a.dl_queue.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A local book copied over with the reader running: its cover is read again, both when the
     /// old one showed and when the old copy (half copied) had none.
     /// 我的收藏 paged from the server, and a comic on its first page taken out of the favourites:
