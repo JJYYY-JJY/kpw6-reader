@@ -880,6 +880,10 @@ type Pos = (usize, usize);
 /// Most bytes of prepared pages the reader keeps (about 30 screens).
 const CACHE_BYTES: usize = 64 << 20;
 
+/// How long a page made from a cut-short online copy waits before it is downloaded again when
+/// turned to (a page turn with Wi-Fi off would otherwise wait on every failed download).
+const PARTIAL_RETRY: Duration = Duration::from_secs(30);
+
 struct Reader<'a> {
     o: &'a Opts,
     w: usize,
@@ -893,6 +897,10 @@ struct Reader<'a> {
     prev_dark: u32,
     /// Direction of the last page turn (shapes the cache window).
     heading: bool,
+    /// Online pages kept made from a cut-short copy (Wi-Fi was off), and when: turned to again
+    /// `retry` later with the network up, they are downloaded and made again.
+    partial: HashMap<usize, Instant>,
+    retry: Duration,
 }
 
 impl<'a> Reader<'a> {
@@ -916,7 +924,29 @@ impl<'a> Reader<'a> {
             since_flash: u32::MAX,
             prev_dark: 0,
             heading: true,
+            partial: HashMap::new(),
+            retry: PARTIAL_RETRY,
         }
+    }
+
+    /// File `i` made and kept: remembered when it came from a cut-short online copy.
+    fn keep(&mut self, i: usize, g: Vec<Gray>) {
+        match self.o.pages.get(i) {
+            Some(book::Page::Remote(r)) if !book::cached_whole(&r.cache) => {
+                self.partial.insert(i, Instant::now());
+            }
+            _ => {
+                self.partial.remove(&i);
+            }
+        }
+        self.cache.insert(i, g);
+    }
+
+    /// File `i` is kept made from a cut-short copy, and it is time to download it again.
+    fn refresh_due(&self, i: usize) -> bool {
+        self.cache.contains_key(&i)
+            && self.partial.get(&i).is_some_and(|t| t.elapsed() >= self.retry)
+            && !pica::wifi_down()
     }
 
     /// Files worth keeping around `i`: one behind and two ahead in the direction of travel (the
@@ -942,7 +972,7 @@ impl<'a> Reader<'a> {
             let p = j.0;
             match join(j) {
                 Ok(g) if Self::in_window(i, p, fwd) => {
-                    self.cache.insert(p, g);
+                    self.keep(p, g);
                 }
                 Ok(_) => {}
                 Err(e) => elog!("prefetch file {}: {e}", p + 1),
@@ -983,22 +1013,36 @@ impl<'a> Reader<'a> {
             return Err(format!("没有第 {} 页（共 {} 页）", i + 1, self.o.pages.len()));
         }
         self.reap(i);
+        if self.refresh_due(i) {
+            // Made from a cut-short copy with Wi-Fi off: downloaded whole now if it can be,
+            // else shown as it was.
+            match prepare(&self.o.pages[i], self.w, self.h, self.o, &mut Timings::default()) {
+                Ok(g) => {
+                    self.keep(i, g);
+                    return Ok("again");
+                }
+                Err(e) => {
+                    elog!("page {}: {e}", i + 1);
+                    self.partial.insert(i, Instant::now());
+                }
+            }
+        }
         if self.cache.contains_key(&i) {
             return Ok("cache");
         }
         if let Some(k) = self.jobs.iter().position(|j| j.0 == i) {
             let g = join(self.jobs.swap_remove(k))?;
-            self.cache.insert(i, g);
+            self.keep(i, g);
             return Ok("prefetch");
         }
         if let Some((key, g)) = self.warm.take() {
             if self.o.pages[i].key() == key {
-                self.cache.insert(i, g);
+                self.keep(i, g);
                 return Ok("warm");
             }
         }
         let g = prepare(&self.o.pages[i], self.w, self.h, self.o, &mut Timings::default())?;
-        self.cache.insert(i, g);
+        self.keep(i, g);
         Ok("cold")
     }
 
@@ -1045,6 +1089,7 @@ impl<'a> Reader<'a> {
             p.0 + 1, o.pages.len(), t0.elapsed().as_secs_f64() * 1000.0, rss_kb());
         self.heading = fwd;
         self.cache.retain(|&k, _| Self::in_window(p.0, k, fwd));
+        self.partial.retain(|k, _| self.cache.contains_key(k));
         self.trim(p.0);
         self.tick(p.0, fwd);
         Ok(p)
@@ -1052,7 +1097,7 @@ impl<'a> Reader<'a> {
 
     /// Showing file `i` has to download it first (an online page not on the Kindle yet).
     fn needs_download(&self, i: usize) -> bool {
-        !self.cache.contains_key(&i)
+        (!self.cache.contains_key(&i) || self.refresh_due(i))
             && matches!(self.o.pages.get(i), Some(book::Page::Remote(r)) if !book::cached_whole(&r.cache))
     }
 
@@ -1682,6 +1727,73 @@ mod tests {
         assert_eq!(r.show(d, (2, 0), true, false).unwrap(), (2, 0));
         // Kept: the next start of the chapter reads them from the cache.
         assert!((0..3).all(|i| dir.join(format!("{i:04}.png")).exists()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A page read online that was cut short on disk and shown that way with Wi-Fi off (its
+    /// missing rows gray): once the network is back, turned back to, it is downloaded whole and
+    /// shown whole, not kept as it was.
+    #[test]
+    fn a_cut_short_page_shown_offline_is_shown_whole_once_back_online() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        struct Net(Vec<u8>, AtomicBool, AtomicUsize);
+        impl book::Fetch for Net {
+            fn fetch(&self, _: &str) -> Result<Vec<u8>, String> {
+                self.2.fetch_add(1, Ordering::SeqCst);
+                if self.1.load(Ordering::SeqCst) {
+                    Ok(self.0.clone())
+                } else {
+                    Err("图片下载失败：network is unreachable".into())
+                }
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("kpw6-cut-page-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let jpg = include_bytes!("../testdata/jpeg/gray.jpg").to_vec();
+        let net = std::sync::Arc::new(Net(jpg.clone(), AtomicBool::new(false), AtomicUsize::new(0)));
+        let cut = dir.join("0000.jpg");
+        std::fs::write(&cut, &jpg[..jpg.len() * 3 / 5]).unwrap();
+        let other = dir.join("p.png");
+        ui::write_png(&Gray { w: 64, h: 96, px: vec![255; 64 * 96] }, other.to_str().unwrap()).unwrap();
+        let mut o = parse(&[other.to_str().unwrap().to_string()]).unwrap();
+        let remote = book::Page::Remote(std::sync::Arc::new(book::Remote {
+            name: "c/1/0000.jpg".into(),
+            url: "http://x/0.jpg".into(),
+            cache: cut.clone(),
+            fetch: net.clone(),
+        }));
+        o.pages = vec![remote, book::Page::File(other.clone())];
+        let whole = {
+            let w = dir.join("whole.jpg");
+            std::fs::write(&w, &jpg).unwrap();
+            prepare(&book::Page::File(w), 1272, 1696, &o, &mut Timings::default()).unwrap()
+        };
+        let mut r = Reader::new(&o, 1272, 1696);
+        r.retry = Duration::from_millis(50);
+        let d = &mut NullScreen(Duration::ZERO);
+        // Offline: the cut-short copy is what there is, and it shows.
+        assert_eq!(r.show(d, (0, 0), true, false).unwrap(), (0, 0));
+        assert!(r.cache[&0][0].px != whole[0].px, "the cut-short copy decoded whole");
+        // Turned back to at once, still offline: shown as it was, with no download tried.
+        let tries = net.2.load(Ordering::SeqCst);
+        assert_eq!(r.show(d, (1, 0), true, false).unwrap(), (1, 0));
+        assert_eq!(r.show(d, (0, 0), false, false).unwrap(), (0, 0));
+        assert_eq!(net.2.load(Ordering::SeqCst), tries);
+        // Back online, a while later; on to the next page and back again: the page comes whole.
+        std::thread::sleep(Duration::from_millis(80));
+        net.1.store(true, Ordering::SeqCst);
+        assert_eq!(r.show(d, (1, 0), true, false).unwrap(), (1, 0));
+        for _ in 0..500 {
+            r.tick(1, true);
+            if r.jobs.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(r.show(d, (0, 0), false, false).unwrap(), (0, 0));
+        assert!(book::cached_whole(&cut), "not downloaded again");
+        assert!(r.cache[&0][0].px == whole[0].px, "shown as it was, cut short");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
