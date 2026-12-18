@@ -408,6 +408,20 @@ fn err(e: pica::Error) -> String {
     }
 }
 
+/// A list that could not be loaded for want of a network: the error, and what there is to read
+/// offline instead (some lists keep the copy last seen, others none). Other errors as they are.
+fn offline_note(e: String, keeps_copy: bool) -> String {
+    if !e.starts_with("网络错误") {
+        return e;
+    }
+    let note = if keeps_copy {
+        "这个列表还没有离线副本：联网打开过一次后，没网时会显示上次看到的。"
+    } else {
+        "这个列表不存离线副本，联网后再打开。没网时可以看「已下载」和本地书架。"
+    };
+    format!("{e}\n\n{note}")
+}
+
 /// A chapter that could not be opened: the reason, and the login hint when logging in would
 /// help (not logged in, or the server turned the token down: pica::Error::Auth as text).
 fn chapter_error(e: String, logged_in: bool) -> String {
@@ -2554,9 +2568,9 @@ impl App {
                     hide_blocked(&self.blocked, &src, &mut l);
                     (l, right)
                 }
-                None => return Err(e),
+                None => return Err(offline_note(e, true)),
             },
-            (Err(e), _) => return Err(e),
+            (Err(e), saved) => return Err(offline_note(e, saved.is_some())),
         };
         let total = (l.total as usize).max(l.comics.len());
         // Offline, the order cannot change: no order chip.
@@ -4535,6 +4549,18 @@ mod tests {
         assert_eq!(changed_box(&c, &b), Some(Rect::new(39, 12, 1, 1)));
         copy_rect(&b, &mut c, Rect::new(30, 10, 50, 50));
         assert_eq!(changed_box(&c, &b), None);
+    }
+
+    #[test]
+    fn a_list_that_needs_the_network_says_what_there_is_offline() {
+        let net = "网络错误（试了 1 次）：picaapi.picacomic.com: Network is unreachable (os error 101)";
+        let none = offline_note(net.into(), false);
+        assert!(none.starts_with(net) && none.contains("不存离线副本") && none.contains("已下载"), "{none}");
+        let not_yet = offline_note(net.into(), true);
+        assert!(not_yet.starts_with(net) && not_yet.contains("还没有离线副本"), "{not_yet}");
+        // Not a network problem: said as it is.
+        assert_eq!(offline_note(LOGIN_HINT.into(), false), LOGIN_HINT);
+        assert_eq!(offline_note("服务器：down".into(), true), "服务器：down");
     }
 
     #[test]
