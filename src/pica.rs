@@ -857,6 +857,11 @@ impl Client {
                     Ok(r) if r.status().as_u16() == 200 => {
                         match r.into_body().with_config().limit(MAX_IMAGE).read_to_vec() {
                             Ok(b) if crate::book::bytes_whole(&b) => return Ok(b),
+                            // An error page sent as a success (a proxy, a CDN): asked again, and
+                            // never kept as the picture.
+                            Ok(b) if crate::book::not_a_picture(&b[..b.len().min(64)]) => {
+                                errs.push(format!("{}: 不是图片（服务器发回的是网页）", host_of(u)));
+                            }
                             // A server that sends no length and closes the connection early
                             // gives a picture cut short, with nothing else to tell it by: it
                             // would show with gray rows and be kept, so it is asked again.

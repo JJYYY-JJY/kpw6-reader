@@ -135,9 +135,12 @@ pub fn cached_whole(p: &Path) -> bool {
         Ok(m) if m.is_file() && m.len() > 0 => m.len(),
         _ => return false,
     };
-    let mut head = [0u8; 12];
+    let mut head = [0u8; 64];
     let got = f.read_at(&mut head, 0).unwrap_or(0);
-    let head = &head[..got];
+    if not_a_picture(&head[..got]) {
+        return false;
+    }
+    let head = &head[..got.min(12)];
     let tail = || {
         let n = len.min(TAIL);
         let mut t = vec![0u8; n as usize];
@@ -149,10 +152,20 @@ pub fn cached_whole(p: &Path) -> bool {
 /// How far from the end a JPEG's or PNG's end marker may be.
 const TAIL: u64 = 1024;
 
+/// An error page (HTML, XML or JSON) where a picture should be, as a proxy or a CDN sends one
+/// with a 200: text whose first character, after spaces and a byte-order mark, is `<` or `{`.
+/// No picture format starts that way.
+pub fn not_a_picture(head: &[u8]) -> bool {
+    let b = head.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(head);
+    matches!(b.iter().find(|c| !c.is_ascii_whitespace()), Some(b'<' | b'{'))
+}
+
 /// `cached_whole` for a picture in memory, such as one just downloaded.
 pub fn bytes_whole(b: &[u8]) -> bool {
     let len = b.len() as u64;
-    len > 0 && whole(&b[..b.len().min(12)], || b[b.len() - len.min(TAIL) as usize..].to_vec(), len)
+    len > 0
+        && !not_a_picture(&b[..b.len().min(64)])
+        && whole(&b[..b.len().min(12)], || b[b.len() - len.min(TAIL) as usize..].to_vec(), len)
 }
 
 /// Whether a picture of `len` bytes starting with `head` (its first 12) is whole; `tail` gives
