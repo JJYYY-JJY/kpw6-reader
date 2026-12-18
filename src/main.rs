@@ -1710,15 +1710,23 @@ mod tests {
         // Back online: tried again, it comes.
         net.1.store(true, Ordering::SeqCst);
         assert_eq!(r.show(d, (0, 0), true, true).unwrap(), (0, 0));
+        // Showing it started making the next pages ahead, still online. Let that finish, then
+        // forget them (from memory and from the cache on disk), so making them ahead again has to
+        // download them. Joined, not waited for by the clock: under emulation (armv7 in qemu) a
+        // wait can be too short, and a page made ahead online would leave nothing to fail below.
+        for (_, j) in r.jobs.drain(..) {
+            let _ = j.join();
+        }
+        for i in 1..3 {
+            r.cache.remove(&i);
+            let _ = std::fs::remove_file(dir.join(format!("{i:04}.png")));
+        }
         // Offline again while the next pages are made ahead: they fail in the background.
         net.1.store(false, Ordering::SeqCst);
         let before = net.2.load(Ordering::SeqCst);
-        r.tick(0, true);
-        for _ in 0..500 {
-            if r.jobs.iter().all(|j| j.1.is_finished()) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
+        assert!(r.tick(0, true), "nothing to make ahead");
+        for (_, j) in r.jobs.drain(..) {
+            assert!(j.join().unwrap().is_err(), "made ahead with the network down");
         }
         assert!(net.2.load(Ordering::SeqCst) > before, "nothing was made ahead");
         // Back online: turning to them shows them, with no error page first.
