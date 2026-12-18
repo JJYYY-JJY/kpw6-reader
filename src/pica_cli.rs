@@ -1878,6 +1878,20 @@ pub(crate) mod tests {
                             } else {
                                 (500, "application/json", br#"{"code":500,"message":"no such page"}"#.to_vec())
                             }
+                        } else if let Some(q) = path.strip_prefix("comics?") {
+                            // A filtered listing: one comic, named after the filter as the server
+                            // decoded it, so a test sees exactly what arrived.
+                            let got: Vec<String> = q
+                                .split('&')
+                                .filter_map(|kv| kv.split_once('='))
+                                .filter(|(k, _)| ["c", "t", "a"].contains(k))
+                                .map(|(k, v)| format!("{k}={}", crate::book::percent_decode(v)))
+                                .collect();
+                            let doc =
+                                serde_json::json!({ "_id": "6".repeat(24), "title": got.join("|"), "epsCount": 1 });
+                            j(
+                                serde_json::json!({ "code": 200, "message": "success", "data": { "comics": { "docs": [doc], "total": 1, "limit": 20, "page": 1, "pages": 1 } } }),
+                            )
                         } else if path == "comics/random" {
                             let k = batches.fetch_add(1, Ordering::SeqCst);
                             let docs: Vec<serde_json::Value> = (0..20usize)
@@ -1928,6 +1942,20 @@ pub(crate) mod tests {
 
     fn net_for(f: &Fake) -> Net {
         Net { api: f.api.clone(), ..Net::default() }
+    }
+
+    #[test]
+    fn names_with_url_characters_reach_the_server_whole() {
+        let f = fake();
+        let c = Client::new(net_for(&f), Some("TOKEN123".into())).unwrap();
+        // Category, tag and author names as the server has them: what arrives (signed as sent,
+        // the fake checks the signature) is each name whole, not cut at & or turned by + or %.
+        for name in ["百合&女性向", "A+B", "两 个", "a/b", "#1 话", "100%", "a=b?c", "名字　全角"] {
+            for kind in ["c", "t", "a"] {
+                let l = c.comics_by(kind, name, 1, "dd").unwrap_or_else(|e| panic!("{kind} {name:?}: {e}"));
+                assert_eq!(l.comics[0].title, format!("{kind}={name}"), "{kind} {name:?}");
+            }
+        }
     }
 
     #[test]
