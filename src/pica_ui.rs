@@ -4993,6 +4993,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A category listed twice in blocked.txt (a file edited by hand) is blocked once: one tap on
+    /// it in 屏蔽分类 shows its comics again, and blocked.txt keeps it no more.
+    #[test]
+    fn a_category_blocked_twice_is_shown_again_with_one_tap() {
+        if Fonts::for_test().is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("kpw6-blocked-twice-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("blocked.txt"), "全彩\n分类2\n全彩\n").unwrap();
+        let mut a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
+        assert_eq!(a.blocked.len(), 2);
+        let hidden = |a: &App| {
+            let mut l = Listing { comics: (1..=3).map(comic).collect(), page: 1, pages: 1, total: 3 };
+            hide_blocked(&a.blocked, &Source::All, &mut l)
+        };
+        assert_eq!(hidden(&a), 3);
+        a.act(Act::Block("全彩".into())).unwrap();
+        assert_eq!(hidden(&a), 0, "全彩 comics listed again");
+        assert_eq!(std::fs::read_to_string(dir.join("blocked.txt")).unwrap(), "分类2\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Comments that fill their last page exactly: 下一页 goes through both pages, every comment
     /// shows once, and at the end there is no 下一页 and nothing more is asked for (the server
     /// has no page 3; asking for it would fail).
