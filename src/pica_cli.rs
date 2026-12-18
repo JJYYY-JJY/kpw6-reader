@@ -1703,6 +1703,13 @@ pub(crate) mod tests {
                             j(
                                 serde_json::json!({ "code": 200, "message": "success", "data": { "pages": { "docs": [], "total": 0, "limit": 40, "page": 1, "pages": 1 }, "ep": { "title": "E" } } }),
                             )
+                        } else if path.starts_with("comics/bbbbbbbbbbbbbbbbbbbbbbbb/order/99/") {
+                            // A chapter taken down since it was asked for: the server says so.
+                            (
+                                400,
+                                "application/json",
+                                br#"{"code":400,"error":"1014","message":"ep not found"}"#.to_vec(),
+                            )
                         } else if let Some(rest) = path.strip_prefix("comics/bbbbbbbbbbbbbbbbbbbbbbbb/order/") {
                             // 2 images a chapter; chapter 1's second one fails the first time.
                             let order: u64 = rest.split('/').next().unwrap().parse().unwrap();
