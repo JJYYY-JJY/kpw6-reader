@@ -1648,6 +1648,8 @@ pub(crate) mod tests {
     pub(crate) struct Fake {
         pub(crate) api: String,
         pub(crate) image_hits: Arc<Mutex<Vec<String>>>,
+        /// While set, every API call gets an error back (the list cannot be had: as offline).
+        pub(crate) down: Arc<std::sync::atomic::AtomicBool>,
     }
 
     /// A local pica server: sign-in (me@example.com / pw gives TOKEN123), profile, one comic.
@@ -1658,10 +1660,12 @@ pub(crate) mod tests {
         let (hits, server) = (image_hits.clone(), base.clone());
         // 我的收藏: 45 comics, newest added first; 收藏 switches one in or out.
         let favs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new((1..=45).map(|i| format!("f{i:023x}")).collect()));
+        let down = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let is_down = down.clone();
         std::thread::spawn(move || {
             for s in l.incoming() {
                 let Ok(mut s) = s else { continue };
-                let (hits, server, favs) = (hits.clone(), server.clone(), favs.clone());
+                let (hits, server, favs, is_down) = (hits.clone(), server.clone(), favs.clone(), is_down.clone());
                 std::thread::spawn(move || {
                     let mut buf = Vec::new();
                     let mut tmp = [0u8; 4096];
@@ -1692,7 +1696,11 @@ pub(crate) mod tests {
                         buf.extend_from_slice(&tmp[..n]);
                     }
                     let body = String::from_utf8_lossy(&buf[head_end..]).to_string();
-                    let (status, ctype, out): (u16, &str, Vec<u8>) = if let Some(img) = path.strip_prefix("static/") {
+                    let (status, ctype, out): (u16, &str, Vec<u8>) = if is_down.load(Ordering::SeqCst)
+                        && !path.starts_with("static/")
+                    {
+                        (400, "application/json", br#"{"code":400,"error":"1000","message":"down"}"#.to_vec())
+                    } else if let Some(img) = path.strip_prefix("static/") {
                         let seen = {
                             let mut h = hits.lock().unwrap();
                             h.push(img.to_string());
@@ -1851,7 +1859,7 @@ pub(crate) mod tests {
                 });
             }
         });
-        Fake { api: format!("{base}/"), image_hits }
+        Fake { api: format!("{base}/"), image_hits, down }
     }
 
     fn net_for(f: &Fake) -> Net {

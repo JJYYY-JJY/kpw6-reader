@@ -49,6 +49,8 @@ const EPS_ROW: usize = 116;
 #[derive(Clone, Debug, PartialEq)]
 enum Act {
     Back,
+    /// A list shown from its offline copy: try the server again.
+    Reload,
     Quit,
     Fav,
     Rank(&'static str),
@@ -1742,13 +1744,17 @@ impl App {
             "清空".to_string()
         };
         self.header(&l.title, Some("返回"), &right);
-        if order.is_some() || clear || random || fetch_new {
+        // Shown from its offline copy: 离线 · when is a button that asks the server again.
+        let reload = order.is_none() && !(clear || random || fetch_new) && l.right.starts_with("离线");
+        if order.is_some() || clear || random || fetch_new || reload {
             self.header_chip(
                 &right,
                 if clear {
                     Act::ClearRecent
                 } else if fetch_new {
                     Act::DownloadUpdates
+                } else if reload {
+                    Act::Reload
                 } else {
                     Act::Sort
                 },
@@ -3317,6 +3323,24 @@ impl App {
                 pica_cli::save(&self.dir.join("blocked.txt"), &text)?;
                 outln!("block {name} {}", if on { "on" } else { "off" });
                 Ok(Flow::Redraw(false))
+            }
+            // The list asked of the server again in place of its offline copy (which stays,
+            // with no error, if the server is still out of reach).
+            Act::Reload => {
+                let Some(View::List(l)) = self.stack.last() else { return Ok(Flow::Redraw(false)) };
+                let (title, src) = (l.title.clone(), l.src.clone());
+                let Some(View::List(old)) = self.stack.pop() else { unreachable!() };
+                match self.open_list(&title, src) {
+                    Ok(f) => {
+                        let fresh = matches!(self.stack.last(), Some(View::List(l)) if l.right.is_empty());
+                        outln!("reload {title}: {}", if fresh { "online" } else { "still offline" });
+                        Ok(f)
+                    }
+                    Err(e) => {
+                        self.stack.push(View::List(old));
+                        Err(e)
+                    }
+                }
             }
             Act::Sort => {
                 let (src, sort) = match self.stack.last() {
@@ -4994,6 +5018,51 @@ mod tests {
         switch(&mut a, &c);
         let kept = offline(&a);
         assert_eq!((kept.len(), kept[0].as_str()), (20, fav(3).as_str()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A list shown from its offline copy (no network when it was opened) can be had again in
+    /// place once the network is back: its 离线 mark is a button, and with the server still out
+    /// of reach the copy stays.
+    #[test]
+    fn an_offline_list_is_loaded_again_in_place() {
+        if Fonts::for_test().is_none() {
+            return;
+        }
+        use std::sync::atomic::Ordering;
+        let f = pica_cli::tests::fake();
+        let dir = pica_cli::tests::dl_dir(&f, "pica-list-reload");
+        let mut a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
+        a.no_covers = true;
+        let top = |a: &App| match a.stack.last() {
+            Some(View::List(l)) => (l.right.clone(), l.items.len(), l.total, a.stack.len()),
+            _ => panic!("no list on top"),
+        };
+        // Seen online once: kept.
+        a.act(Act::Fav).unwrap();
+        let (right, n, total, _) = top(&a);
+        assert!(right.is_empty() && n == 20 && total == 45, "{right} {n} {total}");
+        a.stack.truncate(1);
+        // Opened with the server out of reach: the copy, marked, with a button to try again.
+        f.down.store(true, Ordering::SeqCst);
+        a.act(Act::Fav).unwrap();
+        let (right, n, total, depth) = top(&a);
+        assert!(right.starts_with("离线") && n == 20 && total == 20, "{right} {n} {total}");
+        a.render();
+        check_hits(&a);
+        assert!(a.hits.iter().any(|(_, x)| *x == Act::Reload));
+        // Tried again, still out of reach: the copy stays, no error, nothing more on the stack.
+        a.act(Act::Reload).unwrap();
+        let (right, _, _, d) = top(&a);
+        assert!(right.starts_with("离线") && d == depth, "{right}");
+        // The network back: the list as the server has it now, in its place.
+        f.down.store(false, Ordering::SeqCst);
+        a.act(Act::Reload).unwrap();
+        let (right, n, total, d) = top(&a);
+        assert!(right.is_empty() && n == 20 && total == 45 && d == depth, "{right} {n} {total} {d}");
+        a.render();
+        check_hits(&a);
+        assert!(!a.hits.iter().any(|(_, x)| *x == Act::Reload));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
