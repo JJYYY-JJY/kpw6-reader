@@ -4858,6 +4858,49 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 已下载 with one comic on its last screen: deleting it there goes back to the screen
+    /// before, not to a blank one.
+    #[test]
+    fn deleting_the_only_comic_on_the_last_cached_screen_goes_back_a_screen() {
+        if Fonts::for_test().is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("kpw6-del-last-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
+        a.no_covers = true;
+        let rows = a.rows_per_screen();
+        for i in 0..=rows {
+            let cdir = dir.join("cache").join(format!("{i:024x}"));
+            std::fs::create_dir_all(cdir.join("1")).unwrap();
+            std::fs::write(cdir.join("1").join("0001.jpg"), [0u8; 100]).unwrap();
+            std::fs::write(cdir.join("1").join("pages.tsv"), "#\n0001.jpg\thttp://x/1\n").unwrap();
+            std::fs::write(cdir.join("eps.tsv"), "1\t第一话\n").unwrap();
+        }
+        a.act(Act::Cached).unwrap();
+        a.render();
+        check_hits(&a);
+        a.act(Act::Next).unwrap();
+        a.render();
+        check_hits(&a);
+        let state = |a: &App| match a.stack.last() {
+            Some(View::List(l)) => (l.items.len(), l.screen),
+            _ => panic!("not on 已下载"),
+        };
+        assert_eq!(state(&a), (rows + 1, 1));
+        let rows_shown = |a: &App| a.hits.iter().filter(|(_, x)| matches!(x, Act::Delete(_))).count();
+        assert_eq!(rows_shown(&a), 1, "one comic on the last screen");
+        a.act(Act::Delete(rows)).unwrap();
+        a.act(Act::Delete(rows)).unwrap();
+        a.render();
+        check_hits(&a);
+        assert_eq!(state(&a), (rows, 0));
+        assert_eq!(rows_shown(&a), rows, "the screen before, full");
+        assert!(!a.hits.iter().any(|(_, x)| *x == Act::Next), "no screen after it");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Comments that fill their last page exactly: 下一页 goes through both pages, every comment
     /// shows once, and at the end there is no 下一页 and nothing more is asked for (the server
     /// has no page 3; asking for it would fail).
