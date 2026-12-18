@@ -1875,6 +1875,20 @@ pub(crate) mod tests {
                             } else {
                                 (500, "application/json", br#"{"code":500,"message":"no such page"}"#.to_vec())
                             }
+                        } else if let Some(q) = path.strip_prefix("comics/advanced-search?page=") {
+                            // Search: 2 pages of 20, as the real server gives them now and then:
+                            // page 1 lists one comic twice, page 2 starts with page 1's last
+                            // comic again (the results moved down a place in between). 38 comics.
+                            let page: usize = q.parse().unwrap_or(1).max(1);
+                            let ids: Vec<usize> =
+                                if page == 1 { (0..19).chain([5]).collect() } else { (18..38).collect() };
+                            let docs: Vec<serde_json::Value> = ids
+                                .iter()
+                                .map(|i| serde_json::json!({ "_id": format!("5{i:023x}"), "title": format!("搜到 {i}"), "epsCount": 1 }))
+                                .collect();
+                            j(
+                                serde_json::json!({ "code": 200, "message": "success", "data": { "comics": { "docs": docs, "total": 40, "limit": 20, "page": page, "pages": 2 } } }),
+                            )
                         } else if path == "comics/aaaaaaaaaaaaaaaaaaaaaaaa" {
                             j(
                                 serde_json::json!({ "code": 200, "message": "success", "data": { "comic": { "_id": "aaaaaaaaaaaaaaaaaaaaaaaa", "title": "Comic A", "epsCount": 2 } } }),
