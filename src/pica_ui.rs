@@ -577,7 +577,10 @@ struct Covers {
     order: VecDeque<String>,
     queue: VecDeque<(String, String)>,
     pending: HashSet<String>,
-    failed: HashSet<String>,
+    /// Covers that failed, and when (asked for again `retry` later).
+    failed: HashMap<String, Instant>,
+    /// How long a cover that failed waits before it is asked for again.
+    retry: Duration,
     /// A local book's cover: its file's modified time and size when the cover was read. A book
     /// copied over (a new version, or a half-copied one copied whole) has its cover read again.
     stamps: HashMap<String, Option<(std::time::SystemTime, u64)>>,
@@ -588,6 +591,8 @@ struct Covers {
 
 impl Covers {
     const KEEP: usize = 60;
+    /// A cover that failed (Wi-Fi off, the server busy) is asked for again after this long.
+    const RETRY: Duration = Duration::from_secs(60);
     /// Each decode of a large cover peaks at ~27 MB on the PW6.
     const THREADS: usize = 2;
 
@@ -600,7 +605,8 @@ impl Covers {
             order: VecDeque::new(),
             queue: VecDeque::new(),
             pending: HashSet::new(),
-            failed: HashSet::new(),
+            failed: HashMap::new(),
+            retry: Self::RETRY,
             stamps: HashMap::new(),
             running: 0,
             tx,
@@ -628,8 +634,15 @@ impl Covers {
     }
 
     fn want(&mut self, id: &str, url: &str) {
-        if url.is_empty() || self.mem.contains_key(id) || self.pending.contains(id) || self.failed.contains(id) {
+        if url.is_empty() || self.mem.contains_key(id) || self.pending.contains(id) {
             return;
+        }
+        match self.failed.get(id) {
+            Some(when) if when.elapsed() < self.retry => return,
+            Some(_) => {
+                self.failed.remove(id);
+            }
+            None => {}
         }
         if let Some(now) = Self::local_stamp(url) {
             self.stamps.insert(id.to_string(), now);
@@ -719,7 +732,7 @@ impl Covers {
                     got.push(id);
                 }
                 None => {
-                    self.failed.insert(id);
+                    self.failed.insert(id, Instant::now());
                 }
             }
         }
@@ -1773,7 +1786,7 @@ impl App {
         }
         // The next screen's covers, queued after this one's: turning to it shows them at once.
         // (Not a local book's: that is a whole first page to decode.)
-        // (Nor with Wi-Fi off: they would fail, and a failed cover is not asked for again.)
+        // (Nor with Wi-Fi off: they would fail, and a failed cover waits a while to be asked for again.)
         if !self.no_covers && !pica::wifi_down() {
             for c in l.items.iter().skip((l.screen + 1) * n).take(n).filter(|c| !c.thumb.starts_with("local:")) {
                 self.covers.want(&c.id, &c.thumb);
@@ -5341,6 +5354,55 @@ mod tests {
             assert_eq!(load(id), Some(8), "{id}");
             assert_eq!(net.1.load(std::sync::atomic::Ordering::SeqCst), before + 1, "{id}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A cover that failed to download (Wi-Fi off, the server busy) is not asked for again on
+    /// every screen drawn, but is once a while has passed: with the network back it shows
+    /// without restarting the reader.
+    #[test]
+    fn a_cover_that_failed_offline_is_downloaded_once_back_online() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        struct Net(Vec<u8>, AtomicBool, AtomicUsize);
+        impl Fetch for Net {
+            fn fetch(&self, _: &str) -> Result<Vec<u8>, String> {
+                self.2.fetch_add(1, Ordering::SeqCst);
+                if self.1.load(Ordering::SeqCst) {
+                    Ok(self.0.clone())
+                } else {
+                    Err("network is unreachable".into())
+                }
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("kpw6-cover-offline-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("p.png");
+        ui::write_png(&Gray { w: 8, h: 8, px: vec![255; 64] }, f.to_str().unwrap()).unwrap();
+        let net = Arc::new(Net(std::fs::read(&f).unwrap(), AtomicBool::new(false), AtomicUsize::new(0)));
+        let mut c = Covers::new(dir.join("covers"), net.clone());
+        let load = |c: &mut Covers| {
+            c.want("a", "https://img.example/a.jpg");
+            for _ in 0..500 {
+                c.poll();
+                if !c.busy() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            c.mem.get("a").map(|g| g.w)
+        };
+        // Offline: no cover, and drawn again at once it is not asked for again.
+        assert_eq!(load(&mut c), None);
+        let tries = net.2.load(Ordering::SeqCst);
+        assert!(tries >= 1);
+        assert_eq!(load(&mut c), None);
+        assert_eq!(net.2.load(Ordering::SeqCst), tries);
+        // Back online, and a while later: drawn again, it comes.
+        net.1.store(true, Ordering::SeqCst);
+        c.retry = Duration::from_millis(50);
+        std::thread::sleep(Duration::from_millis(80));
+        assert_eq!(load(&mut c), Some(8));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
