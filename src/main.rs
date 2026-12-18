@@ -1623,6 +1623,68 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A page read online that failed with Wi-Fi off, shown or made ahead, comes once the
+    /// network is back: turned to again, it is downloaded, not failing for the rest of the
+    /// chapter.
+    #[test]
+    fn a_page_that_failed_offline_comes_once_back_online() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        struct Net(Vec<u8>, AtomicBool, AtomicUsize);
+        impl book::Fetch for Net {
+            fn fetch(&self, _: &str) -> Result<Vec<u8>, String> {
+                self.2.fetch_add(1, Ordering::SeqCst);
+                if self.1.load(Ordering::SeqCst) {
+                    Ok(self.0.clone())
+                } else {
+                    Err("图片下载失败：network is unreachable".into())
+                }
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("kpw6-offline-page-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("p.png");
+        ui::write_png(&Gray { w: 64, h: 96, px: vec![255; 64 * 96] }, path.to_str().unwrap()).unwrap();
+        let net = std::sync::Arc::new(Net(std::fs::read(&path).unwrap(), AtomicBool::new(false), AtomicUsize::new(0)));
+        let mut o = parse(&[path.to_str().unwrap().to_string()]).unwrap();
+        o.pages = (0..3)
+            .map(|i| {
+                book::Page::Remote(std::sync::Arc::new(book::Remote {
+                    name: format!("c/1/{i:04}.png"),
+                    url: format!("http://x/{i}.png"),
+                    cache: dir.join(format!("{i:04}.png")),
+                    fetch: net.clone(),
+                }))
+            })
+            .collect();
+        let mut r = Reader::new(&o, 1272, 1696);
+        let d = &mut NullScreen(Duration::ZERO);
+        // Offline: the first page fails; tried again while still offline it fails again.
+        assert!(r.show(d, (0, 0), true, false).is_err());
+        assert!(r.show(d, (0, 0), true, true).is_err());
+        // Back online: tried again, it comes.
+        net.1.store(true, Ordering::SeqCst);
+        assert_eq!(r.show(d, (0, 0), true, true).unwrap(), (0, 0));
+        // Offline again while the next pages are made ahead: they fail in the background.
+        net.1.store(false, Ordering::SeqCst);
+        let before = net.2.load(Ordering::SeqCst);
+        r.tick(0, true);
+        for _ in 0..500 {
+            if r.jobs.iter().all(|j| j.1.is_finished()) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(net.2.load(Ordering::SeqCst) > before, "nothing was made ahead");
+        // Back online: turning to them shows them, with no error page first.
+        net.1.store(true, Ordering::SeqCst);
+        assert_eq!(r.show(d, (1, 0), true, false).unwrap(), (1, 0));
+        assert_eq!(r.show(d, (2, 0), true, false).unwrap(), (2, 0));
+        // Kept: the next start of the chapter reads them from the cache.
+        assert!((0..3).all(|i| dir.join(format!("{i:04}.png")).exists()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_book_with_no_pages_is_an_error_not_a_crash() {
         let dir = std::env::temp_dir().join(format!("kpw6-nopages-{}", std::process::id()));
