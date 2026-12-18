@@ -1858,17 +1858,11 @@ impl App {
         }
         while let Some(c) = v.items.get(i) {
             let room = bottom.saturating_sub(y + mh + 8) / lh;
-            let mut lines = self.wrap_para(T_BODY, &c.content, tw, room.max(1));
-            let all = self.wrap_para(T_BODY, &c.content, tw, room + 1).len();
-            // Does not fit: on the next screen, unless it is first here (then cut short).
-            if (all > room || room == 0) && i > v.starts[v.screen] {
+            let (lines, cut) = self.wrap_para_cut(T_BODY, &c.content, tw, room.max(1));
+            // Does not fit: on the next screen, unless it is first here (then cut short, its
+            // last line ending in "…").
+            if (cut || room == 0) && i > v.starts[v.screen] {
                 break;
-            }
-            if all > room {
-                lines.truncate(room.max(1));
-                if let Some(l) = lines.last_mut() {
-                    l.push('…');
-                }
             }
             let mut meta = vec![if c.user.is_empty() { "匿名".to_string() } else { c.user.clone() }];
             if c.level > 0 {
@@ -1935,19 +1929,42 @@ impl App {
 
     /// The lines `s` wraps to (paragraphs at '\n'), at most `max_lines`.
     fn wrap_para(&self, size: f32, s: &str, max_w: usize, max_lines: usize) -> Vec<String> {
-        let mut lines = Vec::new();
-        for p in s.split('\n') {
+        self.wrap_para_cut(size, s, max_w, max_lines).0
+    }
+
+    /// `wrap_para`, and whether text was left out. When it was, the last line ends in "…",
+    /// wherever the cut falls: inside a paragraph or between two (blank lines before the cut
+    /// are dropped then, rather than end on an empty line).
+    fn wrap_para_cut(&self, size: f32, s: &str, max_w: usize, max_lines: usize) -> (Vec<String>, bool) {
+        let mut lines: Vec<String> = Vec::new();
+        let paras: Vec<&str> = s.split('\n').collect();
+        for (k, p) in paras.iter().enumerate() {
             let left = max_lines.saturating_sub(lines.len());
             if left == 0 {
-                break;
+                if !paras[k..].iter().any(|p| !p.trim().is_empty()) {
+                    break;
+                }
+                while lines.last().is_some_and(|l| l.is_empty()) {
+                    lines.pop();
+                }
+                if let Some(last) = lines.last_mut().filter(|l| !l.ends_with('…')) {
+                    *last = self.fonts.fit(size, &format!("{last}…"), max_w);
+                }
+                return (lines, true);
             }
             if p.trim().is_empty() {
                 lines.push(String::new());
-            } else {
-                lines.extend(self.fonts.wrap(size, p, max_w, left));
+                continue;
+            }
+            let wrapped = self.fonts.wrap(size, p, max_w, left);
+            // Cut inside this paragraph (the wrap has ended it in "…").
+            let cut = wrapped.len() == left && self.fonts.wrap(size, p, max_w, left + 1).len() > left;
+            lines.extend(wrapped);
+            if cut {
+                return (lines, true);
             }
         }
-        lines
+        (lines, false)
     }
 
     fn render_comic(&mut self, v: &ComicView) {
@@ -5097,6 +5114,38 @@ mod tests {
     /// A comic's details opened with no network (from what is saved) can be had again in place
     /// once the network is back: its 离线 mark is a button, and with the server still out of
     /// reach the saved details stay.
+    #[test]
+    fn text_cut_between_paragraphs_ends_in_an_ellipsis() {
+        if Fonts::for_test().is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("kpw6-wrap-para-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
+        let wide = 1000;
+        let cut = |s: &str, w: usize, n: usize| a.wrap_para_cut(T_META, s, w, n);
+        // More paragraphs than lines: the last line shown says there is more.
+        let (l, more) = cut("第一段\n第二段\n第三段\n第四段", wide, 3);
+        assert_eq!((l, more), (vec!["第一段".into(), "第二段".into(), "第三段…".into()], true));
+        // Blank lines just before the cut are not what the reader is left on.
+        assert_eq!(cut("第一段\n\n\n第二段", wide, 2), (vec!["第一段…".to_string()], true));
+        // Everything shown, trailing blank lines or not: no ellipsis.
+        assert!(!cut("一\n二\n三", wide, 3).1);
+        let (l, more) = cut("一\n二\n三\n\n", wide, 3);
+        assert!(!more && !l.iter().any(|l| l.contains('…')), "{l:?}");
+        // One long paragraph cut: one ellipsis, not two.
+        let long = "很长的一段评论".repeat(40);
+        let (l, more) = cut(&long, 400, 2);
+        assert!(more && l.len() == 2 && l[1].ends_with('…') && !l[1].ends_with("……"), "{l:?}");
+        // A last line that fills the width: shortened to make room for the ellipsis.
+        let tight = a.fonts.width(T_META, "第三段");
+        let (l, more) = cut("第一段\n第二段\n第三段\n第四段", tight, 3);
+        assert!(more && l[2].ends_with('…'), "{l:?}");
+        assert!(l.iter().all(|x| a.fonts.width(T_META, x) <= tight), "{l:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn going_on_with_a_comic_whose_last_chapter_was_taken_down() {
         let eps: Vec<Ep> = [1, 2, 3].iter().map(|&o| Ep { order: o, title: String::new() }).collect();
