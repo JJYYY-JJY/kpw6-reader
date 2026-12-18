@@ -1527,6 +1527,22 @@ fn read(dir: &Path, rest: &[String], sim: bool) -> Result<(), String> {
 }
 
 fn get(dir: &Path, rest: &[String]) -> Result<(), String> {
+    get_with(dir, rest, MIN_FREE)
+}
+
+/// Whether a page's error is the disk being full (ENOSPC: "No space left on device").
+fn disk_full(e: &str) -> bool {
+    e.contains("(os error 28)")
+}
+
+/// What to do when the Kindle fills up: running again alone would fail the same way.
+fn full_hint(dir: &Path) -> String {
+    let left = free_bytes(dir).map(|f| format!("（只剩 {}）", human_bytes(f))).unwrap_or_default();
+    format!("Kindle 剩余空间不足{left}：先删掉一些缓存（kpw6 pica cache 看大小，cache rm 漫画 删一本），再运行一次补下")
+}
+
+/// `get`, stopping (as the app's downloads do) once less than `min_free` is left.
+fn get_with(dir: &Path, rest: &[String], min_free: u64) -> Result<(), String> {
     let id = resolve_comic(dir, rest.first().ok_or("用法：kpw6 pica get 漫画 [话|A-B|all]")?)?;
     let c = client(dir, true)?;
     let which = rest.get(1).map(String::as_str).unwrap_or("all");
@@ -1544,7 +1560,16 @@ fn get(dir: &Path, rest: &[String]) -> Result<(), String> {
     // Downloaded on purpose, like 下载全部: the reading-cache limit leaves it.
     mark_kept(dir, &id);
     let mut failed = 0;
-    for order in orders {
+    let mut full = false;
+    for (k, &order) in orders.iter().enumerate() {
+        // Full (before the chapter, or a page found it full): the chapters left would only
+        // fail page by page, each a download for nothing.
+        if full || free_bytes(dir).is_some_and(|f| f < min_free) {
+            outln!("{}", full_hint(dir));
+            full = true;
+            failed += orders.len() - k;
+            break;
+        }
         let (title, list) = match chapter(Some(&c), dir, &id, order) {
             Ok(x) => x,
             Err(e) => {
@@ -1555,7 +1580,7 @@ fn get(dir: &Path, rest: &[String]) -> Result<(), String> {
         };
         let pages = remote_pages(dir, &id, order, &list, fetch.clone());
         let next = AtomicUsize::new(0);
-        let (done, errs) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let (done, errs, no_room) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicBool::new(false));
         std::thread::scope(|s| {
             for _ in 0..3 {
                 s.spawn(|| loop {
@@ -1565,6 +1590,9 @@ fn get(dir: &Path, rest: &[String]) -> Result<(), String> {
                         Ok(_) => done.fetch_add(1, Ordering::Relaxed),
                         Err(e) => {
                             elog!("  {e}");
+                            if disk_full(&e) {
+                                no_room.store(true, Ordering::Relaxed);
+                            }
                             errs.fetch_add(1, Ordering::Relaxed)
                         }
                     };
@@ -1572,15 +1600,22 @@ fn get(dir: &Path, rest: &[String]) -> Result<(), String> {
             }
         });
         let (d, e) = (done.into_inner(), errs.into_inner());
+        full = no_room.into_inner();
         failed += (e > 0) as usize;
+        let again = if full { "" } else { "（再运行一次会补下）" };
         outln!(
             "第 {order} 话 {title}：{d}/{} 页{}",
             list.len(),
-            if e > 0 { format!("，{e} 页失败（再运行一次会补下）") } else { String::new() }
+            if e > 0 { format!("，{e} 页失败{again}") } else { String::new() }
         );
+        if full && k + 1 == orders.len() {
+            outln!("{}", full_hint(dir));
+        }
     }
     outln!("缓存目录：{}", dir.join("cache").join(&id).display());
-    if failed > 0 {
+    if full {
+        Err(format!("空间不足，{failed} 话没有下载完整"))
+    } else if failed > 0 {
         Err(format!("{failed} 话没有下载完整"))
     } else {
         Ok(())
@@ -2181,6 +2216,27 @@ pub(crate) mod tests {
 
     /// An expired login: the download stops at the first chapter the server turns down instead
     /// of failing every chapter left, and says why.
+    #[test]
+    fn get_on_a_full_kindle_stops_and_says_so() {
+        let f = fake();
+        let dir = dl_dir(&f, "get-full");
+        let id = "aaaaaaaaaaaaaaaaaaaaaaaa".to_string();
+        // Less free than the app's downloads keep: nothing is fetched, and the error says why.
+        let e = get_with(&dir, &[id.clone(), "all".into()], u64::MAX).unwrap_err();
+        assert!(e.contains("空间不足") && e.contains("2 话"), "{e}");
+        assert!(f.image_hits.lock().unwrap().is_empty(), "pages fetched onto a full disk");
+        // With room: the same comic downloads.
+        get_with(&dir, &[id, "all".into()], 0).unwrap();
+        assert!(!f.image_hits.lock().unwrap().is_empty());
+        // A write the disk has no room for, as a page's error reads: told apart from others.
+        let full = std::fs::write("/dev/full", b"page").unwrap_err();
+        assert!(disk_full(&format!("/x/cache/c/1/0001.jpg: {full}")), "{full}");
+        assert!(!disk_full("/x/cache/c/1/0001.jpg: File too large (os error 27)"));
+        assert!(!disk_full("图片下载失败：network is unreachable"));
+        assert!(full_hint(&dir).contains("cache rm"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn an_expired_login_stops_a_download() {
         let f = fake();
