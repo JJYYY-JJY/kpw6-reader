@@ -1143,6 +1143,12 @@ pub(crate) fn remove_cached(dir: &Path, id: &str) -> Result<(), String> {
 fn cache_cmd(dir: &Path, rest: &[String]) -> Result<(), String> {
     if let [rm, id] = rest {
         if rm == "rm" {
+            // Still in the app's downloads (running or waiting, also with the app closed: it
+            // resumes them at its next start): deleted here it would only be downloaded again,
+            // whole, behind the reader's back. The app's own delete stops the download first.
+            if load_downloads(dir).iter().any(|(d, _)| d == id) {
+                return Err(format!("{id} 还在 App 的下载里（正在下或等着下）：请在 App 的「已下载」里删除它"));
+            }
             remove_cached(dir, id)?;
             outln!("已删除 {id} 的缓存");
             return Ok(());
@@ -2216,6 +2222,28 @@ pub(crate) mod tests {
 
     /// An expired login: the download stops at the first chapter the server turns down instead
     /// of failing every chapter left, and says why.
+    #[test]
+    fn cache_rm_leaves_a_comic_the_app_is_downloading() {
+        let dir = std::env::temp_dir().join(format!("kpw6-cache-rm-dl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let id = "abcdef0123456789abcdef01";
+        let page = dir.join("cache").join(id).join("1").join("0001.jpg");
+        std::fs::create_dir_all(page.parent().unwrap()).unwrap();
+        std::fs::write(&page, b"jpeg").unwrap();
+        // The app has it downloading (or waiting; with the app closed it resumes at the next
+        // start): the command line leaves it and says where to delete it.
+        save_downloads(&dir, &format!("{id}\t1,2\n"));
+        let e = cache_cmd(&dir, &["rm".into(), id.into()]).unwrap_err();
+        assert!(e.contains("已下载") && e.contains(id), "{e}");
+        assert!(page.exists(), "deleted under the app's download");
+        assert_eq!(load_downloads(&dir).len(), 1);
+        // Out of the downloads: deleted.
+        save_downloads(&dir, "");
+        cache_cmd(&dir, &["rm".into(), id.into()]).unwrap();
+        assert!(!dir.join("cache").join(id).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn get_on_a_full_kindle_stops_and_says_so() {
         let f = fake();
