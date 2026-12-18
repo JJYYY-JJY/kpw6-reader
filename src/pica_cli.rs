@@ -963,6 +963,10 @@ pub(crate) fn trim_reading_cache(dir: &Path, max: u64) -> (usize, u64) {
         let _ = std::fs::write(&flag, b"");
         return (0, 0);
     }
+    let swept = sweep_looked_at(dir, &comics);
+    if swept > 0 {
+        outln!("cache: {swept} comics only looked at cleaned away");
+    }
     if max == 0 {
         return (0, 0);
     }
@@ -1012,6 +1016,44 @@ pub(crate) fn trim_reading_cache(dir: &Path, max: u64) -> (usize, u64) {
     (n, freed)
 }
 
+/// How long the folder of a comic only looked at stays (it may still be on screen meanwhile).
+const LOOKED_AT_KEPT: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// Comics only opened to their details online (comic.json and eps.tsv saved, no chapter read,
+/// not downloaded, not waiting in downloads.tsv), unchanged for `LOOKED_AT_KEPT`: their folders
+/// go, or every comic ever looked at would stay on the Kindle for good (and show in 已下载). One
+/// that cannot be looked at surely stays. How many went.
+fn sweep_looked_at(dir: &Path, comics: &[(String, PathBuf)]) -> usize {
+    let queued = crate::atomic::read_text(&dir.join(DOWNLOADS)).unwrap_or_default();
+    let queued: HashSet<&str> = queued.lines().filter_map(|l| l.split('\t').next()).collect();
+    let Some(old) = std::time::SystemTime::now().checked_sub(LOOKED_AT_KEPT) else { return 0 };
+    let mut n = 0;
+    for (id, cdir) in comics {
+        if queued.contains(id.as_str()) || !matches!(cdir.join(KEEP).try_exists(), Ok(false)) {
+            continue;
+        }
+        let Ok(rd) = std::fs::read_dir(cdir) else { continue };
+        let mut times = vec![std::fs::metadata(cdir).and_then(|m| m.modified()).ok()];
+        let mut only_details = true;
+        for e in rd {
+            let Ok(e) = e else {
+                only_details = false;
+                break;
+            };
+            let name = e.file_name();
+            if !matches!(name.to_str(), Some("comic.json" | "eps.tsv")) {
+                only_details = false;
+                break;
+            }
+            times.push(e.metadata().and_then(|m| m.modified()).ok());
+        }
+        if only_details && times.iter().all(|t| t.is_some_and(|t| t < old)) && std::fs::remove_dir_all(cdir).is_ok() {
+            n += 1;
+        }
+    }
+    n
+}
+
 /// The cover thumbnails kept on disk: at most 48 MB (about 1500 covers), trimmed to 32 MB.
 pub(crate) const COVERS_MAX: u64 = 48 << 20;
 pub(crate) const COVERS_TO: u64 = 32 << 20;
@@ -1028,6 +1070,8 @@ pub(crate) struct Cached {
     pub at: std::time::SystemTime,
     /// Downloaded on purpose (not only pages read online, which the cache limit may delete).
     pub kept: bool,
+    /// Chapter folders in it (none: only its details, saved when it was looked at).
+    pub chapters: usize,
 }
 
 /// The comics in the cache, most recently changed first.
@@ -1066,6 +1110,7 @@ pub(crate) fn cached(dir: &Path) -> Vec<Cached> {
                 bytes: dir_bytes(&cdir),
                 at,
                 kept: cdir.join(KEEP).exists(),
+                chapters: chapters.len(),
             })
         })
         .collect();
