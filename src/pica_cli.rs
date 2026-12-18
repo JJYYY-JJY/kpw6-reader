@@ -1598,10 +1598,12 @@ pub(crate) mod tests {
         let base = format!("http://{}", l.local_addr().unwrap());
         let image_hits = Arc::new(Mutex::new(Vec::new()));
         let (hits, server) = (image_hits.clone(), base.clone());
+        // 我的收藏: 45 comics, newest added first; 收藏 switches one in or out.
+        let favs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new((1..=45).map(|i| format!("f{i:023x}")).collect()));
         std::thread::spawn(move || {
             for s in l.incoming() {
                 let Ok(mut s) = s else { continue };
-                let (hits, server) = (hits.clone(), server.clone());
+                let (hits, server, favs) = (hits.clone(), server.clone(), favs.clone());
                 std::thread::spawn(move || {
                     let mut buf = Vec::new();
                     let mut tmp = [0u8; 4096];
@@ -1713,6 +1715,32 @@ pub(crate) mod tests {
                             j(
                                 serde_json::json!({ "code": 200, "message": "success", "data": { "pages": { "docs": docs, "total": 2, "limit": 40, "page": 1, "pages": 1 }, "ep": { "title": format!("B {order}") } } }),
                             )
+                        } else if let Some(q) = path.strip_prefix("users/favourite?s=dd&page=") {
+                            // 20 a page, as the real server pages them.
+                            let page: usize = q.parse().unwrap_or(1).max(1);
+                            let all = favs.lock().unwrap().clone();
+                            let docs: Vec<serde_json::Value> = all
+                                .iter()
+                                .skip((page - 1) * 20)
+                                .take(20)
+                                .map(
+                                    |id| serde_json::json!({ "_id": id, "title": format!("收藏 {id}"), "epsCount": 1 }),
+                                )
+                                .collect();
+                            j(
+                                serde_json::json!({ "code": 200, "message": "success", "data": { "comics": { "docs": docs, "total": all.len(), "limit": 20, "page": page, "pages": all.len().div_ceil(20).max(1) } } }),
+                            )
+                        } else if let Some(id) = path.strip_prefix("comics/").and_then(|p| p.strip_suffix("/favourite"))
+                        {
+                            let mut all = favs.lock().unwrap();
+                            let action = if let Some(k) = all.iter().position(|f| f == id) {
+                                all.remove(k);
+                                "un_favourite"
+                            } else {
+                                all.insert(0, id.to_string());
+                                "favourite"
+                            };
+                            j(serde_json::json!({ "code": 200, "message": "success", "data": { "action": action } }))
                         } else if let Some(q) = path.strip_prefix("comics/cccccccccccccccccccccccc/comments?page=") {
                             // 40 comments, 20 a page: the last page is exactly full. There is no
                             // page 3, so asking for one fails.

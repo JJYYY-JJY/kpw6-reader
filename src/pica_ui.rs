@@ -178,6 +178,10 @@ struct ListView {
     /// For the local shelf: its folder's modified time when listed. Books copied in or taken
     /// out (over USB, the reader still running) change it, and the listing is made again.
     stamp: Option<std::time::SystemTime>,
+    /// Comics taken out of this list (我的收藏: out of the favourites) since its pages were
+    /// fetched: the server's later pages moved up as many places, so the next page fetched
+    /// would skip as many comics. Before it, the last page is fetched again for them.
+    dropped: usize,
 }
 
 impl ListView {
@@ -193,7 +197,10 @@ impl ListView {
             self.total = self.items.len();
             return;
         }
-        self.items.extend(got.comics);
+        // A comic the list holds already (the server's pages moved down a place, when one was
+        // added to the favourites) is not listed twice.
+        let seen: HashSet<String> = self.items.iter().map(|c| c.id.clone()).collect();
+        self.items.extend(got.comics.into_iter().filter(|c| !seen.contains(&c.id)));
         self.server_pages = got.pages.max(page);
     }
 }
@@ -2462,6 +2469,7 @@ impl App {
             confirm: None,
             sort,
             stamp: None,
+            dropped: 0,
         }));
         Ok(Flow::Redraw(true))
     }
@@ -2530,6 +2538,7 @@ impl App {
             confirm: None,
             sort: self.shelf_sort,
             stamp: std::fs::metadata(dir).and_then(|m| m.modified()).ok(),
+            dropped: 0,
         })
     }
 
@@ -2586,6 +2595,7 @@ impl App {
             confirm: None,
             sort: "",
             stamp: None,
+            dropped: 0,
         }
     }
 
@@ -3061,8 +3071,36 @@ impl App {
             Act::ToggleFav => {
                 let id = self.top_comic()?.id.clone();
                 let now = self.api()?.favourite(&id).map_err(err)?;
-                if let Some(View::Comic(v)) = self.stack.last_mut() {
-                    v.fav = Some(now);
+                let comic = match self.stack.last_mut() {
+                    Some(View::Comic(v)) => {
+                        v.fav = Some(now);
+                        Some(v.comic.clone())
+                    }
+                    _ => None,
+                };
+                // 我的收藏 open below: out of it, or (newest added first) in it first.
+                for view in self.stack.iter_mut() {
+                    let View::List(l) = view else { continue };
+                    if !matches!(l.src, Source::Fav) {
+                        continue;
+                    }
+                    let at = l.items.iter().position(|c| c.id == id);
+                    match (now, at) {
+                        (false, Some(k)) => {
+                            l.items.remove(k);
+                            l.total = l.total.saturating_sub(1);
+                            l.dropped += 1;
+                        }
+                        (true, None) if l.sort == "dd" => {
+                            if let Some(c) = &comic {
+                                l.items.insert(0, c.clone());
+                                l.total += 1;
+                            }
+                        }
+                        (true, None) => l.total += 1,
+                        _ => {}
+                    }
+                    l.confirm = None;
                 }
                 outln!("favourite {id} {now}");
                 Ok(Flow::Redraw(false))
@@ -3612,6 +3650,33 @@ impl App {
                 }
             }
             return Ok(());
+        }
+        // Comics taken out of the list since: the ones that moved up onto the pages fetched
+        // already are fetched again first (from the last page back, up to 5 pages).
+        let refetch = match self.stack.last() {
+            Some(View::List(l)) if fwd && l.dropped > 0 && (l.screen + 2) * rows > l.items.len() => {
+                Some((l.src.clone(), l.server_page, l.sort, l.dropped))
+            }
+            _ => None,
+        };
+        if let Some((src, last, sort, dropped)) = refetch {
+            self.busy("正在加载…");
+            let mut found = 0;
+            for page in (1..=last).rev().take(5) {
+                let (got, _) = self.fetch_list(&src, page, sort)?;
+                if let Some(View::List(l)) = self.stack.last_mut() {
+                    let before = l.items.len();
+                    let seen: HashSet<String> = l.items.iter().map(|c| c.id.clone()).collect();
+                    l.items.extend(got.comics.into_iter().filter(|c| !seen.contains(&c.id)));
+                    found += l.items.len() - before;
+                }
+                if found >= dropped {
+                    break;
+                }
+            }
+            if let Some(View::List(l)) = self.stack.last_mut() {
+                l.dropped = 0;
+            }
         }
         // A server-paged list may need its next page first; or the one after, when 屏蔽分类 hid
         // a whole page (up to 5 pages a tap, so the tap always shows something new if it can).
@@ -4560,6 +4625,78 @@ mod tests {
 
     /// A local book copied over with the reader running: its cover is read again, both when the
     /// old one showed and when the old copy (half copied) had none.
+    /// 我的收藏 paged from the server, and a comic on its first page taken out of the favourites:
+    /// it leaves the list, and 下一页 still brings every other favourite once, though the
+    /// server's later pages moved up a place (the one that moved onto page 1 is not skipped).
+    /// One added back goes first again, and is not listed twice.
+    #[test]
+    fn favourites_paged_on_after_one_is_taken_out() {
+        if Fonts::for_test().is_none() {
+            return;
+        }
+        let f = pica_cli::tests::fake();
+        let dir = pica_cli::tests::dl_dir(&f, "pica-fav-out");
+        let mut a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
+        a.no_covers = true;
+        a.act(Act::Fav).unwrap();
+        let ids = |a: &App| match a.stack.last() {
+            Some(View::List(l)) => l.items.iter().map(|c| c.id.clone()).collect::<Vec<_>>(),
+            _ => panic!("not on the list"),
+        };
+        let fav = |i: usize| format!("f{i:023x}");
+        assert_eq!(ids(&a).len(), 20);
+        // Take the 3rd one out from its own screen, as a tap on 收藏 there does.
+        let mut c = match a.stack.last() {
+            Some(View::List(l)) => l.items[2].clone(),
+            _ => unreachable!(),
+        };
+        c.id = fav(3);
+        let view = |c: Comic| {
+            View::Comic(ComicView {
+                comic: c,
+                desc: String::new(),
+                eps: Vec::new(),
+                screen: 0,
+                offline: false,
+                fav: Some(true),
+                liked: None,
+                done: HashSet::new(),
+                comments: 0,
+                rev: false,
+                updated: String::new(),
+            })
+        };
+        a.stack.push(view(c.clone()));
+        a.act(Act::ToggleFav).unwrap();
+        a.act(Act::Back).unwrap();
+        assert!(!ids(&a).contains(&fav(3)), "taken out of the list");
+        let to_end = |a: &mut App| {
+            for _ in 0..50 {
+                a.render();
+                check_hits(a);
+                if !a.hits.iter().any(|(_, x)| *x == Act::Next) {
+                    return;
+                }
+                a.act(Act::Next).unwrap();
+            }
+            panic!("下一页 never ends");
+        };
+        to_end(&mut a);
+        let want: Vec<String> = (1..=45).filter(|&i| i != 3).map(fav).collect();
+        assert_eq!(ids(&a), want, "every other favourite, once, in order");
+        // Added back (from 我的收藏 opened again): first, and once.
+        a.act(Act::Back).unwrap();
+        a.act(Act::Fav).unwrap();
+        a.stack.push(view(c));
+        a.act(Act::ToggleFav).unwrap();
+        a.act(Act::Back).unwrap();
+        to_end(&mut a);
+        let mut want: Vec<String> = vec![fav(3)];
+        want.extend((1..=45).filter(|&i| i != 3).map(fav));
+        assert_eq!(ids(&a), want, "added back first, nothing twice");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Comments that fill their last page exactly: 下一页 goes through both pages, every comment
     /// shows once, and at the end there is no 下一页 and nothing more is asked for (the server
     /// has no page 3; asking for it would fail).
@@ -4904,6 +5041,7 @@ mod tests {
             confirm: None,
             sort: "",
             stamp: None,
+            dropped: 0,
         }));
         a.render();
         check_hits(&a);
@@ -5040,6 +5178,7 @@ mod tests {
             confirm: None,
             sort: "",
             stamp: None,
+            dropped: 0,
         };
         l.take_page(page(vec![]), 20, 2);
         assert_eq!((l.items.len(), l.total, l.server_page, l.server_pages), (20, 19_999_980, 2, 1_000_000));
@@ -5120,6 +5259,7 @@ mod tests {
             confirm: None,
             sort: "",
             stamp: None,
+            dropped: 0,
         }));
         a.render();
         check_hits(&a);
@@ -5508,6 +5648,7 @@ mod tests {
             confirm: None,
             sort: "",
             stamp: None,
+            dropped: 0,
         }));
         a.render();
         check_hits(&a);
