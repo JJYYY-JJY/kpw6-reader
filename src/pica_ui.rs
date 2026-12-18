@@ -3101,8 +3101,26 @@ impl App {
                     _ => None,
                 };
                 // 我的收藏 open below: out of it, or (newest added first) in it first.
+                // Out of the favourites: out of 追更 too (its count at home, and its list if
+                // open), before 追更 is looked at again. (Back in: the next look finds it.)
+                if !now {
+                    if let Some(up) = self.updates.borrow_mut().as_mut() {
+                        up.remove(&id);
+                    }
+                }
+                let rows = self.rows_per_screen();
                 for view in self.stack.iter_mut() {
                     let View::List(l) = view else { continue };
+                    // (On the last screen, and it is gone: the one before.)
+                    let clamp = |l: &mut ListView| l.screen = l.screen.min(l.items.len().saturating_sub(1) / rows);
+                    if matches!(l.src, Source::Updates) && !now {
+                        if let Some(k) = l.items.iter().position(|c| c.id == id) {
+                            l.items.remove(k);
+                            l.total = l.total.saturating_sub(1);
+                            l.confirm = None;
+                            clamp(l);
+                        }
+                    }
                     if !matches!(l.src, Source::Fav) {
                         continue;
                     }
@@ -3112,6 +3130,7 @@ impl App {
                             l.items.remove(k);
                             l.total = l.total.saturating_sub(1);
                             l.dropped += 1;
+                            clamp(l);
                         }
                         (true, None) if l.sort == "dd" => {
                             if let Some(c) = &comic {
@@ -4770,6 +4789,72 @@ mod tests {
         switch(&mut a, &c);
         let kept = offline(&a);
         assert_eq!((kept.len(), kept[0].as_str()), (20, fav(3).as_str()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A comic with new chapters taken out of the favourites is no longer counted in 追更 · N on
+    /// the home screen, nor listed in 追更 if that is open, before 追更 is looked at again.
+    #[test]
+    fn a_comic_taken_out_of_the_favourites_leaves_the_follow_count() {
+        if Fonts::for_test().is_none() {
+            return;
+        }
+        let f = pica_cli::tests::fake();
+        let dir = pica_cli::tests::dl_dir(&f, "pica-fav-updates");
+        let mut a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
+        a.no_covers = true;
+        let fav = |i: usize| format!("f{i:023x}");
+        let (mut c3, mut c4) = (comic(3), comic(4));
+        (c3.id, c4.id) = (fav(3), fav(4));
+        // Both read at 2 chapters; the favourites have 5 now (as 追更 found them).
+        a.add_recent(&Comic { eps: 2, ..c3.clone() }, 2);
+        a.add_recent(&Comic { eps: 2, ..c4.clone() }, 2);
+        *a.updates.borrow_mut() = Some([(fav(3), 5), (fav(4), 5)].into_iter().collect());
+        assert_eq!(a.news(), 2);
+        // 追更 open on its last screen, where only this comic is.
+        let rows = a.rows_per_screen();
+        let mut listed = vec![Comic { eps: 5, ..c4.clone() }];
+        listed.extend((10..9 + rows).map(comic));
+        listed.push(Comic { eps: 5, ..c3.clone() });
+        let left: Vec<String> = listed[..rows].iter().map(|c| c.id.clone()).collect();
+        a.stack.push(View::List(ListView {
+            title: "追更".into(),
+            src: Source::Updates,
+            total: listed.len(),
+            items: listed,
+            server_page: 1,
+            server_pages: 1,
+            screen: 1,
+            local: vec![],
+            right: String::new(),
+            confirm: None,
+            sort: "",
+            stamp: None,
+            dropped: 0,
+        }));
+        a.stack.push(View::Comic(ComicView {
+            comic: c3,
+            desc: String::new(),
+            eps: Vec::new(),
+            screen: 0,
+            offline: false,
+            fav: Some(true),
+            liked: None,
+            done: HashSet::new(),
+            comments: 0,
+            rev: false,
+            updated: String::new(),
+        }));
+        a.act(Act::ToggleFav).unwrap();
+        a.act(Act::Back).unwrap();
+        match a.stack.last() {
+            Some(View::List(l)) => {
+                assert_eq!(l.items.iter().map(|c| c.id.clone()).collect::<Vec<_>>(), left);
+                assert_eq!((l.total, l.screen), (rows, 0), "back to the screen left");
+            }
+            _ => panic!("not on 追更"),
+        }
+        assert_eq!(a.news(), 1, "追更 · N counts only the favourite left");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
