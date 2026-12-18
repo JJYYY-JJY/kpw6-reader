@@ -49,7 +49,7 @@ const EPS_ROW: usize = 116;
 #[derive(Clone, Debug, PartialEq)]
 enum Act {
     Back,
-    /// A list shown from its offline copy: try the server again.
+    /// A list or a comic's details shown from what is saved offline: try the server again.
     Reload,
     Quit,
     Fav,
@@ -1961,13 +1961,9 @@ impl App {
             "评论".to_string()
         };
         self.header("详情", Some("返回"), &right);
-        // Comments (online): a chip on the right of the header.
-        if !v.offline {
-            let rw = self.fonts.width(T_META, &right).min(w / 3);
-            let r = Rect::new(w - PAD - rw - 20, 28, rw + 40, HEAD - 56);
-            ui::frame(&mut self.canvas, r, 2, GRAY);
-            self.hits.push((Rect::new(r.x, 0, w - r.x, HEAD - 4), Act::Comments));
-        }
+        // Comments (online) or, from what is saved, a try at the server again: a chip on the
+        // right of the header.
+        self.header_chip(&right, if v.offline { Act::Reload } else { Act::Comments });
         let cr = Rect::new(PAD, HEAD + 30, BIG_COVER.0, BIG_COVER.1);
         self.cover(&c.id, &c.thumb, cr);
         let tx = cr.x + cr.w + 36;
@@ -3326,6 +3322,21 @@ impl App {
             }
             // The list asked of the server again in place of its offline copy (which stays,
             // with no error, if the server is still out of reach).
+            Act::Reload if matches!(self.stack.last(), Some(View::Comic(v)) if v.offline) => {
+                let Some(View::Comic(old)) = self.stack.pop() else { unreachable!() };
+                let id = old.comic.id.clone();
+                match self.open_comic(&id) {
+                    Ok(()) => {
+                        let fresh = matches!(self.stack.last(), Some(View::Comic(v)) if !v.offline);
+                        outln!("reload {id}: {}", if fresh { "online" } else { "still offline" });
+                        Ok(Flow::Redraw(true))
+                    }
+                    Err(e) => {
+                        self.stack.push(View::Comic(old));
+                        Err(e)
+                    }
+                }
+            }
             Act::Reload => {
                 let Some(View::List(l)) = self.stack.last() else { return Ok(Flow::Redraw(false)) };
                 let (title, src) = (l.title.clone(), l.src.clone());
@@ -5063,6 +5074,54 @@ mod tests {
         a.render();
         check_hits(&a);
         assert!(!a.hits.iter().any(|(_, x)| *x == Act::Reload));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A comic's details opened with no network (from what is saved) can be had again in place
+    /// once the network is back: its 离线 mark is a button, and with the server still out of
+    /// reach the saved details stay.
+    #[test]
+    fn an_offline_comic_is_loaded_again_in_place() {
+        if Fonts::for_test().is_none() {
+            return;
+        }
+        use std::sync::atomic::Ordering;
+        let f = pica_cli::tests::fake();
+        let dir = pica_cli::tests::dl_dir(&f, "pica-comic-reload");
+        let mut a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
+        a.no_covers = true;
+        let id = "aaaaaaaaaaaaaaaaaaaaaaaa";
+        let top = |a: &App| match a.stack.last() {
+            Some(View::Comic(v)) => (v.offline, v.eps.len(), a.stack.len()),
+            _ => panic!("no comic on top"),
+        };
+        // Seen online once: details and chapters saved.
+        a.open_comic(id).unwrap();
+        let (offline, eps, _) = top(&a);
+        assert!(!offline && eps == 2);
+        a.stack.truncate(1);
+        // Opened with the server out of reach: what is saved, marked, with a button to try again.
+        f.down.store(true, Ordering::SeqCst);
+        a.open_comic(id).unwrap();
+        let (offline, eps, depth) = top(&a);
+        assert!(offline && eps == 2);
+        a.render();
+        check_hits(&a);
+        assert!(a.hits.iter().any(|(_, x)| *x == Act::Reload));
+        assert!(!a.hits.iter().any(|(_, x)| *x == Act::ToggleFav));
+        // Tried again, still out of reach: the saved details stay, nothing more on the stack.
+        a.act(Act::Reload).unwrap();
+        let (offline, _, d) = top(&a);
+        assert!(offline && d == depth);
+        // The network back: the details as the server has them now, in their place.
+        f.down.store(false, Ordering::SeqCst);
+        a.act(Act::Reload).unwrap();
+        let (offline, eps, d) = top(&a);
+        assert!(!offline && eps == 2 && d == depth);
+        a.render();
+        check_hits(&a);
+        assert!(!a.hits.iter().any(|(_, x)| *x == Act::Reload));
+        assert!(a.hits.iter().any(|(_, x)| *x == Act::ToggleFav));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
