@@ -191,6 +191,11 @@ impl Fonts {
     }
 
     fn glyph(&self, c: char, size: f32) -> Rc<Glyph> {
+        // A control character (the \r of a \r\n line end in a server's text, a stray \0 or
+        // escape) has no glyph: the font would draw its "missing" box in its place.
+        if c.is_control() {
+            return Rc::new(Glyph { left: 0, top: 0, w: 0, h: 0, cov: Vec::new(), advance: 0.0 });
+        }
         let (fi, id) = self.face_for(c);
         let key = (fi, id.0, size.to_bits());
         if let Some(g) = self.cache.borrow().get(&key) {
@@ -356,6 +361,24 @@ pub fn write_png(g: &Gray, path: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn control_characters_draw_nothing() {
+        let Some(f) = Fonts::for_test() else { return };
+        let shown = |s: &str| {
+            let mut g = Gray::new(400, 80, WHITE);
+            let w = f.draw(&mut g, 10, 10, 40.0, BLACK, s, Rect::new(0, 0, 400, 80));
+            (w, g.px)
+        };
+        // A line ending in \r\n (split at \n), a stray NUL, bell or escape: as if not there.
+        for s in ["漫画\r", "漫\u{0}画", "漫画\u{7}", "\u{1b}漫画"] {
+            assert!(shown(s) == shown("漫画"), "{s:?} drew more than its letters");
+            assert_eq!(f.width(40.0, s), f.width(40.0, "漫画"), "{s:?}");
+        }
+        // Wrapped as a paragraph, \r\n breaks like \n with nothing left on the lines.
+        let lines = f.wrap(40.0, "第一行\r\n第二行", 1000, 3);
+        assert!(lines.iter().all(|l| shown(l) == shown(&l.replace('\r', ""))), "{lines:?}");
+    }
 
     #[test]
     fn rects() {
