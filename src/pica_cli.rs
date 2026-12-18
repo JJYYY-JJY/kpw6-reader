@@ -1892,6 +1892,29 @@ pub(crate) mod tests {
                             j(
                                 serde_json::json!({ "code": 200, "message": "success", "data": { "comics": { "docs": [doc], "total": 1, "limit": 20, "page": 1, "pages": 1 } } }),
                             )
+                        } else if let Some(id) =
+                            ["8".repeat(24), "9".repeat(24)].into_iter().find(|id| path == format!("comics/{id}"))
+                        {
+                            // A crowded details page: 40 tags, categories, a long author and
+                            // uploader; "9…" also has a title of three lines and more.
+                            let title = if id.starts_with('9') {
+                                "很长的标题".repeat(12)
+                            } else {
+                                "短标题".to_string()
+                            };
+                            let tags: Vec<String> = (0..40).map(|i| format!("标签{i}号")).collect();
+                            j(serde_json::json!({ "code": 200, "message": "success", "data": { "comic": {
+                                "_id": id, "title": title, "author": "作者的名字非常非常长".repeat(6), "epsCount": 1,
+                                "pagesCount": 123, "likesCount": 4567, "finished": true,
+                                "categories": ["长篇", "全彩", "生肉", "短篇", "同人"], "tags": tags,
+                                "description": "简介。".repeat(80), "updated_at": "2026-12-01T09:30:00.000Z",
+                                "_creator": { "_id": "c".repeat(24), "name": "上传的人名字也很长".repeat(6) } } } }))
+                        } else if path.starts_with(&format!("comics/{}/eps", "8".repeat(24)))
+                            || path.starts_with(&format!("comics/{}/eps", "9".repeat(24)))
+                        {
+                            j(
+                                serde_json::json!({ "code": 200, "message": "success", "data": { "eps": { "docs": [{ "title": "第1话", "order": 1 }], "total": 1, "limit": 40, "page": 1, "pages": 1 } } }),
+                            )
                         } else if path == "comics/random" {
                             let k = batches.fetch_add(1, Ordering::SeqCst);
                             let docs: Vec<serde_json::Value> = (0..20usize)
