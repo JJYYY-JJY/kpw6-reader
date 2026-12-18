@@ -202,7 +202,9 @@ impl ListView {
         // A comic the list holds already (the server's pages moved down a place, when one was
         // added to the favourites) is not listed twice.
         let seen: HashSet<String> = self.items.iter().map(|c| c.id.clone()).collect();
+        let (n, before) = (got.comics.len(), self.items.len());
         self.items.extend(got.comics.into_iter().filter(|c| !seen.contains(&c.id)));
+        self.total = self.total.saturating_sub(n - (self.items.len() - before)).max(self.items.len());
         self.server_pages = got.pages.max(page);
     }
 }
@@ -2405,7 +2407,12 @@ impl App {
         if hidden > 0 {
             outln!("hidden {hidden} of {before} comics");
         }
-        Ok((l, hidden))
+        // A comic the server lists twice in one reply (it does, now and then) is listed once;
+        // one again on a later page is left out by `take_page`. Counted like a hidden one.
+        let mut seen = HashSet::new();
+        l.comics.retain(|c| seen.insert(c.id.clone()));
+        let twice = before - hidden - l.comics.len();
+        Ok((l, hidden + twice))
     }
 
     fn fetch_server(&self, src: &Source, page: u64, sort: &str) -> Result<Listing, String> {
@@ -2523,7 +2530,12 @@ impl App {
         }
         let sort = Self::sorts(&src).first().map_or("", |s| s.0);
         let saved = self.saved_list_path(&src);
-        let (l, right) = match (self.fetch_list(&src, 1, sort).map(|g| g.0), saved) {
+        // What was left out of the first page (屏蔽分类, a comic listed twice) is not counted.
+        let first = self.fetch_list(&src, 1, sort).map(|(mut l, hidden)| {
+            l.total = l.total.saturating_sub(hidden as u64);
+            l
+        });
+        let (l, right) = match (first, saved) {
             (Ok(l), Some(path)) => {
                 let text: String = l.comics.iter().map(comic_tsv).collect();
                 if let Err(e) = std::fs::create_dir_all(path.parent().unwrap())
@@ -5114,6 +5126,29 @@ mod tests {
     /// A comic's details opened with no network (from what is saved) can be had again in place
     /// once the network is back: its 离线 mark is a button, and with the server still out of
     /// reach the saved details stay.
+    #[test]
+    fn a_comic_the_server_lists_twice_is_listed_once() {
+        if Fonts::for_test().is_none() {
+            return;
+        }
+        let f = pica_cli::tests::fake();
+        let dir = pica_cli::tests::dl_dir(&f, "pica-dup-pages");
+        let mut a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
+        a.no_covers = true;
+        // The fake search lists one comic twice on page 1, and page 1's last again on page 2.
+        a.open_list("搜索", Source::Search("x".into())).unwrap();
+        for _ in 0..10 {
+            a.act(Act::Next).unwrap();
+        }
+        let Some(View::List(l)) = a.stack.last() else { panic!("no list") };
+        assert_eq!(l.server_page, 2, "page 2 not loaded");
+        let ids: HashSet<&str> = l.items.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!((l.items.len(), ids.len()), (38, 38), "a comic listed twice");
+        assert_eq!(l.total, 38, "counted twice");
+        a.render();
+        check_hits(&a);
+    }
+
     #[test]
     fn text_cut_between_paragraphs_ends_in_an_ellipsis() {
         if Fonts::for_test().is_none() {
