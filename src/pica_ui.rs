@@ -1567,8 +1567,10 @@ impl App {
         }
     }
 
+    /// The words searched, newest first, each once (a file edited by hand may list one twice).
     fn search_history(&self) -> Vec<String> {
-        word_lines(&self.dir.join("search.txt"))
+        let mut seen = HashSet::new();
+        word_lines(&self.dir.join("search.txt")).into_iter().filter(|w| seen.insert(w.clone())).collect()
     }
 
     /// Search for `kw` (remembered first, newest on top, 12 kept).
@@ -4959,6 +4961,35 @@ mod tests {
         switch(&mut a, &c3);
         a.got_updates(&found);
         assert_eq!(a.news(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The search history: a word searched again goes back on top, once; 12 are kept, the
+    /// oldest going first; a word listed twice (a file edited by hand) is kept once.
+    #[test]
+    fn the_search_history_keeps_each_word_once_and_the_newest_12() {
+        if Fonts::for_test().is_none() {
+            return;
+        }
+        let f = pica_cli::tests::fake();
+        let dir = pica_cli::tests::dl_dir(&f, "pica-search-history");
+        let mut a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
+        a.no_covers = true;
+        // (The fake server has no search: only the history matters here.)
+        let search = |a: &mut App, kw: &str| {
+            let _ = a.search(kw);
+            a.stack.truncate(1);
+        };
+        for i in 1..=13 {
+            search(&mut a, &format!("w{i}"));
+        }
+        let want = |ws: &[usize]| ws.iter().map(|i| format!("w{i}")).collect::<Vec<_>>();
+        assert_eq!(a.search_history(), want(&[13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2]), "the newest 12");
+        search(&mut a, " w5 ");
+        assert_eq!(a.search_history(), want(&[5, 13, 12, 11, 10, 9, 8, 7, 6, 4, 3, 2]), "on top, once");
+        std::fs::write(dir.join("search.txt"), "a\nb\na\nc\nb\n").unwrap();
+        search(&mut a, "d");
+        assert_eq!(a.search_history(), ["d", "a", "b", "c"], "each once");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
