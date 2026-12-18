@@ -2021,12 +2021,10 @@ impl App {
         }
         y += desc_h + 20;
         let last = pica_cli::last_ep(&self.dir, &c.id);
-        let (label, order) = match last.and_then(|o| v.eps.iter().find(|e| e.order == o)) {
-            Some(e) => (format!("继续阅读 · {}", ep_label(e)), e.order),
-            None => match v.eps.first() {
-                Some(e) => (format!("开始阅读 · {}", ep_label(e)), e.order),
-                None => ("没有章节".to_string(), 0),
-            },
+        let (label, order) = match resume_ep(&v.eps, last) {
+            Some((e, true)) => (format!("继续阅读 · {}", ep_label(e)), e.order),
+            Some((e, false)) => (format!("开始阅读 · {}", ep_label(e)), e.order),
+            None => ("没有章节".to_string(), 0),
         };
         let (fw, dw) = (180, 280);
         let rw = w - 2 * PAD - 2 * fw - dw - 60;
@@ -3079,8 +3077,14 @@ impl App {
                 }
                 let c = self.recent().into_iter().next().ok_or("还没有读过漫画")?;
                 self.open_comic(&c.id)?;
-                let order = pica_cli::last_ep(&self.dir, &c.id).unwrap_or(1);
-                self.read(order)
+                // As the comic screen's button: a chapter since taken down is not asked for.
+                let order = match self.stack.last() {
+                    Some(View::Comic(v)) => {
+                        resume_ep(&v.eps, pica_cli::last_ep(&self.dir, &c.id)).map(|(e, _)| e.order)
+                    }
+                    _ => None,
+                };
+                self.read(order.ok_or("没有章节")?)
             }
             Act::Prev | Act::Next => {
                 let fwd = a == Act::Next;
@@ -4243,6 +4247,19 @@ fn comics_from_tsv(text: &str) -> Vec<Comic> {
         .collect()
 }
 
+/// The chapter to go on with: the one last read while it is still listed, else the last one
+/// listed before it (a chapter taken down moves the later ones up, so the one read last may now
+/// have a smaller number or none), else the first; with whether it goes on (继续阅读) or starts
+/// (开始阅读).
+fn resume_ep(eps: &[Ep], last: Option<u64>) -> Option<(&Ep, bool)> {
+    let Some(last) = last else { return eps.first().map(|e| (e, false)) };
+    eps.iter()
+        .find(|e| e.order == last)
+        .or_else(|| eps.iter().filter(|e| e.order < last).max_by_key(|e| e.order))
+        .map(|e| (e, true))
+        .or_else(|| eps.first().map(|e| (e, false)))
+}
+
 fn ep_label(e: &Ep) -> String {
     let t = e.title.trim();
     if t.is_empty() {
@@ -5080,6 +5097,35 @@ mod tests {
     /// A comic's details opened with no network (from what is saved) can be had again in place
     /// once the network is back: its 离线 mark is a button, and with the server still out of
     /// reach the saved details stay.
+    #[test]
+    fn going_on_with_a_comic_whose_last_chapter_was_taken_down() {
+        let eps: Vec<Ep> = [1, 2, 3].iter().map(|&o| Ep { order: o, title: String::new() }).collect();
+        let at = |last| resume_ep(&eps, last).map(|(e, on)| (e.order, on));
+        assert_eq!(at(None), Some((1, false)));
+        assert_eq!(at(Some(2)), Some((2, true)));
+        // Read up to chapter 5 of 5; two were taken down since: the last one there now.
+        assert_eq!(at(Some(5)), Some((3, true)));
+        // Only later chapters listed (numbering starts higher): the first.
+        let later: Vec<Ep> = [4, 5].iter().map(|&o| Ep { order: o, title: String::new() }).collect();
+        assert_eq!(resume_ep(&later, Some(2)).map(|(e, on)| (e.order, on)), Some((4, false)));
+        assert!(resume_ep(&[], Some(2)).is_none());
+        // On the comic screen: the button goes on with the last chapter there, not back to the first.
+        if Fonts::for_test().is_none() {
+            return;
+        }
+        let f = pica_cli::tests::fake();
+        let dir = pica_cli::tests::dl_dir(&f, "pica-resume-gone");
+        let mut a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
+        a.no_covers = true;
+        let id = "aaaaaaaaaaaaaaaaaaaaaaaa";
+        pica_cli::last_ep_store(&dir, id).save(5, 0, "").unwrap();
+        a.open_comic(id).unwrap();
+        a.render();
+        // The big button is the first chapter to tap (the chapter list comes under it).
+        let first = a.hits.iter().find_map(|(_, x)| if let Act::Read(o) = x { Some(*o) } else { None });
+        assert_eq!(first, Some(2));
+    }
+
     #[test]
     fn an_offline_comic_is_loaded_again_in_place() {
         if Fonts::for_test().is_none() {
