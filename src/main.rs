@@ -370,11 +370,29 @@ fn is_strip(r: pipeline::Rect, w: usize, h: usize, o: &Opts) -> bool {
 const STRIP_CHUNK: usize = 8;
 
 /// Screens of one file as made: all of them, or for a long strip of more than `STRIP_CHUNK`
-/// screens a run of its chunks, screens `first..first + screens.len()` of `total`.
-struct Made {
+/// screens a run of its chunks, screens `first..first + screens.len()` of `total`. The reader
+/// keeps them packed (`Packed`, 4 bits a pixel).
+struct Made<S = Gray> {
     first: usize,
     total: usize,
-    screens: Vec<Gray>,
+    screens: Vec<S>,
+}
+
+/// What a kept screen costs in memory.
+trait Bytes {
+    fn bytes(&self) -> usize;
+}
+
+impl Bytes for Gray {
+    fn bytes(&self) -> usize {
+        self.px.len()
+    }
+}
+
+impl Bytes for pipeline::Packed {
+    fn bytes(&self) -> usize {
+        self.px.len()
+    }
 }
 
 impl Made {
@@ -382,8 +400,16 @@ impl Made {
         Made { first: 0, total: screens.len(), screens }
     }
 
+    /// Packed for keeping (half the memory).
+    fn pack(self) -> Made<pipeline::Packed> {
+        let screens = self.screens.iter().map(pipeline::Packed::new).collect();
+        Made { first: self.first, total: self.total, screens }
+    }
+}
+
+impl<S: Bytes> Made<S> {
     /// Screen `k` of the file (`usize::MAX` and past the end mean the last), if held.
-    fn get(&self, k: usize) -> Option<&Gray> {
+    fn get(&self, k: usize) -> Option<&S> {
         self.screens.get(self.at(k).checked_sub(self.first)?)
     }
 
@@ -393,19 +419,19 @@ impl Made {
     }
 
     fn bytes(&self) -> usize {
-        self.screens.iter().map(|g| g.px.len()).sum()
+        self.screens.iter().map(Bytes::bytes).sum()
     }
 
     /// Take in `more`, another run of the same file's screens: joined with these where the two
     /// touch or overlap (else it replaces them), keeping at most two chunks' worth, the screens
     /// nearest screen `near`.
-    fn merge(&mut self, more: Made, near: usize) {
+    fn merge(&mut self, more: Made<S>, near: usize) {
         let (end, more_end) = (self.first + self.screens.len(), more.first + more.screens.len());
         if more.total != self.total || more.first > end || more_end < self.first {
             *self = more;
         } else {
             let first = self.first.min(more.first);
-            let mut slots: Vec<Option<Gray>> = (first..end.max(more_end)).map(|_| None).collect();
+            let mut slots: Vec<Option<S>> = (first..end.max(more_end)).map(|_| None).collect();
             for (k, g) in self.screens.drain(..).enumerate() {
                 slots[self.first + k - first] = Some(g);
             }
@@ -958,9 +984,9 @@ fn install_redraw_handler() {
 }
 
 /// File, the screen it was asked for (see `prepare_from`), and the work.
-type Job = (usize, usize, JoinHandle<Result<Made, String>>);
+type Job = (usize, usize, JoinHandle<Result<Made<pipeline::Packed>, String>>);
 
-fn join(j: Job) -> Result<Made, String> {
+fn join(j: Job) -> Result<Made<pipeline::Packed>, String> {
     j.2.join().unwrap_or_else(|_| Err("worker panicked".into()))
 }
 
@@ -1031,7 +1057,7 @@ fn target_after(r: &Reader, cur: Pos, failed: Option<Failed>, fwd: bool) -> Opti
 /// reads, `tick` keeps both neighbours decoding in the background (direction of travel first),
 /// so a page turn either way is normally a cache hit. Jobs are never waited for unless they
 /// produce the wanted file.
-/// Most bytes of prepared pages the reader keeps (about 30 screens).
+/// Most bytes of prepared pages the reader keeps (about 60 screens, packed at 4 bits a pixel).
 const CACHE_BYTES: usize = 64 << 20;
 
 /// How long a page made from a cut-short online copy waits before it is downloaded again when
@@ -1043,7 +1069,9 @@ struct Reader<'a> {
     w: usize,
     h: usize,
     wfm: u8,
-    cache: HashMap<usize, Made>,
+    cache: HashMap<usize, Made<pipeline::Packed>>,
+    /// The screen being shown, unpacked (its memory is used again for the next one).
+    shown: Gray,
     /// The screen shown last within its file (where a long strip's chunks are kept around).
     screen: usize,
     jobs: Vec<Job>,
@@ -1083,12 +1111,13 @@ impl<'a> Reader<'a> {
             partial: HashMap::new(),
             retry: PARTIAL_RETRY,
             screen: 0,
+            shown: Gray { w: 0, h: 0, px: Vec::new() },
         }
     }
 
     /// File `i` made (or a chunk of it) and kept: remembered when it came from a cut-short online
     /// copy. A chunk joins those of the file already kept, as near screen `near` as two chunks go.
-    fn keep(&mut self, i: usize, g: Made, near: usize) {
+    fn keep(&mut self, i: usize, g: Made<pipeline::Packed>, near: usize) {
         match self.o.pages.get(i) {
             Some(book::Page::Remote(r)) if !book::cached_whole(&r.cache) => {
                 self.partial.insert(i, Instant::now());
@@ -1182,7 +1211,8 @@ impl<'a> Reader<'a> {
                 return true;
             }
             let (f, o, w, h) = (self.o.pages[p].clone(), self.o.clone(), self.w, self.h);
-            let job = std::thread::spawn(move || prepare_from(&f, w, h, &o, &mut Timings::default(), screen));
+            let job =
+                std::thread::spawn(move || prepare_from(&f, w, h, &o, &mut Timings::default(), screen).map(Made::pack));
             self.jobs.push((p, screen, job));
         }
         !self.jobs.is_empty()
@@ -1194,7 +1224,7 @@ impl<'a> Reader<'a> {
             return Err(format!("没有第 {} 页（共 {} 页）", i + 1, self.o.pages.len()));
         }
         self.reap(i);
-        let make = |r: &Self| prepare_from(&r.o.pages[i], r.w, r.h, r.o, &mut Timings::default(), k);
+        let make = |r: &Self| prepare_from(&r.o.pages[i], r.w, r.h, r.o, &mut Timings::default(), k).map(Made::pack);
         if self.refresh_due(i) {
             // Made from a cut-short copy with Wi-Fi off: downloaded whole now if it can be,
             // else shown as it was.
@@ -1225,7 +1255,7 @@ impl<'a> Reader<'a> {
         }
         if let Some((key, g)) = self.warm.take() {
             if self.o.pages[i].key() == key {
-                self.keep(i, Made::all(g), k);
+                self.keep(i, Made::all(g).pack(), k);
                 return Ok("warm");
             }
         }
@@ -1262,8 +1292,11 @@ impl<'a> Reader<'a> {
             return Err(format!("第 {} 页没有内容", p.0 + 1));
         }
         let p = (p.0, pages.at(p.1));
-        let g = pages.get(p.1).ok_or("screen not made")?;
-        let dark = pipeline::dark_permille(g);
+        let packed = pages.get(p.1).ok_or("screen not made")?;
+        let tu = Instant::now();
+        packed.unpack_into(&mut self.shown);
+        let unpack_ms = tu.elapsed().as_secs_f64() * 1000.0;
+        let (g, dark) = (&self.shown, packed.dark);
         // Flash every N pages, or when leaving a heavy-black page for a much lighter one (ghosting).
         let flash = force_flash
             || self.since_flash.saturating_add(1) >= o.flash_every
@@ -1273,7 +1306,7 @@ impl<'a> Reader<'a> {
         self.since_flash = if flash { 0 } else { self.since_flash.saturating_add(1) };
         self.prev_dark = dark;
         let part = if pages.total > 1 { format!(".{}", p.1 + 1) } else { String::new() };
-        outln!("page {}{part}/{} [{hit}] ready={ready_ms:.1}ms refresh={refresh_ms:.1}ms flash={flash} dark={dark}‰ total={:.1}ms rss={}KB",
+        outln!("page {}{part}/{} [{hit}] ready={ready_ms:.1}ms unpack={unpack_ms:.1}ms refresh={refresh_ms:.1}ms flash={flash} dark={dark}‰ total={:.1}ms rss={}KB",
             p.0 + 1, o.pages.len(), t0.elapsed().as_secs_f64() * 1000.0, rss_kb());
         self.heading = fwd;
         self.screen = p.1;
@@ -1978,7 +2011,7 @@ mod tests {
         let d = &mut NullScreen(Duration::ZERO);
         // Offline: the cut-short copy is what there is, and it shows.
         assert_eq!(r.show(d, (0, 0), true, false).unwrap(), (0, 0));
-        assert!(r.cache[&0].screens[0].px != whole[0].px, "the cut-short copy decoded whole");
+        assert!(r.cache[&0].screens[0].unpack().px != whole[0].px, "the cut-short copy decoded whole");
         // Turned back to at once, still offline: shown as it was, with no download tried.
         let tries = net.2.load(Ordering::SeqCst);
         assert_eq!(r.show(d, (1, 0), true, false).unwrap(), (1, 0));
@@ -1997,7 +2030,7 @@ mod tests {
         }
         assert_eq!(r.show(d, (0, 0), false, false).unwrap(), (0, 0));
         assert!(book::cached_whole(&cut), "not downloaded again");
-        assert!(r.cache[&0].screens[0].px == whole[0].px, "shown as it was, cut short");
+        assert!(r.cache[&0].screens[0].unpack().px == whole[0].px, "shown as it was, cut short");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2087,7 +2120,7 @@ mod tests {
         let fresh = prepare(&new.pages[0], w, h, &new, &mut Timings::default()).unwrap();
         let stale = prepare(&old.pages[0], w, h, &old, &mut Timings::default()).unwrap();
         assert!(stale[0].px != fresh[0].px, "the settings change nothing on this page");
-        assert!(r.cache[&0].screens[0].px == fresh[0].px, "shown with the old settings");
+        assert!(r.cache[&0].screens[0].unpack().px == fresh[0].px, "shown with the old settings");
         // Finished after its generation ended (a slow decode): not kept for anyone.
         let gen = warm_reset();
         warm_reset();
@@ -2305,14 +2338,22 @@ mod tests {
         assert_eq!((first.first, first.total, first.screens.len()), (0, n, STRIP_CHUNK));
         let last = prepare_from(&o.pages[0], w, h, &o, &mut Timings::default(), usize::MAX).unwrap();
         assert_eq!((last.first, last.first + last.screens.len()), ((n - 1) / STRIP_CHUNK * STRIP_CHUNK, n));
-        let d = &mut NullScreen(Duration::ZERO);
+        // What the screen is given to show.
+        struct Seen(Vec<u8>);
+        impl Screen for Seen {
+            fn present(&mut self, g: &Gray, _: u8, _: bool, _: bool) -> Result<f64, String> {
+                self.0.clone_from(&g.px);
+                Ok(0.0)
+            }
+        }
+        let d = &mut Seen(Vec::new());
         for fwd in [true, false] {
             let mut r = Reader::new(&o, w, h);
             let mut p = (0, if fwd { 0 } else { usize::MAX });
             let mut seen = Vec::new();
             loop {
                 p = r.show(d, p, fwd, false).unwrap();
-                assert!(r.cache[&0].get(p.1).unwrap().px == all[p.1].px, "screen {}", p.1);
+                assert!(d.0 == all[p.1].px, "screen {}", p.1);
                 assert!(r.cache[&0].screens.len() <= 2 * STRIP_CHUNK, "{} screens held", r.cache[&0].screens.len());
                 seen.push(p.1);
                 // Reading time: the next chunk is made ahead.
