@@ -597,6 +597,37 @@ fn push_rect(d: &mut Display, canvas: &Gray, r: Rect, wfm: &str, flash: bool) ->
 
 /// Covers: downloaded once into cache/covers (3 at a time, in the background), decoded, kept
 /// small in memory for the screens that show them.
+/// Covers decoding at once: each decode of a large cover peaks at ~27 MB on the PW6.
+const COVER_DECODES: usize = 2;
+static COVERS_DECODING: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
+static COVER_DECODED: std::sync::Condvar = std::sync::Condvar::new();
+/// The most covers ever decoding at once (tests check the limit).
+#[cfg(test)]
+static COVERS_DECODING_PEAK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A turn to decode a cover (one of COVER_DECODES), held until dropped.
+struct DecodeTurn;
+
+impl DecodeTurn {
+    fn take() -> DecodeTurn {
+        let mut n = COVERS_DECODING.lock().unwrap_or_else(|e| e.into_inner());
+        while *n >= COVER_DECODES {
+            n = COVER_DECODED.wait(n).unwrap_or_else(|e| e.into_inner());
+        }
+        *n += 1;
+        #[cfg(test)]
+        COVERS_DECODING_PEAK.fetch_max(*n, Ordering::SeqCst);
+        DecodeTurn
+    }
+}
+
+impl Drop for DecodeTurn {
+    fn drop(&mut self) {
+        *COVERS_DECODING.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+        COVER_DECODED.notify_one();
+    }
+}
+
 struct Covers {
     dir: PathBuf,
     fetch: Arc<dyn Fetch>,
@@ -611,7 +642,10 @@ struct Covers {
     /// A local book's cover: its file's modified time and size when the cover was read. A book
     /// copied over (a new version, or a half-copied one copied whole) has its cover read again.
     stamps: HashMap<String, Option<(std::time::SystemTime, u64)>>,
-    running: usize,
+    /// Downloads of the screen shown, and of screens left since they started (they finish on
+    /// their own; a cover that arrives is kept all the same).
+    running: HashSet<String>,
+    stale: HashSet<String>,
     tx: mpsc::Sender<(String, Option<Gray>)>,
     rx: mpsc::Receiver<(String, Option<Gray>)>,
 }
@@ -620,8 +654,12 @@ impl Covers {
     const KEEP: usize = 60;
     /// A cover that failed (Wi-Fi off, the server busy) is asked for again after this long.
     const RETRY: Duration = Duration::from_secs(60);
-    /// Each decode of a large cover peaks at ~27 MB on the PW6.
-    const THREADS: usize = 2;
+    /// Covers of the screen shown downloading at once (decoding is limited apart, to
+    /// COVER_DECODES: a download holds only its bytes).
+    const THREADS: usize = 4;
+    /// Downloads at once in all, those of screens left included: on a slow network they can
+    /// take until a timeout, and the screen shown does not wait for them while there is room.
+    const MAX_THREADS: usize = 8;
 
     fn new(dir: PathBuf, fetch: Arc<dyn Fetch>) -> Self {
         let (tx, rx) = mpsc::channel();
@@ -635,7 +673,8 @@ impl Covers {
             failed: HashMap::new(),
             retry: Self::RETRY,
             stamps: HashMap::new(),
-            running: 0,
+            running: HashSet::new(),
+            stale: HashSet::new(),
             tx,
             rx,
         }
@@ -680,15 +719,16 @@ impl Covers {
     }
 
     fn pump(&mut self) {
-        while self.running < Self::THREADS {
+        while self.running.len() < Self::THREADS && self.running.len() + self.stale.len() < Self::MAX_THREADS {
             let Some((id, url)) = self.queue.pop_front() else { break };
-            self.running += 1;
+            self.running.insert(id.clone());
             // A local book's cover is its first page (read where it is; not copied to the cache).
             let local = url.strip_prefix("local:").map(|p| p.to_string());
             let r = Remote { name: format!("cover {id}"), url, cache: self.dir.join(&id), fetch: self.fetch.clone() };
             let tx = self.tx.clone();
             std::thread::spawn(move || {
                 let decode = |b: Vec<u8>| {
+                    let _turn = DecodeTurn::take();
                     decode_gray_with(&b, WebpDecoder::Libwebp, true).map(|g| {
                         let (w, h) = pipeline::fit(g.w, g.h, 400, 540);
                         if w < g.w {
@@ -745,7 +785,9 @@ impl Covers {
     fn poll(&mut self) -> Vec<String> {
         let mut got = Vec::new();
         while let Ok((id, g)) = self.rx.try_recv() {
-            self.running -= 1;
+            if !self.running.remove(&id) {
+                self.stale.remove(&id);
+            }
             self.pending.remove(&id);
             match g {
                 Some(g) => {
@@ -767,16 +809,18 @@ impl Covers {
         got
     }
 
-    /// Forget queued (not yet started) downloads: the screen they were for is gone.
+    /// Forget queued (not yet started) downloads: the screen they were for is gone. Those
+    /// under way go on, but no longer keep the next screen's covers waiting.
     fn drop_queue(&mut self) {
         for (id, _) in self.queue.drain(..) {
             self.pending.remove(&id);
         }
+        self.stale.extend(self.running.drain());
     }
 
     /// Covers still loading or waiting to (the screen draws them as they come).
     fn busy(&self) -> bool {
-        self.running > 0 || !self.queue.is_empty()
+        !self.running.is_empty() || !self.stale.is_empty() || !self.queue.is_empty()
     }
 }
 
@@ -5718,21 +5762,31 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let net = Arc::new(Gate(std::sync::Mutex::new(Vec::new()), AtomicBool::new(false)));
         let mut c = Covers::new(dir.join("covers"), net.clone());
-        let ids: Vec<String> = (0..8).map(|i| format!("{i:024x}")).collect();
+        let n = Covers::THREADS;
+        let ids: Vec<String> = (0..n + 4).map(|i| format!("{i:024x}")).collect();
         let url = |id: &str| format!("http://x/{id}.jpg");
-        // A screen of 6 covers: 2 downloading, 4 waiting.
-        for id in &ids[..6] {
+        let asked = |net: &Gate| {
+            let mut a = net.0.lock().unwrap().clone();
+            a.sort();
+            a
+        };
+        // A screen of n + 2 covers: n downloading (slowly: the network hangs), 2 waiting.
+        for id in &ids[..n + 2] {
             c.want(id, &url(id));
         }
-        assert_eq!((c.running, c.queue.len()), (Covers::THREADS, 6 - Covers::THREADS));
-        // Turned to the next screen before they came (a redraw drops the waiting ones), which
-        // wants 2 others: those wait for a free thread, the 4 left behind are never fetched.
+        assert_eq!((c.running.len(), c.queue.len()), (n, 2));
+        // Turned to the next screen (a redraw drops the 2 waiting): its 2 covers start at once,
+        // not after the slow downloads of the screen left.
         c.drop_queue();
-        for id in &ids[6..] {
+        for id in &ids[n + 2..] {
             c.want(id, &url(id));
+        }
+        assert_eq!((c.running.len(), c.stale.len(), c.queue.len()), (2, n, 0));
+        while net.0.lock().unwrap().len() < n + 2 {
+            std::thread::sleep(Duration::from_millis(2));
         }
         net.1.store(true, Ordering::SeqCst);
-        for _ in 0..1000 {
+        for _ in 0..2000 {
             c.poll();
             if !c.busy() {
                 break;
@@ -5740,21 +5794,56 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(!c.busy());
-        let mut asked = net.0.lock().unwrap().clone();
-        asked.sort();
-        let mut want: Vec<String> = ids[..2].iter().chain(&ids[6..]).map(|id| url(id)).collect();
+        let mut want: Vec<String> = ids[..n].iter().chain(&ids[n + 2..]).map(|id| url(id)).collect();
         want.sort();
-        assert_eq!(asked, want, "covers of the screen left were fetched");
+        assert_eq!(asked(&net), want, "the covers left waiting were fetched");
         // Offline: each failed cover waits before it is asked for again, however often the
         // screen is drawn.
         for _ in 0..5 {
             c.drop_queue();
-            for id in &ids[6..] {
+            for id in &ids[n + 2..] {
                 c.want(id, &url(id));
             }
             c.poll();
         }
-        assert_eq!(net.0.lock().unwrap().len(), 4, "failed covers asked for again at once");
+        assert_eq!(net.0.lock().unwrap().len(), n + 2, "failed covers asked for again at once");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn covers_download_together_but_decode_two_at_a_time() {
+        // Downloads that all finish at the same moment, so their decodes would overlap.
+        struct Png(Vec<u8>, std::sync::Barrier);
+        impl Fetch for Png {
+            fn fetch(&self, _: &str) -> Result<Vec<u8>, String> {
+                self.1.wait();
+                Ok(self.0.clone())
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("kpw6-cover-decodes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("c.png");
+        let px = (0..1600 * 2400).map(|i| (i * 7 % 251) as u8).collect();
+        ui::write_png(&Gray { w: 1600, h: 2400, px }, f.to_str().unwrap()).unwrap();
+        let n = Covers::THREADS;
+        let png = Png(std::fs::read(&f).unwrap(), std::sync::Barrier::new(n));
+        let mut c = Covers::new(dir.join("covers"), Arc::new(png));
+        let ids: Vec<String> = (0..2 * n).map(|i| format!("{i:024x}")).collect();
+        for id in &ids {
+            c.want(id, &format!("http://x/{id}.png"));
+        }
+        for _ in 0..2000 {
+            c.poll();
+            if !c.busy() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(ids.iter().all(|id| c.mem.contains_key(id)), "not every cover came");
+        let peak = COVERS_DECODING_PEAK.load(Ordering::SeqCst);
+        // Two at most (a large cover's decode peaks at ~27 MB on the PW6).
+        assert!((1..=2).contains(&peak), "{peak} covers decoding at once");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
