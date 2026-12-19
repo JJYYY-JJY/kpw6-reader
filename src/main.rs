@@ -510,11 +510,12 @@ fn prepare(page: &book::Page, w: usize, h: usize, o: &Opts, t: &mut Timings) -> 
 
 /// Tone, sharpen and quantize a screen-sized picture.
 fn finish_screen(mut s: Gray, levels: (u8, u8), o: &Opts, t: &mut Timings, lap: &mut Instant) -> Gray {
-    pipeline::apply_tone(&mut s, levels.0, levels.1, o.gamma);
-    t.lap("tone", lap);
     if o.sharpen > 0.0 {
-        pipeline::sharpen(&mut s, o.sharpen);
-        t.lap("sharpen", lap);
+        pipeline::tone_and_sharpen(&mut s, levels.0, levels.1, o.gamma, o.sharpen);
+        t.lap("tone+sharpen", lap);
+    } else {
+        pipeline::apply_tone(&mut s, levels.0, levels.1, o.gamma);
+        t.lap("tone", lap);
     }
     pipeline::quantize16(&mut s, o.dither);
     t.lap("quantize", lap);
@@ -766,10 +767,7 @@ impl Zoom {
         let (dw, dh) =
             (((sub.w as f64 * s).round() as usize).clamp(1, w), ((sub.h as f64 * s).round() as usize).clamp(1, h));
         let mut g = pipeline::resample_rect(&self.src, sub, dw, dh, o.filter);
-        pipeline::apply_tone(&mut g, self.levels.0, self.levels.1, o.gamma);
-        if o.sharpen > 0.0 {
-            pipeline::sharpen(&mut g, o.sharpen);
-        }
+        pipeline::tone_and_sharpen(&mut g, self.levels.0, self.levels.1, o.gamma, o.sharpen);
         pipeline::quantize16(&mut g, o.dither);
         g
     }
