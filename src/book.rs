@@ -78,6 +78,8 @@ static DONE: Condvar = Condvar::new();
 /// Pages that calls are waiting for another thread to download (tests watch it).
 #[cfg(test)]
 static WAITING: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+/// Pages whose download worked but had data ending early (see `Remote::short_seen`).
+static SHORT: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 /// Failed downloads remembered for the threads that waited on them: a page or two per thread.
 const FAILED_KEPT: usize = 32;
 
@@ -161,10 +163,47 @@ impl Remote {
     }
 
     pub fn read(&self) -> Result<Vec<u8>, String> {
+        Ok(self.read_noting()?.0)
+    }
+
+    /// `read`, and whether the bytes are an earlier download that looks whole (not one made just
+    /// now, nor a cut-short copy read because the download failed): one that `redownload` may
+    /// replace if it turns out to be missing a piece inside.
+    pub fn read_noting(&self) -> Result<(Vec<u8>, bool), String> {
         match self.ensure_cached()? {
-            Some(b) => Ok(b),
-            None => read_file(&self.cache),
+            Some(b) => Ok((b, false)),
+            None => {
+                let kept = cached_whole(&self.cache);
+                Ok((read_file(&self.cache)?, kept))
+            }
         }
+    }
+
+    /// Whether this page's data was found to end early before this run, in a download that
+    /// worked (`note_short`). A kept copy is worth downloading again only once: after that the
+    /// server's own copy is broken, and it is not fetched on every view.
+    pub fn short_seen(&self) -> bool {
+        SHORT.lock().unwrap_or_else(|e| e.into_inner()).contains(&self.cache)
+    }
+
+    /// Remember that a download of this page that worked had data ending early.
+    pub fn note_short(&self) {
+        let mut seen = SHORT.lock().unwrap_or_else(|e| e.into_inner());
+        if !seen.contains(&self.cache) {
+            seen.push(self.cache.clone());
+        }
+    }
+
+    /// Download again a kept copy that looks whole but whose data ends early inside (a piece is
+    /// missing, so the end marker is there and `cached_whole` cannot tell). The copy is replaced
+    /// only by a download that worked, so with no network it still reads.
+    pub fn redownload(&self) -> Result<Vec<u8>, String> {
+        let b = self.fetch.fetch(&self.url).map_err(|e| format!("{}: {e}", self.name))?;
+        if b.is_empty() || b.len() as u64 > MAX_PAGE_BYTES || !bytes_whole(&b) {
+            return Err(format!("{}: the server sent no whole picture", self.name));
+        }
+        crate::atomic::write(&self.cache, &b).map_err(|e| format!("{}: {e}", self.cache.display()))?;
+        Ok(b)
     }
 }
 

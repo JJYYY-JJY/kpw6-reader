@@ -98,6 +98,20 @@ pub fn decode_gray_with(data: &[u8], webp: WebpDecoder, color: bool) -> Result<G
 /// see there; empty for anything else). The caller turns them into gray with
 /// `color::decolor`, or ignores the chroma for plain luma.
 pub fn decode_page(data: &[u8], webp: WebpDecoder, color: bool) -> Result<(Gray, Vec<u8>), String> {
+    decode_page_noting(data, webp, color).map(|d| (d.gray, d.chroma))
+}
+
+/// What `decode_page_noting` gives.
+pub struct Decoded {
+    pub gray: Gray,
+    pub chroma: Vec<u8>,
+    /// The data ended before the image did: a JPEG cut short or missing a piece, whose rows from
+    /// there on are gray fill (libjpeg goes on rather than failing).
+    pub short: bool,
+}
+
+/// `decode_page`, also saying whether the data was short.
+pub fn decode_page_noting(data: &[u8], webp: WebpDecoder, color: bool) -> Result<Decoded, String> {
     let alone = IN_FLIGHT.fetch_add(1, Ordering::Relaxed) == 0;
     let _guard = InFlight;
     if data.starts_with(&[0xFF, 0xD8]) {
@@ -109,7 +123,7 @@ pub fn decode_page(data: &[u8], webp: WebpDecoder, color: bool) -> Result<(Gray,
             color,
         );
     }
-    decode_other(data, webp, color)
+    decode_other(data, webp, color).map(|(gray, chroma)| Decoded { gray, chroma, short: false })
 }
 
 /// WebP and PNG; with `color` also their chroma when they have any (libwebp and PNG routes;
@@ -221,7 +235,7 @@ fn decode_jpeg_with(
     split_min: usize,
     color: bool,
 ) -> Result<Gray, String> {
-    let (mut g, chroma) = decode_jpeg_page(data, scale, max_memory, split_min, color)?;
+    let Decoded { gray: mut g, chroma, .. } = decode_jpeg_page(data, scale, max_memory, split_min, color)?;
     if !chroma.is_empty() {
         super::color::decolor(&mut g, &chroma);
     }
@@ -234,7 +248,7 @@ fn decode_jpeg_page(
     max_memory: usize,
     split_min: usize,
     color: bool,
-) -> Result<(Gray, Vec<u8>), String> {
+) -> Result<Decoded, String> {
     let (mut dec, hdr) = turbo::Decoder::new(data, max_memory)?;
     let (w, h) = (hdr.width as usize, hdr.height as usize);
     // Before anything image-sized is allocated, here or inside libjpeg.
@@ -248,7 +262,7 @@ fn decode_jpeg_page(
     let mut px = vec![0u8; ow * oh];
     let cw = ow.div_ceil(2) * 2;
     let mut chroma = if has_chroma { vec![128u8; cw * oh.div_ceil(2)] } else { vec![] };
-    let finish = |px: Vec<u8>, chroma: Vec<u8>| (Gray { w: ow, h: oh, px }, chroma);
+    let finish = |px: Vec<u8>, chroma: Vec<u8>, short: bool| Decoded { gray: Gray { w: ow, h: oh, px }, chroma, short };
     let unit = dec.split_rows();
     // With chroma, the lower decoder also starts on an even row (the chroma plane is at half
     // height); a 4:4:4 file decoded at an odd M/8 has an odd row unit.
@@ -256,7 +270,7 @@ fn decode_jpeg_page(
     let split = (oh as f64 * SPLIT_TOP) as usize / step.max(1) * step;
     if unit == 0 || hdr.arith != 0 || ow * oh < split_min || split == 0 || split >= oh {
         dec.decode_rows(&mut px, &mut chroma, 0, oh)?;
-        return Ok(finish(px, chroma));
+        return Ok(finish(px, chroma, dec.short_data()));
     }
     let (top, bottom) = px.split_at_mut(split * ow);
     let (ctop, cbottom) = chroma.split_at_mut(if has_chroma { split / 2 * cw } else { 0 });
@@ -268,20 +282,24 @@ fn decode_jpeg_page(
             if dec2.start(m, color)? != (ow, oh, has_chroma) {
                 return Err("jpeg: second decoder disagrees on the size".to_string());
             }
-            dec2.decode_rows(bottom, cbottom, split, oh)
+            dec2.decode_rows(bottom, cbottom, split, oh).map(|()| dec2.short_data())
         });
         // If no thread can be created (s.spawn() would panic, i.e. abort the reader), this
         // decoder has not started yet and does the whole image below.
         let lower = lower.ok()?;
         let upper = dec.decode_rows(top, ctop, 0, split);
         let lower = lower.join().unwrap_or_else(|_| Err("jpeg: decoder thread panicked".into()));
+        // The lower decoder has read all the data the upper one did, and the rest.
         Some(upper.and(lower))
     });
-    match two {
-        Some(r) => r?,
-        None => dec.decode_rows(&mut px, &mut chroma, 0, oh)?,
-    }
-    Ok(finish(px, chroma))
+    let short = match two {
+        Some(r) => r? || dec.short_data(),
+        None => {
+            dec.decode_rows(&mut px, &mut chroma, 0, oh)?;
+            dec.short_data()
+        }
+    };
+    Ok(finish(px, chroma, short))
 }
 
 /// Safe wrapper over csrc/jpeg_gray.c. libjpeg errors come back as Err (the C side catches them
@@ -326,6 +344,7 @@ mod turbo {
             has_chroma: *mut c_int,
         ) -> c_int;
         fn kj_split_rows(d: *mut KjDec) -> c_int;
+        fn kj_short_data(d: *const KjDec) -> c_int;
         fn kj_decode_rows(
             d: *mut KjDec,
             out: *mut u8,
@@ -390,6 +409,13 @@ mod turbo {
             self.check("decode", unsafe {
                 kj_decode_rows(self.d.as_ptr(), out.as_mut_ptr(), out.len(), chroma.as_mut_ptr(), chroma.len(), a, b)
             })
+        }
+
+        /// After `decode_rows`: whether the data ran out before those rows were done (the rest is
+        /// gray fill).
+        pub fn short_data(&self) -> bool {
+            // SAFETY: valid decoder.
+            unsafe { kj_short_data(self.d.as_ptr()) != 0 }
         }
 
         fn check(&self, what: &str, rc: c_int) -> Result<(), String> {
@@ -1113,6 +1139,90 @@ mod tests {
         for junk in [&[0xFF, 0xD8][..], &[0xFF, 0xD8, 0xFF], &[0xFF, 0xD8, 0xFF, 0xD9], &[0xFF, 0xD8, 0, 0, 0, 0]] {
             assert!(decode_gray(junk).is_err());
         }
+    }
+
+    /// Whether a JPEG decodes with data that ended early: in one piece, and split over two
+    /// decoders (the lower one reads all the data, so it alone sees damage near the end).
+    fn short(data: &[u8]) -> (bool, bool) {
+        let one = decode_jpeg_page(data, |_, _| 8, JPEG_MAX_MEMORY, usize::MAX, true).unwrap();
+        let two = decode_jpeg_page(data, |_, _| 8, JPEG_MAX_MEMORY, 0, true).unwrap();
+        (one.short, two.short)
+    }
+
+    /// Only data that stops before the image does counts as short: a file cut off (with or
+    /// without an end marker put back), or with a piece missing inside, which the end-marker
+    /// check of cached pages cannot see. Whole files of every kind here, and whole files with
+    /// junk after the end marker (which libjpeg never reads), are not short.
+    #[test]
+    fn short_data_is_only_data_that_ends_early() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/jpeg");
+        let mut n = 0;
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.extension().is_some_and(|x| x == "jpg") {
+                assert_eq!(short(&std::fs::read(&p).unwrap()), (false, false), "{}", p.display());
+                n += 1;
+            }
+        }
+        assert!(n >= 15, "only {n} fixtures");
+        for name in ["huff.jpg", "rgb420.jpg", "restart.jpg", "prog420.jpg", "optgray.jpg"] {
+            let b = fixture(name);
+            // The biggest scan's entropy-coded data: after its SOS header, up to the next marker
+            // (not a stuffed 0xFF or a restart marker). Damage stays inside it, so progressive
+            // files keep the other scans' headers and tables whole.
+            let (start, end) = (0..b.len() - 1)
+                .filter(|&i| b[i..].starts_with(&[0xFF, 0xDA]))
+                .map(|sos| {
+                    let start = sos + 2 + u16::from_be_bytes([b[sos + 2], b[sos + 3]]) as usize;
+                    let end = (start..b.len() - 1)
+                        .find(|&i| b[i] == 0xFF && !matches!(b[i + 1], 0x00 | 0xD0..=0xD7))
+                        .unwrap();
+                    (start, end)
+                })
+                .max_by_key(|(s, e)| e - s)
+                .unwrap();
+            assert!(end - start > 200, "{name}: a scan of {} bytes", end - start);
+            let at = |f: f64| start + ((end - start) as f64 * f) as usize;
+            let eoi = |mut v: Vec<u8>| {
+                v.extend_from_slice(&[0xFF, 0xD9]);
+                v
+            };
+            let cut = b[..at(0.8)].to_vec();
+            let hole = [&b[..at(0.5)], &b[at(0.7)..]].concat();
+            let mut junk = b.clone();
+            junk.extend((0..300u32).map(|i| (i * 37 % 251) as u8));
+            assert_eq!(short(&cut), (true, true), "{name} cut off");
+            assert_eq!(short(&eoi(cut)), (true, true), "{name} cut off, end marker put back");
+            assert_eq!(short(&hole), (true, true), "{name} with a piece missing");
+            assert_eq!(short(&junk), (false, false), "{name} with junk after the end");
+        }
+    }
+
+    /// Every .jpg under $KPW6_JPEG_CORPUS, subfolders too: none decodes as short. For a corpus of
+    /// good files from many encoders (none should be short), e.g.
+    /// `KPW6_JPEG_CORPUS=testdata/generated cargo test --release corpus_is -- --ignored`.
+    #[test]
+    #[ignore]
+    fn corpus_is_never_short() {
+        let mut dirs = vec![std::path::PathBuf::from(std::env::var("KPW6_JPEG_CORPUS").expect("set KPW6_JPEG_CORPUS"))];
+        let mut n = 0;
+        while let Some(d) = dirs.pop() {
+            for e in std::fs::read_dir(d).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    dirs.push(p);
+                } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("jpg") || x.eq_ignore_ascii_case("jpeg"))
+                {
+                    let data = std::fs::read(&p).unwrap();
+                    if let Ok(d) = decode_jpeg_page(&data, |_, _| 8, JPEG_MAX_MEMORY, 0, true) {
+                        assert!(!d.short, "{}", p.display());
+                        n += 1;
+                    }
+                }
+            }
+        }
+        outln!("{n} files, none short");
+        assert!(n > 0);
     }
 
     /// Every .jpg in $KPW6_JPEG_CORPUS (the test pages plus `tools/gen_jpeg_fixtures.py --corpus`):
