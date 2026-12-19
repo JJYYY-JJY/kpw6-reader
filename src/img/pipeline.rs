@@ -233,7 +233,8 @@ fn taps(src: usize, dst: usize, filter: Filter) -> Taps {
         Filter::Auto => unreachable!("resolved above"),
     };
     let fscale = scale.max(1.0);
-    let mut t = Taps { start: vec![], len: vec![], w: vec![], off: vec![] };
+    // Each output's span start and integer weights.
+    let mut spans: Vec<(usize, Vec<i32>)> = Vec::with_capacity(dst);
     let mut tmp = Vec::new();
     for i in 0..dst {
         let center = (i as f64 + 0.5) * scale;
@@ -258,10 +259,31 @@ fn taps(src: usize, dst: usize, filter: Filter) -> Taps {
         if let Some(m) = (0..ws.len()).max_by(|&a, &b| ws[a].cmp(&ws[b])) {
             ws[m] += err;
         }
-        t.start.push(lo as u32);
-        t.len.push(ws.len() as u16);
+        spans.push((lo, ws));
+    }
+    // The span's end samples often weigh nothing (the filter is 0 there, or rounds to it): leave
+    // them out, so the longest list, and with it the kernel's window, is as short as the weights.
+    // For a page 1.3–2× the screen that is 4 taps, not 5 (an 8-wide window). A zero weight adds
+    // nothing, so the results do not change. Starts must not go back (the vertical kernel streams
+    // rows forward): where a later output starts sooner, an earlier one keeps its zeros up to
+    // there (the cubic's outer lobe is 0 at both its ends, so its first weight can come and go).
+    let mut cut: Vec<(usize, usize)> = spans
+        .iter()
+        .map(|(lo, ws)| {
+            let first = ws.iter().position(|&v| v != 0).unwrap_or(0);
+            let end = ws.iter().rposition(|&v| v != 0).map_or(ws.len(), |e| e + 1);
+            (lo + first, lo + end)
+        })
+        .collect();
+    for i in (0..cut.len().saturating_sub(1)).rev() {
+        cut[i].0 = cut[i].0.min(cut[i + 1].0);
+    }
+    let mut t = Taps { start: vec![], len: vec![], w: vec![], off: vec![] };
+    for ((lo, ws), (a, b)) in spans.iter().zip(cut) {
+        t.start.push(a as u32);
+        t.len.push((b - a) as u16);
         t.off.push(t.w.len() as u32);
-        t.w.extend_from_slice(&ws);
+        t.w.extend_from_slice(&ws[a - lo..b - lo]);
     }
     t
 }
@@ -1165,6 +1187,32 @@ mod tests {
                 let b = reference::resample(&g, dw, dh, f);
                 assert!(a.px == b.px, "{sw}x{sh}->{dw}x{dh} {f:?}");
             }
+        }
+    }
+
+    /// The window the kernels use for common page sizes: the 4-wide one for pages up to about
+    /// twice the screen (end samples that weigh nothing are not read), 8 beyond.
+    #[test]
+    fn common_pages_resample_with_narrow_windows() {
+        for (src, dst, f, want) in [
+            (1800, 1192, Filter::Tent, 4),
+            (2560, 1696, Filter::Tent, 4),
+            (2000, 1170, Filter::Tent, 4),
+            (2900, 1696, Filter::Tent, 4),
+            (1200, 1197, Filter::Tent, 4),
+            (2700, 1192, Filter::Tent, 8),
+            (800, 1272, Filter::Cubic, 4),
+            (600, 1272, Filter::Auto, 4),
+        ] {
+            let t = taps(src, dst, f);
+            assert_eq!(window_for(&t), Some(want), "{src}->{dst} {f:?}");
+            assert!(t.start.windows(2).all(|p| p[0] <= p[1]), "{src}->{dst}: starts go back");
+        }
+        // Still exactly the reference on those sizes (the bit-exact test covers the rest).
+        for (sw, sh) in [(1800, 2560), (2000, 2900)] {
+            let g = test_image(sw, sh, 3);
+            let (dw, dh) = fit(sw, sh, 1272, 1696);
+            assert!(resample(&g, dw, dh, Filter::Auto).px == reference::resample(&g, dw, dh, Filter::Auto).px);
         }
     }
 
