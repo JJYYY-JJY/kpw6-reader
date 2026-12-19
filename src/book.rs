@@ -67,25 +67,58 @@ impl std::fmt::Debug for Remote {
     }
 }
 
-/// Cache paths being downloaded right now, and the signal that one finished.
-static BUSY: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+/// Cache paths being downloaded right now, the last error of each download that failed (until
+/// it is downloaded), and the signal that one finished.
+struct Downloads {
+    running: Vec<PathBuf>,
+    failed: Vec<(PathBuf, String)>,
+}
+static BUSY: Mutex<Downloads> = Mutex::new(Downloads { running: Vec::new(), failed: Vec::new() });
 static DONE: Condvar = Condvar::new();
+/// Pages that calls are waiting for another thread to download (tests watch it).
+#[cfg(test)]
+static WAITING: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+/// Failed downloads remembered for the threads that waited on them: a page or two per thread.
+const FAILED_KEPT: usize = 32;
 
 impl Remote {
     /// Download into the cache unless it is there already (or another thread is downloading it,
     /// in which case wait for that). Returns the bytes when this call downloaded them.
     pub fn ensure_cached(&self) -> Result<Option<Vec<u8>>, String> {
         let mut busy = BUSY.lock().unwrap_or_else(|e| e.into_inner());
+        let mut waited = false;
         loop {
             if cached_whole(&self.cache) {
                 return Ok(None);
             }
-            if !busy.contains(&self.cache) {
+            if !busy.running.contains(&self.cache) {
                 break;
             }
+            waited = true;
+            #[cfg(test)]
+            WAITING.lock().unwrap().push(self.cache.clone());
             busy = DONE.wait(busy).unwrap_or_else(|e| e.into_inner());
+            #[cfg(test)]
+            {
+                let mut w = WAITING.lock().unwrap();
+                if let Some(k) = w.iter().position(|p| p == &self.cache) {
+                    w.remove(k);
+                }
+            }
         }
-        busy.push(self.cache.clone());
+        // Waited for a download of this page that has just failed (a prefetch thread's, with no
+        // network): its error, rather than the same wait once more (connect timeouts and retries
+        // twice over before a page turn shows anything). The next call tries again.
+        if waited {
+            if let Some((_, e)) = busy.failed.iter().find(|(p, _)| p == &self.cache) {
+                // As the download that failed answers: a cut-short copy here still reads.
+                if self.cache.metadata().is_ok_and(|m| m.is_file() && m.len() > 0) {
+                    return Ok(None);
+                }
+                return Err(e.clone());
+            }
+        }
+        busy.running.push(self.cache.clone());
         drop(busy);
         let got = self.fetch.fetch(&self.url).and_then(|b| {
             if b.len() as u64 > MAX_PAGE_BYTES {
@@ -97,7 +130,17 @@ impl Remote {
             crate::atomic::write(&self.cache, &b).map_err(|e| format!("{}: {e}", self.cache.display()))?;
             Ok(b)
         });
-        BUSY.lock().unwrap_or_else(|e| e.into_inner()).retain(|p| p != &self.cache);
+        {
+            let mut busy = BUSY.lock().unwrap_or_else(|e| e.into_inner());
+            busy.running.retain(|p| p != &self.cache);
+            busy.failed.retain(|(p, _)| p != &self.cache);
+            if let Err(e) = &got {
+                if busy.failed.len() >= FAILED_KEPT {
+                    busy.failed.remove(0);
+                }
+                busy.failed.push((self.cache.clone(), format!("{}: {e}", self.name)));
+            }
+        }
         DONE.notify_all();
         match got {
             Ok(b) => Ok(Some(b)),
@@ -902,6 +945,59 @@ pub(crate) mod tests {
 
     /// A cached page that is empty or cut short (a power cut before it reached the disk) is
     /// downloaded again; with no way to download it, what there is still reads.
+    #[test]
+    fn a_wait_for_a_download_that_fails_does_not_download_again() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        // A download that takes its time and fails (a connect timeout with no network), and
+        // waits for the test before it answers.
+        struct Slow(AtomicUsize, AtomicBool, AtomicBool);
+        impl Fetch for Slow {
+            fn fetch(&self, _: &str) -> Result<Vec<u8>, String> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                self.1.store(true, Ordering::SeqCst);
+                while !self.2.load(Ordering::SeqCst) {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                Err("network is unreachable".into())
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("kpw6-wait-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let net = Arc::new(Slow(AtomicUsize::new(0), AtomicBool::new(false), AtomicBool::new(false)));
+        let page = Arc::new(Remote {
+            name: "c/1/0001.jpg".into(),
+            url: "http://x/1.jpg".into(),
+            cache: dir.join("0001.jpg"),
+            fetch: net.clone(),
+        });
+        // A prefetch thread starts the download; the reader wants the same page meanwhile.
+        let bg = {
+            let p = page.clone();
+            std::thread::spawn(move || p.ensure_cached())
+        };
+        while !net.1.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+        let reader = {
+            let p = page.clone();
+            std::thread::spawn(move || p.ensure_cached())
+        };
+        while !WAITING.lock().unwrap().contains(&page.cache) {
+            std::thread::yield_now();
+        }
+        net.2.store(true, Ordering::SeqCst);
+        assert!(bg.join().unwrap().is_err());
+        // The reader gets that failure, not a second download after the first.
+        let e = reader.join().unwrap().unwrap_err();
+        assert!(e.contains("network is unreachable"), "{e}");
+        assert_eq!(net.0.load(Ordering::SeqCst), 1, "downloaded again after waiting for a failed download");
+        // A later try (the retry after the error page) downloads again.
+        assert!(page.ensure_cached().is_err());
+        assert_eq!(net.0.load(Ordering::SeqCst), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn empty_or_cut_short_pages_are_fetched_again() {
         let dir = std::env::temp_dir().join(format!("kpw6-cutshort-{}", std::process::id()));
