@@ -322,7 +322,7 @@ fn fixed_taps(t: &Taps, src: usize, n: usize) -> Option<FixedTaps> {
 /// Smallest supported window width that covers every tap list (None → generic path).
 fn window_for(t: &Taps) -> Option<usize> {
     let m = t.len.iter().copied().max().unwrap_or(0) as usize;
-    [4, 8, 16].into_iter().find(|&n| n >= m)
+    [4, 6, 8, 16].into_iter().find(|&n| n >= m)
 }
 
 unsafe extern "C" {
@@ -1191,7 +1191,8 @@ mod tests {
     }
 
     /// The window the kernels use for common page sizes: the 4-wide one for pages up to about
-    /// twice the screen (end samples that weigh nothing are not read), 8 beyond.
+    /// twice the screen (end samples that weigh nothing are not read), 6 up to about three
+    /// times, 8 beyond.
     #[test]
     fn common_pages_resample_with_narrow_windows() {
         for (src, dst, f, want) in [
@@ -1200,7 +1201,10 @@ mod tests {
             (2000, 1170, Filter::Tent, 4),
             (2900, 1696, Filter::Tent, 4),
             (1200, 1197, Filter::Tent, 4),
-            (2700, 1192, Filter::Tent, 8),
+            (2700, 1192, Filter::Tent, 6),
+            (3840, 1696, Filter::Tent, 6),
+            (3508, 1696, Filter::Tent, 6),
+            (6000, 1696, Filter::Tent, 8),
             (800, 1272, Filter::Cubic, 4),
             (600, 1272, Filter::Auto, 4),
         ] {
@@ -1209,7 +1213,7 @@ mod tests {
             assert!(t.start.windows(2).all(|p| p[0] <= p[1]), "{src}->{dst}: starts go back");
         }
         // Still exactly the reference on those sizes (the bit-exact test covers the rest).
-        for (sw, sh) in [(1800, 2560), (2000, 2900)] {
+        for (sw, sh) in [(1800, 2560), (2000, 2900), (2700, 3840), (2480, 3508)] {
             let g = test_image(sw, sh, 3);
             let (dw, dh) = fit(sw, sh, 1272, 1696);
             assert!(resample(&g, dw, dh, Filter::Auto).px == reference::resample(&g, dw, dh, Filter::Auto).px);
