@@ -97,6 +97,15 @@ pub fn decode_gray_with(data: &[u8], webp: WebpDecoder, color: bool) -> Result<G
     Ok(g)
 }
 
+/// `decode_gray_with`, also saying whether the data ended early (`Decoded::short`).
+pub fn decode_gray_noting(data: &[u8], webp: WebpDecoder, color: bool) -> Result<(Gray, bool), String> {
+    let Decoded { gray: mut g, chroma, short } = decode_page_noting(data, webp, color)?;
+    if !chroma.is_empty() {
+        super::color::decolor(&mut g, &chroma);
+    }
+    Ok((g, short))
+}
+
 /// Luma, and with `color` the chroma of a colour JPEG for img::color (Cb,Cr pairs at half size,
 /// see there; empty for anything else). The caller turns them into gray with
 /// `color::decolor`, or ignores the chroma for plain luma.
