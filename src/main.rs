@@ -1096,10 +1096,10 @@ fn cmd_cls() -> Result<(), String> {
 pub(crate) static REDRAW: AtomicBool = AtomicBool::new(false);
 
 /// A page made ahead for the next reader: the first page of the next chapter, decoded while the
-/// one before is read, so turning into it needs no decoding. Kept with the page's name; only
-/// for the generation it was made in (`warm_reset` starts a new one when the settings it was
-/// made with may be gone).
-static WARM: Mutex<Option<(String, Vec<Gray>)>> = Mutex::new(None);
+/// one before is read, so turning into it needs no decoding (of a long strip, its first chunk).
+/// Kept packed, with the page's name; only for the generation it was made in (`warm_reset`
+/// starts a new one when the settings it was made with may be gone).
+static WARM: Mutex<Option<(String, Made<pipeline::Packed>)>> = Mutex::new(None);
 static WARM_GEN: AtomicU64 = AtomicU64::new(0);
 
 /// Drop any page made ahead and start a generation; pages made for older ones are not kept.
@@ -1110,18 +1110,20 @@ pub(crate) fn warm_reset() -> u64 {
 }
 
 /// Make `page` ahead (at low priority: it must not slow the page being read) for the next reader
-/// in generation `gen`. Long strips are left (their screens take too much memory to hold).
+/// in generation `gen`. Of a long strip, only the first chunk is made and kept (at most
+/// `STRIP_CHUNK` screens, packed: about 8.6 MB at 1272x1696).
 pub(crate) fn warm(page: &book::Page, w: usize, h: usize, o: &Opts, gen: u64) {
     let key = page.key();
     // SAFETY: plain syscall; who = 0 is the calling thread on Linux, and nice 10 only lowers it.
     unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 10) };
     let t = Instant::now();
-    match prepare_from(page, w, h, o, &mut Timings::default(), 0).map(|m| (m.total, m.screens)) {
-        Ok((n, g)) if n <= 4 => {
+    match prepare_from(page, w, h, o, &mut Timings::default(), 0) {
+        Ok(m) if m.screens.len() <= STRIP_CHUNK => {
+            let m = m.pack();
             let mut slot = WARM.lock().unwrap_or_else(|e| e.into_inner());
             if WARM_GEN.load(Ordering::Acquire) == gen {
                 outln!("warm {} ({:.0} ms)", page.name(), t.elapsed().as_secs_f64() * 1e3);
-                *slot = Some((key, g));
+                *slot = Some((key, m));
             }
         }
         Ok(_) => {}
@@ -1239,7 +1241,7 @@ struct Reader<'a> {
     screen: usize,
     jobs: Vec<Job>,
     /// A page made ahead (`warm`), used if it is one of ours when first wanted.
-    warm: Option<(String, Vec<Gray>)>,
+    warm: Option<(String, Made<pipeline::Packed>)>,
     since_flash: u32,
     prev_dark: u32,
     /// Direction of the last page turn (shapes the cache window).
@@ -1425,8 +1427,10 @@ impl<'a> Reader<'a> {
         }
         if let Some((key, g)) = self.warm.take() {
             if self.o.pages[i].key() == key {
-                self.keep(i, Made::all(g).pack(), k);
-                return Ok("warm");
+                self.keep(i, g, k);
+                if held(self) {
+                    return Ok("warm");
+                }
             }
         }
         let g = make(self)?;
@@ -2297,6 +2301,34 @@ mod tests {
         warm_reset();
         warm(&old.pages[0], w, h, &old, gen);
         assert_eq!(Reader::new(&old, w, h).get(0, 0).unwrap(), "cold");
+        // A long strip made ahead: its first chunk, packed, with its plan. Opened on its first
+        // screen it needs no decoding; turned back into (its last screen), the chunk holding
+        // that is made then.
+        let strip = dir.join("strip.jpg");
+        std::fs::copy(format!("{}/testdata/jpeg/strip420.jpg", env!("CARGO_MANIFEST_DIR")), &strip).unwrap();
+        let o = parse(&[strip.to_str().unwrap().to_string()]).unwrap();
+        let all = prepare(&o.pages[0], w, h, &o, &mut Timings::default()).unwrap();
+        assert!(all.len() > STRIP_CHUNK);
+        let gen = warm_reset();
+        warm(&o.pages[0], w, h, &o, gen);
+        {
+            let slot = WARM.lock().unwrap();
+            let (_, m) = slot.as_ref().expect("a long strip not made ahead");
+            assert!(m.first == 0 && m.screens.len() == STRIP_CHUNK && m.total == all.len() && m.plan.is_some());
+        }
+        let mut r = Reader::new(&o, w, h);
+        let d = &mut NullScreen(Duration::ZERO);
+        assert_eq!(r.get(0, 0).unwrap(), "warm");
+        assert_eq!(r.show(d, (0, 0), true, false).unwrap(), (0, 0));
+        assert!(r.cache[&0].get(0).unwrap().unpack().px == all[0].px);
+        let gen = warm_reset();
+        warm(&o.pages[0], w, h, &o, gen);
+        let mut r = Reader::new(&o, w, h);
+        assert_eq!(r.get(0, usize::MAX).unwrap(), "cold");
+        let last = r.show(d, (0, usize::MAX), false, false).unwrap();
+        assert_eq!(last, (0, all.len() - 1));
+        assert!(r.cache[&0].get(last.1).unwrap().unpack().px == all[last.1].px);
+        warm_reset();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
