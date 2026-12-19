@@ -5701,6 +5701,64 @@ mod tests {
     }
 
     #[test]
+    fn covers_of_a_screen_left_are_not_fetched_and_failed_ones_wait() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        // A network that answers only when the test lets it, and then not at all (offline).
+        struct Gate(std::sync::Mutex<Vec<String>>, AtomicBool);
+        impl Fetch for Gate {
+            fn fetch(&self, url: &str) -> Result<Vec<u8>, String> {
+                self.0.lock().unwrap().push(url.to_string());
+                while !self.1.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err("network is unreachable".into())
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("kpw6-cover-queue-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let net = Arc::new(Gate(std::sync::Mutex::new(Vec::new()), AtomicBool::new(false)));
+        let mut c = Covers::new(dir.join("covers"), net.clone());
+        let ids: Vec<String> = (0..8).map(|i| format!("{i:024x}")).collect();
+        let url = |id: &str| format!("http://x/{id}.jpg");
+        // A screen of 6 covers: 2 downloading, 4 waiting.
+        for id in &ids[..6] {
+            c.want(id, &url(id));
+        }
+        assert_eq!((c.running, c.queue.len()), (Covers::THREADS, 6 - Covers::THREADS));
+        // Turned to the next screen before they came (a redraw drops the waiting ones), which
+        // wants 2 others: those wait for a free thread, the 4 left behind are never fetched.
+        c.drop_queue();
+        for id in &ids[6..] {
+            c.want(id, &url(id));
+        }
+        net.1.store(true, Ordering::SeqCst);
+        for _ in 0..1000 {
+            c.poll();
+            if !c.busy() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!c.busy());
+        let mut asked = net.0.lock().unwrap().clone();
+        asked.sort();
+        let mut want: Vec<String> = ids[..2].iter().chain(&ids[6..]).map(|id| url(id)).collect();
+        want.sort();
+        assert_eq!(asked, want, "covers of the screen left were fetched");
+        // Offline: each failed cover waits before it is asked for again, however often the
+        // screen is drawn.
+        for _ in 0..5 {
+            c.drop_queue();
+            for id in &ids[6..] {
+                c.want(id, &url(id));
+            }
+            c.poll();
+        }
+        assert_eq!(net.0.lock().unwrap().len(), 4, "failed covers asked for again at once");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_local_cover_is_read_again_after_the_book_is_copied_over() {
         struct NoNet;
         impl Fetch for NoNet {
