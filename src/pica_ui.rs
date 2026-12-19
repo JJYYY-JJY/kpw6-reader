@@ -3139,10 +3139,13 @@ impl App {
                             };
                             match again {
                                 Some(k) => self.read_local(k),
-                                None => Err(format!(
-                                    "「{}」打不开：里面没有图片，或者不是完整的 ZIP（可能没拷完，在电脑上重新拷一次试试）。",
-                                    it.name
-                                )),
+                                None => Err(match crate::book::unreadable(&it.path) {
+                                    Some(why) => format!("「{}」打不开：{why}。", it.name),
+                                    None => format!(
+                                        "「{}」打不开：里面没有图片，或者不是完整的 ZIP（可能没拷完，在电脑上重新拷一次试试）。",
+                                        it.name
+                                    ),
+                                }),
                             }
                         }
                         shelf::Kind::Book(_) => self.read_local(i),
@@ -6128,6 +6131,20 @@ mod tests {
         std::fs::write(shelf.join("a.cbz"), crate::book::tests::zip(&[("1.png", b"png", false)])).unwrap();
         let e = a.act(Act::Open(0)).err().unwrap();
         assert!(e.contains("没有屏幕"), "{e}");
+        // Packed with a compression it cannot read: tapped, it says which and what to do.
+        let z = crate::book::tests::zip(&[("1.png", b"png", false)]);
+        let mut z = z;
+        for i in 0..z.len() - 4 {
+            match u32::from_le_bytes([z[i], z[i + 1], z[i + 2], z[i + 3]]) {
+                0x0403_4b50 => z[i + 8..i + 10].copy_from_slice(&14u16.to_le_bytes()),
+                0x0201_4b50 => z[i + 10..i + 12].copy_from_slice(&14u16.to_le_bytes()),
+                _ => {}
+            }
+        }
+        std::fs::write(shelf.join("a.cbz"), &z).unwrap();
+        a.refresh_shelf();
+        let e = a.act(Act::Open(0)).err().unwrap();
+        assert!(e.starts_with("「a」打不开") && e.contains("LZMA") && e.contains("重新打包"), "{e}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

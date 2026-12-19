@@ -30,6 +30,8 @@ const IMAGE_EXT: [&str; 5] = ["jpg", "jpeg", "webp", "png", "gif"];
 #[derive(Clone, Debug)]
 pub struct Entry {
     name: String,
+    /// Encrypted (a password): listed, never read.
+    locked: bool,
     method: u16,
     crc: u32,
     csize: u64,
@@ -350,6 +352,10 @@ pub fn open(args: &[String]) -> Result<Vec<Page>, String> {
         } else if has_ext(a, &ARCHIVE_EXT) {
             let z = Arc::new(p.to_path_buf());
             let all = read_central_directory(p).map_err(|e| format!("{a}: {e}"))?;
+            if let Some(why) = unreadable_why(&all) {
+                return Err(format!("{a}: {why}"));
+            }
+            let all: Vec<Entry> = all.into_iter().filter(|e| !e.locked).collect();
             let spine = if has_ext(a, &["epub"]) { epub_order(p, &all) } else { None };
             let entries = match spine {
                 Some(names) => {
@@ -372,6 +378,46 @@ pub fn open(args: &[String]) -> Result<Vec<Page>, String> {
         }
     }
     Ok(pages)
+}
+
+/// Why none of an archive's pictures can be read here, in plain words with what to do: they are
+/// packed with a compression other than stored or deflate (7-Zip's LZMA and the like), or have
+/// a password. None when some picture can be read, or there is no picture at all (the shelf
+/// says that itself).
+fn unreadable_why(entries: &[Entry]) -> Option<String> {
+    let pictures: Vec<&Entry> = entries.iter().filter(|e| is_image(&e.name)).collect();
+    if pictures.is_empty() || pictures.iter().any(|e| !e.locked && matches!(e.method, 0 | 8)) {
+        return None;
+    }
+    Some(match pictures.iter().find(|e| !e.locked) {
+        Some(e) => method_note(e.method),
+        None => LOCKED_NOTE.into(),
+    })
+}
+
+/// [`unreadable_why`] for the archive at `path`, for the shelf to say why a book it lists as
+/// not opening does not.
+pub fn unreadable(path: &Path) -> Option<String> {
+    has_ext(&path.to_string_lossy(), &ARCHIVE_EXT)
+        .then(|| read_central_directory(path).ok())
+        .flatten()
+        .and_then(|all| unreadable_why(&all))
+}
+
+const LOCKED_NOTE: &str = "图片加了密码，这里读不了：在电脑上解压后重新打包，不要设密码";
+
+/// A page packed with compression method `m` (not stored or deflate), and what to do.
+fn method_note(m: u16) -> String {
+    let name = match m {
+        9 => "Deflate64".to_string(),
+        12 => "bzip2".into(),
+        14 => "LZMA".into(),
+        93 => "Zstandard".into(),
+        95 => "XZ".into(),
+        98 => "PPMd".into(),
+        m => format!("编号 {m} 的方式"),
+    };
+    format!("图片用 {name} 压缩，这里读不了：在电脑上重新打包，压缩方式选“存储”或“标准（Deflate）”")
 }
 
 /// Archives read as books.
@@ -950,6 +996,7 @@ fn read_central_directory(path: &Path) -> Result<Vec<Entry>, String> {
         let name = entry_name(&cd[p + 46..p + 46 + nlen], flags, &cd[p + 46 + nlen..p + 46 + nlen + xlen]);
         let mut e = Entry {
             name,
+            locked: flags & 1 != 0,
             method,
             crc: u32le(&cd, p + 16),
             csize: u32le(&cd, p + 20) as u64,
@@ -959,10 +1006,6 @@ fn read_central_directory(path: &Path) -> Result<Vec<Entry>, String> {
         zip64_extra(&cd[p + 46 + nlen..p + 46 + nlen + xlen], &mut e).map_err(|m| format!("{}: {m}", e.name))?;
         p += 46 + nlen + xlen + clen;
         if e.name.ends_with('/') {
-            continue;
-        }
-        if flags & 1 != 0 {
-            elog!("{}: {}: encrypted, skipped", path.display(), e.name);
             continue;
         }
         out.push(e);
@@ -1068,6 +1111,9 @@ fn read_entry_from(f: &File, e: &Entry) -> Result<Vec<u8>, String> {
     let data_off = e.local_offset + 30 + u16le(&lh, 26) as u64 + u16le(&lh, 28) as u64;
     let mut comp = vec![0; e.csize as usize];
     f.read_exact_at(&mut comp, data_off).map_err(|e| e.to_string())?;
+    if e.locked {
+        return Err(LOCKED_NOTE.into());
+    }
     let data = match e.method {
         0 => comp,
         8 => {
@@ -1078,7 +1124,7 @@ fn read_entry_from(f: &File, e: &Entry) -> Result<Vec<u8>, String> {
             }
             out
         }
-        m => return Err(format!("compression method {m} is not supported (only stored and deflate)")),
+        m => return Err(method_note(m)),
     };
     if crc32(&data) != e.crc {
         return Err("CRC mismatch (corrupt archive)".into());
@@ -1551,6 +1597,75 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(&d).unwrap();
     }
 
+    /// `z` (from [`zip`] or [`zip_raw`]) with every entry's compression method set to `m`.
+    fn with_method(mut z: Vec<u8>, m: u16) -> Vec<u8> {
+        for i in 0..z.len().saturating_sub(4) {
+            match u32le(&z, i) {
+                0x0403_4b50 => z[i + 8..i + 10].copy_from_slice(&m.to_le_bytes()),
+                0x0201_4b50 => z[i + 10..i + 12].copy_from_slice(&m.to_le_bytes()),
+                _ => {}
+            }
+        }
+        z
+    }
+
+    /// An archive whose pictures cannot be read here (7-Zip's LZMA and the like, or a password)
+    /// says why in plain words and how to pack it again; with some pages readable it opens,
+    /// and an unreadable page says the same.
+    #[test]
+    fn archives_packed_in_a_way_that_cannot_be_read_say_why() {
+        let d = tmpdir("method");
+        let p = d.join("book.cbz");
+        let arg = [p.to_string_lossy().into_owned()];
+        for (m, name) in [(14, "LZMA"), (12, "bzip2"), (9, "Deflate64"), (93, "Zstandard"), (98, "PPMd"), (77, "77")] {
+            std::fs::write(&p, with_method(zip(&[("1.jpg", b"one", false), ("2.jpg", b"two", false)]), m)).unwrap();
+            let e = open(&arg).err().unwrap_or_else(|| panic!("method {m} opened"));
+            assert!(e.contains(name) && e.contains("重新打包"), "{m}: {e}");
+            assert_eq!(unreadable(&p).as_deref(), e.split_once(": ").map(|x| x.1), "{m}");
+        }
+        // Every file with a password.
+        let one = (&b"1.jpg"[..], &b"one"[..], false, 1u16, &[][..]);
+        let two = (&b"2.jpg"[..], &b"two"[..], false, 1u16, &[][..]);
+        std::fs::write(&p, zip_raw(&[one, two])).unwrap();
+        let e = open(&arg).err().unwrap();
+        assert!(e.contains("密码"), "{e}");
+        assert!(unreadable(&p).is_some_and(|r| r.contains("密码")));
+        // Not a ZIP, or one with no pictures: nothing more to say than before.
+        std::fs::write(&p, b"half a zip").unwrap();
+        assert!(open(&arg).is_err() && unreadable(&p).is_none());
+        std::fs::write(&p, zip(&[("a.txt", b"x", false)])).unwrap();
+        assert!(open(&arg).is_err() && unreadable(&p).is_none());
+        // One page packed with LZMA among readable ones: the book opens, that page says why.
+        // Only the second entry (both its headers) set to LZMA.
+        let mut z2 = zip(&[("1.jpg", b"one", false), ("2.jpg", b"two", false)]);
+        let mut seen = (0, 0);
+        for i in 0..z2.len() - 4 {
+            match u32le(&z2, i) {
+                0x0403_4b50 => {
+                    seen.0 += 1;
+                    if seen.0 == 2 {
+                        z2[i + 8..i + 10].copy_from_slice(&14u16.to_le_bytes());
+                    }
+                }
+                0x0201_4b50 => {
+                    seen.1 += 1;
+                    if seen.1 == 2 {
+                        z2[i + 10..i + 12].copy_from_slice(&14u16.to_le_bytes());
+                    }
+                }
+                _ => {}
+            }
+        }
+        std::fs::write(&p, &z2).unwrap();
+        let pages = open(&arg).unwrap();
+        assert_eq!(pages.len(), 2);
+        assert_eq!(pages[0].read().unwrap(), b"one");
+        let e = pages[1].read().unwrap_err();
+        assert!(e.contains("LZMA") && e.contains("重新打包"), "{e}");
+        assert!(unreadable(&p).is_none());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
     /// ZIP64 records, as `zip -fz` (or zip reading from a pipe) writes them even for a small
     /// archive: the end record and the entries' sizes point at ZIP64 fields.
     #[test]
@@ -1560,7 +1675,8 @@ pub(crate) mod tests {
         let read: Vec<Vec<u8>> = pages.iter().map(|p| p.read().unwrap()).collect();
         assert_eq!(read, [b"one".to_vec(), b"twotwotwotwo".to_vec()]);
         // A ZIP64 extra field too short for the sizes it should hold is an error, not a panic.
-        let mut e = Entry { name: "p".into(), method: 0, crc: 0, csize: 3, usize: 0xFFFF_FFFF, local_offset: 0 };
+        let mut e =
+            Entry { name: "p".into(), locked: false, method: 0, crc: 0, csize: 3, usize: 0xFFFF_FFFF, local_offset: 0 };
         assert!(zip64_extra(&[1, 0, 4, 0, 1, 2, 3, 4], &mut e).is_err());
         assert!(zip64_extra(&[1, 0, 8, 0, 1, 2], &mut e).is_err());
         zip64_extra(&[9, 0, 0, 0, 1, 0, 8, 0, 5, 0, 0, 0, 0, 0, 0, 0], &mut e).unwrap();
