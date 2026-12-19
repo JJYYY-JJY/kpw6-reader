@@ -534,19 +534,55 @@ fn attr(tag: &str, name: &str) -> Option<String> {
         let rest = rest[1..].trim_start();
         let q = rest.chars().next().filter(|c| *c == '"' || *c == '\'')?;
         let end = rest[1..].find(q)?;
-        let v = &rest[1..1 + end];
-        return Some(
-            v.replace("&amp;", "&")
-                .replace("&apos;", "'")
-                .replace("&quot;", "\"")
-                .replace("&lt;", "<")
-                .replace("&gt;", ">"),
-        );
+        return Some(unescape(&rest[1..1 + end]));
     }
     None
 }
 
 /// The folder part of an archive path ("OEBPS/Text/p1.xhtml" → "OEBPS/Text"; "" at the top).
+/// XML character references in an attribute's value, each read once, left to right: the five
+/// named ones and numeric ones (`&#x7B2C;`, `&#31532;`), which some tools write for every
+/// non-ASCII character of an address. Anything else (an unknown name, a number that is no
+/// character) is kept as written.
+fn unescape(v: &str) -> String {
+    let mut out = String::with_capacity(v.len());
+    let mut rest = v;
+    while let Some(i) = rest.find('&') {
+        out.push_str(&rest[..i]);
+        rest = &rest[i..];
+        let c = rest.find(';').filter(|&e| e <= 12).and_then(|e| {
+            let c = match &rest[1..e] {
+                "amp" => Some('&'),
+                "apos" => Some('\''),
+                "quot" => Some('"'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                n => n
+                    .strip_prefix('#')
+                    .and_then(|n| match n.strip_prefix(['x', 'X']) {
+                        Some(h) => u32::from_str_radix(h, 16).ok(),
+                        None => n.parse().ok(),
+                    })
+                    .filter(|&u| u != 0)
+                    .and_then(char::from_u32),
+            };
+            c.map(|c| (c, e))
+        });
+        match c {
+            Some((c, e)) => {
+                out.push(c);
+                rest = &rest[e + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = &rest[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 fn parent_of(p: &str) -> String {
     p.rsplit_once('/').map_or(String::new(), |(d, _)| d.to_string())
 }
@@ -1734,6 +1770,37 @@ pub(crate) mod tests {
         let read: Vec<Vec<u8>> =
             open(&[p.to_string_lossy().into_owned()]).unwrap().iter().map(|p| p.read().unwrap()).collect();
         assert_eq!(read, [&b"ab"[..], b"one", b"two", b"three"]);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Addresses written with character references, numeric (as some tools write every
+    /// non-ASCII character) or an escaped ampersand before a name, find their pictures.
+    #[test]
+    fn epub_addresses_with_character_references_find_their_pages() {
+        let d = tmpdir("epub-refs");
+        let container = br#"<container><rootfiles><rootfile full-path="&#x4E66;.opf"/></rootfiles></container>"#;
+        let opf = br#"<package><manifest><item id="c" href="&#x5C01;&#38754;.jpg" media-type="image/jpeg"/>
+            <item id="p" href="p.xhtml" media-type="application/xhtml+xml"/></manifest>
+            <spine><itemref idref="c"/><itemref idref="p"/></spine></package>"#;
+        let page = br#"<html><body><img src="&#31532;2.jpg"/><img src="a&amp;lt;b.jpg"/>
+            <img src="&#X7B2C;1.jpg"/><img src="&#0;.jpg"/><img src="&#xFFFFFFFF;.jpg"/><img src="&bogus;.jpg"/>
+            </body></html>"#;
+        let z = zip(&[
+            ("META-INF/container.xml", container, false),
+            ("书.opf", opf, false),
+            ("p.xhtml", page, false),
+            ("第1.jpg", b"1", false),
+            ("第2.jpg", b"2", false),
+            ("封面.jpg", b"cover", false),
+            ("a&lt;b.jpg", b"lt", false),
+            ("a<b.jpg", b"wrong", false),
+            ("&bogus;.jpg", b"bogus", false),
+        ]);
+        let p = d.join("book.epub");
+        std::fs::write(&p, &z).unwrap();
+        let read: Vec<Vec<u8>> =
+            open(&[p.to_string_lossy().into_owned()]).unwrap().iter().map(|p| p.read().unwrap()).collect();
+        assert_eq!(read, [&b"cover"[..], b"2", b"lt", b"1", b"bogus"]);
         std::fs::remove_dir_all(&d).unwrap();
     }
 
