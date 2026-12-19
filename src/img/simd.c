@@ -57,6 +57,14 @@ static inline uint8x16_t ld16(const uint8_t *p) {
     return r;
 }
 
+/* Weights k and k+1 in lanes 0 and 1 (lanes 2 and 3 copy them), reading only those two: for the
+ * 6-wide window the last output's weights end there. */
+static inline int16x4_t ld_w2(const int16_t *w) {
+    int32_t two;
+    memcpy(&two, w, sizeof two);
+    return vreinterpret_s16_s32(vdup_n_s32(two));
+}
+
 /* Products of one output's window: lanes sum to the dot product. */
 static inline int32x4_t prod4(const uint8_t *p, const int16_t *w) { /* reads 8 bytes */
     int16x4_t v = vget_low_s16(vreinterpretq_s16_u16(vmovl_u8(ld8(p))));
@@ -126,7 +134,7 @@ H_ROW(16, prod16, 16)
 #define V_ROW(N, BODY)                                                                              \
     static size_t v_row##N(const uint16_t *const *rows, const int16_t *w, size_t dw, uint8_t *out) { \
         const int16x4_t w0 = vld1_s16(w);                                                           \
-        const int16x4_t w1 = (N) > 4 ? vld1_s16(w + 4) : w0;                                        \
+        const int16x4_t w1 = (N) == 6 ? ld_w2(w + 4) : (N) > 4 ? vld1_s16(w + 4) : w0;              \
         const int16x4_t w2 = (N) > 8 ? vld1_s16(w + 8) : w0;                                        \
         const int16x4_t w3 = (N) > 8 ? vld1_s16(w + 12) : w0;                                       \
         (void)w1; (void)w2; (void)w3;                                                               \
@@ -141,6 +149,7 @@ H_ROW(16, prod16, 16)
         return x;                                                                                   \
     }
 V_ROW(4, V_TAPS4(0, w0))
+V_ROW(6, V_TAPS4(0, w0); V_TAP(4, w1, 0); V_TAP(5, w1, 1))
 V_ROW(8, V_TAPS4(0, w0); V_TAPS4(4, w1))
 V_ROW(16, V_TAPS4(0, w0); V_TAPS4(4, w1); V_TAPS4(8, w2); V_TAPS4(12, w3))
 #endif
@@ -211,7 +220,7 @@ static void band_transpose(const uint8_t *src, size_t stride, size_t sw, uint16_
     static inline uint16x8_t band_out##N(const uint16_t *T, uint32_t s, const int16_t *w) {         \
         const uint16_t *p = T + (size_t)s * 8;                                                      \
         const int16x4_t w0 = vld1_s16(w);                                                           \
-        const int16x4_t w1 = (N) > 4 ? vld1_s16(w + 4) : w0;                                        \
+        const int16x4_t w1 = (N) == 6 ? ld_w2(w + 4) : (N) > 4 ? vld1_s16(w + 4) : w0;              \
         const int16x4_t w2 = (N) > 8 ? vld1_s16(w + 8) : w0;                                        \
         const int16x4_t w3 = (N) > 8 ? vld1_s16(w + 12) : w0;                                       \
         (void)w1; (void)w2; (void)w3;                                                               \
@@ -221,6 +230,7 @@ static void band_transpose(const uint8_t *src, size_t stride, size_t sw, uint16_
         return vminq_u16(r, vdupq_n_u16(MID_MAX));                                                  \
     }
 B_OUT(4, B_TAPS4(0, w0))
+B_OUT(6, B_TAPS4(0, w0); B_TAP(4, w1, 0); B_TAP(5, w1, 1))
 B_OUT(8, B_TAPS4(0, w0); B_TAPS4(4, w1))
 B_OUT(16, B_TAPS4(0, w0); B_TAPS4(4, w1); B_TAPS4(8, w2); B_TAPS4(12, w3))
 
@@ -261,6 +271,7 @@ static inline void band_store8(uint16x8_t o0, uint16x8_t o1, uint16x8_t o2, uint
         }                                                                                           \
     }
 H_BAND(4)
+H_BAND(6)
 H_BAND(8)
 H_BAND(16)
 #endif
@@ -269,9 +280,10 @@ H_BAND(16)
 static void h_band(const uint8_t *src, size_t stride, size_t sw, const uint32_t *xs, const int16_t *xw, size_t n,
                    size_t dw, uint16_t *const *orow, uint16_t *T) {
 #ifdef __ARM_NEON
-    if (n == 4 || n == 8 || n == 16) {
+    if (n == 4 || n == 6 || n == 8 || n == 16) {
         band_transpose(src, stride, sw, T);
         if (n == 4) h_band4(T, xs, xw, dw, orow);
+        else if (n == 6) h_band6(T, xs, xw, dw, orow);
         else if (n == 8) h_band8(T, xs, xw, dw, orow);
         else h_band16(T, xs, xw, dw, orow);
         return;
@@ -286,6 +298,7 @@ static void v_row(const uint16_t *const *rows, const int16_t *w, size_t n, size_
     size_t x = 0;
 #ifdef __ARM_NEON
     if (n == 4) x = v_row4(rows, w, dw, out);
+    else if (n == 6) x = v_row6(rows, w, dw, out);
     else if (n == 8) x = v_row8(rows, w, dw, out);
     else if (n == 16) x = v_row16(rows, w, dw, out);
 #endif
