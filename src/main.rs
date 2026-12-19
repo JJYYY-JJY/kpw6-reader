@@ -1612,6 +1612,51 @@ enum Outcome {
 
 /// The reader on an open screen and touchscreen. A forward turn on the last page returns
 /// `End` when `stop_at_end`, else it does nothing.
+/// What a touch from press to lift does in the reader (not zoomed in).
+#[derive(Debug, PartialEq)]
+enum Gesture {
+    Nothing,
+    Quit,
+    Zoom,
+    Menu,
+    /// A page turn: forward or back.
+    Turn(bool),
+}
+
+/// The gesture of a touch moved by (dx, dy) and lifted at `at` after `held`, on a screen of
+/// `size`: a long press zooms; a sideways swipe turns (manga: to the right is forward); a swipe
+/// up or down turns, up forward whichever way the book reads (the way on along a long strip;
+/// before, it was a tap where the finger came up, so on the right side it went back); a tap
+/// at the top middle quits, in the middle opens the menu, and on either side turns (manga: the
+/// left side is forward).
+fn gesture(dx: i64, dy: i64, at: (usize, usize), size: (usize, usize), held: Duration, ltr: bool) -> Gesture {
+    let ((mx, my), (w, h)) = (at, size);
+    let still = dx.abs() < (w / 20) as i64 && dy.abs() < (h / 20) as i64;
+    if still && held >= Duration::from_millis(500) {
+        return Gesture::Zoom;
+    }
+    let swipe = dx.abs() > (w / 8) as i64 && dx.abs() > 2 * dy.abs();
+    if swipe {
+        let right = dx > 0;
+        return Gesture::Turn(right != ltr);
+    }
+    if dy.abs() > (h / 8) as i64 && dy.abs() > 2 * dx.abs() {
+        return Gesture::Turn(dy < 0);
+    }
+    if my < h / 10 && mx > w * 3 / 10 && mx < w * 7 / 10 {
+        return Gesture::Quit;
+    }
+    if mx >= w * 2 / 5 && mx <= w * 3 / 5 {
+        return Gesture::Menu;
+    }
+    let (left, right) = (mx < w * 2 / 5, mx > w * 3 / 5);
+    match (left, right) {
+        (true, _) => Gesture::Turn(!ltr),
+        (_, true) => Gesture::Turn(ltr),
+        _ => Gesture::Nothing,
+    }
+}
+
 fn flip_loop(d: &mut Display, t: &mut TouchDevice, o: &Opts, bm: &Bookmark, ctx: &ReadCtx) -> Result<Outcome, String> {
     let (w, h) = (d.w(), d.h());
     let mut r = Reader::new(o, w, h);
@@ -1701,102 +1746,88 @@ fn flip_loop(d: &mut Display, t: &mut TouchDevice, o: &Opts, bm: &Bookmark, ctx:
                 }
                 continue;
             }
-            let held = ev.ts.saturating_sub(t0);
-            let still = dx.abs() < (w / 20) as i64 && dy.abs() < (h / 20) as i64;
-            // A long press on the page: that part of it, twice as large.
-            if still && held >= Duration::from_millis(500) {
-                let Some((gw, gh)) = r.shown_size(cur) else { continue };
-                let fx = (mx as f64 - w.saturating_sub(gw) as f64 / 2.0) / gw.max(1) as f64;
-                let fy = (my as f64 - h.saturating_sub(gh) as f64 / 2.0) / gh.max(1) as f64;
-                let t1 = Instant::now();
-                let plan = r.cache.get(&cur.0).and_then(|m| m.plan.clone());
-                match Zoom::new(o, cur.0, cur.1, fx, fy, w, h, plan.as_deref()) {
-                    Ok(mut z) => {
-                        let g = z.render(w, h, o);
-                        let ms = r.present_zoom(d, &g, true)?;
-                        outln!(
-                            "zoom {}.{} at {:.0},{:.0} ({:.0} ms + refresh {ms:.0} ms)",
-                            z.file + 1,
-                            z.part + 1,
-                            z.cx,
-                            z.cy,
-                            t1.elapsed().as_secs_f64() * 1000.0 - ms
-                        );
-                        zoom = Some(z);
+            let fwd = match gesture(dx, dy, (mx, my), (w, h), ev.ts.saturating_sub(t0), o.ltr) {
+                Gesture::Nothing => continue,
+                Gesture::Quit => {
+                    outln!("quit");
+                    return Ok(Outcome::Quit);
+                }
+                // A long press on the page: that part of it, twice as large.
+                Gesture::Zoom => {
+                    let Some((gw, gh)) = r.shown_size(cur) else { continue };
+                    let fx = (mx as f64 - w.saturating_sub(gw) as f64 / 2.0) / gw.max(1) as f64;
+                    let fy = (my as f64 - h.saturating_sub(gh) as f64 / 2.0) / gh.max(1) as f64;
+                    let t1 = Instant::now();
+                    let plan = r.cache.get(&cur.0).and_then(|m| m.plan.clone());
+                    match Zoom::new(o, cur.0, cur.1, fx, fy, w, h, plan.as_deref()) {
+                        Ok(mut z) => {
+                            let g = z.render(w, h, o);
+                            let ms = r.present_zoom(d, &g, true)?;
+                            outln!(
+                                "zoom {}.{} at {:.0},{:.0} ({:.0} ms + refresh {ms:.0} ms)",
+                                z.file + 1,
+                                z.part + 1,
+                                z.cx,
+                                z.cy,
+                                t1.elapsed().as_secs_f64() * 1000.0 - ms
+                            );
+                            zoom = Some(z);
+                        }
+                        Err(e) => outln!("zoom: {e}"),
                     }
-                    Err(e) => outln!("zoom: {e}"),
+                    continue;
                 }
-                continue;
-            }
-            let swipe = dx.abs() > (w / 8) as i64 && dx.abs() > 2 * dy.abs();
-            if !swipe && my < h / 10 && mx > w * 3 / 10 && mx < w * 7 / 10 {
-                outln!("quit");
-                return Ok(Outcome::Quit);
-            }
-            // The middle of the page (between the turn zones): the menu.
-            if !swipe && mx >= w * 2 / 5 && mx <= w * 3 / 5 {
-                if fonts.is_none() {
-                    fonts = ui::Fonts::load().map_err(|e| elog!("menu: {e}")).ok();
-                }
-                let Some(f) = fonts.as_ref() else { continue };
-                let info = menu::Info {
-                    title: ctx.title,
-                    page: cur.0,
-                    pages: o.pages.len(),
-                    chapters: ctx.chapters,
-                    current: ctx.current,
-                    rtl: !o.ltr,
-                    flip_dir: ctx.flip_dir,
-                };
-                match menu::run(d, t, f, &info, &mut last_input, idle)? {
-                    menu::Out::Quit => return Ok(Outcome::Quit),
-                    menu::Out::Chapter(next) => return Ok(Outcome::Chapter(next)),
-                    menu::Out::Goto(i) => return Ok(Outcome::Goto(i)),
-                    menu::Out::Direction => return Ok(Outcome::Direction),
-                    menu::Out::Close => match r.show(d, cur, heading, false) {
-                        Ok(_) => failed = None,
-                        // Still the page that could not be shown (the book opened on it).
-                        Err(e) => show_failed(d, &mut fonts, cur.0, &e)?,
-                    },
-                    menu::Out::Jump(p) => {
-                        let fwd = p > cur.0;
-                        if r.needs_download(p) {
-                            show_loading(d, &mut fonts, p);
-                        }
-                        let t_show = Instant::now();
-                        match r.show(d, (p, 0), fwd, true) {
-                            Ok(np) => {
-                                (cur, heading, failed) = (np, fwd, None);
-                                bm.save(o, cur);
+                // The middle of the page (between the turn zones): the menu.
+                Gesture::Menu => {
+                    if fonts.is_none() {
+                        fonts = ui::Fonts::load().map_err(|e| elog!("menu: {e}")).ok();
+                    }
+                    let Some(f) = fonts.as_ref() else { continue };
+                    let info = menu::Info {
+                        title: ctx.title,
+                        page: cur.0,
+                        pages: o.pages.len(),
+                        chapters: ctx.chapters,
+                        current: ctx.current,
+                        rtl: !o.ltr,
+                        flip_dir: ctx.flip_dir,
+                    };
+                    match menu::run(d, t, f, &info, &mut last_input, idle)? {
+                        menu::Out::Quit => return Ok(Outcome::Quit),
+                        menu::Out::Chapter(next) => return Ok(Outcome::Chapter(next)),
+                        menu::Out::Goto(i) => return Ok(Outcome::Goto(i)),
+                        menu::Out::Direction => return Ok(Outcome::Direction),
+                        menu::Out::Close => match r.show(d, cur, heading, false) {
+                            Ok(_) => failed = None,
+                            // Still the page that could not be shown (the book opened on it).
+                            Err(e) => show_failed(d, &mut fonts, cur.0, &e)?,
+                        },
+                        menu::Out::Jump(p) => {
+                            let fwd = p > cur.0;
+                            if r.needs_download(p) {
+                                show_loading(d, &mut fonts, p);
                             }
-                            Err(e) => {
-                                show_failed(d, &mut fonts, p, &e)?;
-                                failed = Some(Failed::record(failed, (p, 0), fwd));
+                            let t_show = Instant::now();
+                            match r.show(d, (p, 0), fwd, true) {
+                                Ok(np) => {
+                                    (cur, heading, failed) = (np, fwd, None);
+                                    bm.save(o, cur);
+                                }
+                                Err(e) => {
+                                    show_failed(d, &mut fonts, p, &e)?;
+                                    failed = Some(Failed::record(failed, (p, 0), fwd));
+                                }
                             }
-                        }
-                        if t_show.elapsed() > Duration::from_millis(SLOW_PAGE_MS) {
-                            drop_stale_taps(t, &mut down_at)?;
+                            if t_show.elapsed() > Duration::from_millis(SLOW_PAGE_MS) {
+                                drop_stale_taps(t, &mut down_at)?;
+                            }
                         }
                     }
+                    // Touches during the menu belong to it.
+                    break;
                 }
-                // Touches during the menu belong to it.
-                break;
-            }
-            // Manga (RTL): tap left / swipe right advances. LTR mirrors both.
-            let (fwd, back) = if swipe {
-                let right = dx > 0;
-                (right != o.ltr, right == o.ltr)
-            } else {
-                let (left, right) = (mx < w * 2 / 5, mx > w * 3 / 5);
-                if o.ltr {
-                    (right, left)
-                } else {
-                    (left, right)
-                }
+                Gesture::Turn(fwd) => fwd,
             };
-            if !(fwd || back) {
-                continue;
-            }
             let after_error = failed.is_some();
             let last = failed.take();
             let target = target_after(&r, cur, last, fwd);
@@ -2867,6 +2898,38 @@ mod tests {
         let col = |x: usize| (0..g.h).map(|y| g.px[y * g.w + x] as f64).sum::<f64>() / g.h as f64;
         assert!(col(g.w / 10) < 10.0 && col(g.w * 9 / 10) > 245.0, "{} {}", col(g.w / 10), col(g.w * 9 / 10));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// What each touch does in the reader: swipes up and down turn whichever way the book
+    /// reads (up is forward, as on a long strip), wherever the finger is lifted.
+    #[test]
+    fn touches_in_the_reader() {
+        let (w, h) = (1272usize, 1696usize);
+        let ms = Duration::from_millis;
+        for ltr in [false, true] {
+            let g = |dx: i64, dy: i64, at: (usize, usize), held: u64| gesture(dx, dy, at, (w, h), ms(held), ltr);
+            // Taps: the left side is forward in manga order, the right side in book order.
+            assert_eq!(g(0, 0, (100, 900), 80), Gesture::Turn(!ltr));
+            assert_eq!(g(5, -5, (1200, 900), 80), Gesture::Turn(ltr));
+            assert_eq!(g(0, 0, (636, 900), 80), Gesture::Menu);
+            assert_eq!(g(0, 0, (636, 50), 80), Gesture::Quit);
+            assert_eq!(g(0, 0, (636, 900), 600), Gesture::Zoom);
+            // A long press that moved is not a zoom.
+            assert_eq!(g(300, 0, (1000, 900), 600), Gesture::Turn(!ltr));
+            // Sideways swipes: to the right is forward in manga order.
+            assert_eq!(g(400, 30, (1000, 900), 150), Gesture::Turn(!ltr));
+            assert_eq!(g(-400, -30, (300, 900), 150), Gesture::Turn(ltr));
+            // Up and down, lifted on either side or in the middle: up forward, down back.
+            for x in [100, 636, 1200] {
+                assert_eq!(g(10, -500, (x, 400), 200), Gesture::Turn(true), "up, lifted at {x}");
+                assert_eq!(g(-10, 500, (x, 1400), 200), Gesture::Turn(false), "down, lifted at {x}");
+            }
+            // Lifted at the top middle after a swipe up: still a turn, not the way out.
+            assert_eq!(g(0, -800, (636, 60), 200), Gesture::Turn(true));
+            // Diagonal and short moves stay taps where lifted.
+            assert_eq!(g(200, -200, (100, 900), 150), Gesture::Turn(!ltr));
+            assert_eq!(g(0, -150, (1200, 900), 150), Gesture::Turn(ltr));
+        }
     }
 
     #[test]
