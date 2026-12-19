@@ -2293,6 +2293,65 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// While the reader waits for a touch it makes the pages around the one shown: two ahead the
+    /// way it is going and one behind. So a tap either way finds its page made, with no need to
+    /// start on touch-down (which could not tell the way anyway), and turning round costs nothing.
+    /// Pages outside that window are let go.
+    #[test]
+    fn the_pages_either_side_are_made_before_the_next_tap() {
+        let dir = std::env::temp_dir().join(format!("kpw6-ahead-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut args = vec!["--no-crop".to_string()];
+        for i in 0..7 {
+            let p = dir.join(format!("{i}.png"));
+            let px = (0..64 * 96).map(|k| ((k * (i + 1)) % 251) as u8).collect();
+            ui::write_png(&Gray { w: 64, h: 96, px }, p.to_str().unwrap()).unwrap();
+            args.insert(i, p.to_string_lossy().into_owned());
+        }
+        let o = parse(&args).unwrap();
+        let (w, h) = (1272, 1696);
+        let mut r = Reader::new(&o, w, h);
+        let d = &mut NullScreen(Duration::ZERO);
+        // Idle until the window is all made, as flip_loop polls between touches.
+        let idle = |r: &mut Reader, cur: usize, fwd: bool| {
+            let t0 = Instant::now();
+            while r.tick(cur, fwd) {
+                assert!(t0.elapsed() < Duration::from_secs(60), "made ahead for a minute");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let kept = |r: &Reader| {
+            let mut k: Vec<usize> = r.cache.keys().copied().collect();
+            k.sort();
+            k
+        };
+        r.show(d, (2, 0), true, false).unwrap();
+        idle(&mut r, 2, true);
+        assert_eq!(kept(&r), [1, 2, 3, 4]);
+        // Forward twice, quickly: both made already.
+        assert_eq!(r.get(3, 0).unwrap(), "cache");
+        r.show(d, (3, 0), true, false).unwrap();
+        assert_eq!(r.get(4, 0).unwrap(), "cache");
+        r.show(d, (4, 0), true, false).unwrap();
+        idle(&mut r, 4, true);
+        assert_eq!(kept(&r), [3, 4, 5, 6]);
+        // Turning round: the page behind is made, and the window turns with the reader.
+        assert_eq!(r.get(3, 0).unwrap(), "cache");
+        r.show(d, (3, 0), false, false).unwrap();
+        idle(&mut r, 3, false);
+        assert_eq!(kept(&r), [1, 2, 3, 4]);
+        assert_eq!(r.get(2, 0).unwrap(), "cache");
+        r.show(d, (2, 0), false, false).unwrap();
+        assert_eq!(r.get(1, 0).unwrap(), "cache");
+        // And forward again from there: the one ahead was kept.
+        r.show(d, (1, 0), false, false).unwrap();
+        idle(&mut r, 1, false);
+        assert_eq!(kept(&r), [0, 1, 2]);
+        assert_eq!(r.get(2, 0).unwrap(), "cache");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_page_made_ahead_with_old_settings_is_not_shown() {
         // The only test that touches the page made ahead (a process-wide slot).
