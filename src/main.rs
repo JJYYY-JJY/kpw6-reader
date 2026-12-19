@@ -358,6 +358,21 @@ fn page_parts(g: &Gray, o: &Opts) -> Vec<pipeline::Rect> {
     }
 }
 
+/// The rows of long strip `r` in `g` that make each screen, at a (`w`, `h`) screen's width.
+fn strip_screens(g: &Gray, r: pipeline::Rect, w: usize, h: usize) -> Vec<(usize, usize)> {
+    let scale = w as f64 / r.w.max(1) as f64;
+    pipeline::strip_cuts(g, r, (h as f64 / scale).floor() as usize)
+}
+
+/// The levels every screen of a long strip is shown with: taken from the whole strip.
+fn strip_levels(g: &Gray, colour: bool, o: &Opts) -> (u8, u8) {
+    if o.levels {
+        pipeline::auto_levels(&pipeline::histogram(g), colour)
+    } else {
+        (0, 255)
+    }
+}
+
 /// Whether content box `r` is a long strip, shown one screen at a time at the screen's width.
 fn is_strip(r: pipeline::Rect, w: usize, h: usize, o: &Opts) -> bool {
     let scale = w as f64 / r.w.max(1) as f64;
@@ -497,9 +512,8 @@ fn prepare_from(page: &book::Page, w: usize, h: usize, o: &Opts, t: &mut Timings
         // time, all with the same levels (taken from the whole strip).
         let scale = w as f64 / r.w.max(1) as f64;
         if is_strip(r, w, h, o) {
-            let levels = if o.levels { pipeline::auto_levels(&pipeline::histogram(&g), colour) } else { (0, 255) };
-            let slice = (h as f64 / scale).floor() as usize;
-            let mut cuts = pipeline::strip_cuts(&g, r, slice);
+            let levels = strip_levels(&g, colour, o);
+            let mut cuts = strip_screens(&g, r, w, h);
             t.lap("strip", &mut lap);
             if parts_n == 1 && cuts.len() > STRIP_CHUNK {
                 // One chunk of it: the cuts are the same each time (same picture, same maths).
@@ -547,7 +561,8 @@ impl Zoom {
     const FACTOR: f64 = 2.0;
 
     /// Part `part` of page file `file`, centred where (fx, fy) (0..1 across the part as shown)
-    /// was pressed. Not for long strips (they are shown at the screen's width already).
+    /// was pressed. Of a long strip, `part` is the screen shown: its rows only, at twice the
+    /// screen's width.
     fn new(o: &Opts, file: usize, part: usize, fx: f64, fy: f64, w: usize, h: usize) -> Result<Zoom, String> {
         let mut t = Timings::default();
         let mut lap = Instant::now();
@@ -556,6 +571,21 @@ impl Zoom {
             .into_iter()
             .map(|p| if o.crop { pipeline::autocrop_in(&src, p, 235, 5, 12) } else { p })
             .collect();
+        if let [r] = rects[..] {
+            if is_strip(r, w, h, o) {
+                // The screen's rows, cut as when it was made; only they are kept (not the whole
+                // strip, which can be 40 MB), with the tone of the whole strip, as shown.
+                let (y0, y1) = *strip_screens(&src, r, w, h).get(part).ok_or("no such part")?;
+                let levels = strip_levels(&src, colour, o);
+                let mut rows = Gray { w: r.w, h: y1 - y0, px: Vec::with_capacity(r.w * (y1 - y0)) };
+                for y in y0..y1 {
+                    rows.px.extend_from_slice(&src.px[y * src.w + r.x..y * src.w + r.x + r.w]);
+                }
+                let rect = pipeline::Rect { x: 0, y: 0, w: rows.w, h: rows.h };
+                let (cx, cy) = (fx.clamp(0.0, 1.0) * rows.w as f64, fy.clamp(0.0, 1.0) * rows.h as f64);
+                return Ok(Zoom { file, part, src: rows, rect, levels, cx, cy });
+            }
+        }
         if rects.iter().any(|&r| is_strip(r, w, h, o)) {
             return Err("长条漫不放大".into());
         }
@@ -2274,15 +2304,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A long strip `w` wide and `h` tall: panels 360 rows tall with 40-row white gutters.
-    fn strip_file(dir: &Path, name: &str, w: usize, h: usize) -> std::path::PathBuf {
+    /// A long strip `w` wide and `h` tall: panels 360 rows tall (grays from `lo` to 199) with
+    /// 40-row gutters of `paper`.
+    fn strip_file(dir: &Path, name: &str, w: usize, h: usize, lo: usize, paper: u8) -> std::path::PathBuf {
         let px = (0..w * h)
             .map(|i| {
                 let (x, y) = (i % w, i / w);
                 if y % 400 >= 360 {
-                    255
+                    paper
                 } else {
-                    ((x * 7 + y * 3 + y / 400 * 13) % 200) as u8
+                    (lo + (x * 7 + y * 3 + y / 400 * 13) % (200 - lo)) as u8
                 }
             })
             .collect();
@@ -2328,7 +2359,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("kpw6-strip-chunks-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let f = strip_file(&dir, "strip.png", 240, 8000);
+        let f = strip_file(&dir, "strip.png", 240, 8000, 0, 255);
         let o = parse(&[f.to_str().unwrap().to_string()]).unwrap();
         let (w, h) = (1272, 1696);
         let all = prepare(&o.pages[0], w, h, &o, &mut Timings::default()).unwrap();
@@ -2369,13 +2400,57 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A long press on a screen of a long strip zooms that screen: its rows at twice the size,
+    /// the same as zooming that part of the whole strip, with the strip's tone. Only its rows are
+    /// held, and the view stays on them. A screen in a later chunk zooms the same way.
+    #[test]
+    fn a_screen_of_a_long_strip_zooms() {
+        let dir = std::env::temp_dir().join(format!("kpw6-strip-zoom-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Gray paper: the strip's tone makes it white.
+        let f = strip_file(&dir, "strip.png", 240, 8000, 0, 235);
+        let o = parse(&[f.to_str().unwrap().to_string()]).unwrap();
+        let (w, h) = (1272, 1696);
+        let n = prepare(&o.pages[0], w, h, &o, &mut Timings::default()).unwrap().len();
+        let full = img::decode::decode_gray_with(&std::fs::read(&f).unwrap(), o.webp, o.color).unwrap();
+        let whole = pipeline::Rect { x: 0, y: 0, w: full.w, h: full.h };
+        let r = if o.crop { pipeline::autocrop_in(&full, whole, 235, 5, 12) } else { whole };
+        let cuts = strip_screens(&full, r, w, h);
+        assert_eq!(cuts.len(), n);
+        let k = STRIP_CHUNK + 2;
+        let (y0, y1) = cuts[k];
+        let mut z = Zoom::new(&o, 0, k, 0.5, 0.5, w, h).unwrap();
+        assert_eq!((z.src.w, z.src.h), (r.w, y1 - y0));
+        assert!(z.src.px.len() * 10 < full.px.len(), "the whole strip held");
+        assert_eq!(z.levels, strip_levels(&full, false, &o));
+        assert!(z.levels != (0, 255), "levels {:?} change nothing", z.levels);
+        let g = z.render(w, h, &o);
+        assert!(g.w <= w && g.h <= h);
+        // The same part of the whole strip, zoomed the way a page is.
+        let rect = pipeline::Rect { x: r.x, y: y0, w: r.w, h: y1 - y0 };
+        let (cx, cy) = (r.x as f64 + 0.5 * r.w as f64, y0 as f64 + 0.5 * (y1 - y0) as f64);
+        let mut there = Zoom { file: 0, part: k, src: full, rect, levels: z.levels, cx, cy };
+        assert!(there.render(w, h, &o).px == g.px, "not that part of the strip");
+        // Twice the size it has on screen.
+        assert_eq!(z.view(w, h).0, 2.0 * w as f64 / r.w as f64);
+        // Moved far down: the view stops at the screen's last rows.
+        z.pan(0.0, 50.0, w, h);
+        let low = z.render(w, h, &o);
+        assert!(low.px != g.px && z.cy <= z.src.h as f64);
+        // Another screen, another picture; past the last there is none.
+        assert!(Zoom::new(&o, 0, k + 1, 0.5, 0.5, w, h).unwrap().render(w, h, &o).px != g.px);
+        assert!(Zoom::new(&o, 0, n, 0.5, 0.5, w, h).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A strip taller than 16384 pixels (but far under the 40 Mpx cap) opens, a chunk at a time.
     #[test]
     fn a_very_tall_strip_opens() {
         let dir = std::env::temp_dir().join(format!("kpw6-strip-tall-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let f = strip_file(&dir, "tall.png", 200, 40000);
+        let f = strip_file(&dir, "tall.png", 200, 40000, 0, 255);
         let o = parse(&[f.to_str().unwrap().to_string()]).unwrap();
         let m = prepare_from(&o.pages[0], 1272, 1696, &o, &mut Timings::default(), usize::MAX).unwrap();
         assert!(m.total > 100, "{} screens", m.total);
