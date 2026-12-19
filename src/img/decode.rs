@@ -176,6 +176,24 @@ pub fn jpeg_info(data: &[u8]) -> Result<String, String> {
     ))
 }
 
+/// Whether a JPEG's data ends before its image does (`Decoded::short`), checked cheaply at an
+/// eighth of the size: the entropy-coded data is all read, but little else is done. False for
+/// anything that is not a JPEG, or one that does not decode at all (reading it says so).
+pub fn jpeg_short(data: &[u8]) -> bool {
+    if !data.starts_with(&[0xFF, 0xD8]) {
+        return false;
+    }
+    let check = || -> Result<bool, String> {
+        let (mut dec, hdr) = turbo::Decoder::new(data, JPEG_MAX_MEMORY)?;
+        check_size("jpeg", hdr.width as u64, hdr.height as u64)?;
+        let (w, h, _) = dec.start(1, false)?;
+        let mut px = vec![0u8; w * h];
+        dec.decode_rows(&mut px, &mut [], 0, h)?;
+        Ok(dec.short_data())
+    };
+    check().unwrap_or(false)
+}
+
 /// The IJG quality (1..100) the first quantisation table matches best: its sum against the
 /// standard luminance table's, scaled the way libjpeg scales it. None without a DQT.
 pub fn jpeg_quality(data: &[u8]) -> Option<u32> {
@@ -1198,7 +1216,8 @@ mod tests {
         }
     }
 
-    /// Every .jpg under $KPW6_JPEG_CORPUS, subfolders too: none decodes as short. For a corpus of
+    /// Every .jpg under $KPW6_JPEG_CORPUS, subfolders too: none decodes as short, in a full
+    /// decode or in the download check (`jpeg_short`), whose time it reports. For a corpus of
     /// good files from many encoders (none should be short), e.g.
     /// `KPW6_JPEG_CORPUS=testdata/generated cargo test --release corpus_is -- --ignored`.
     #[test]
@@ -1214,7 +1233,13 @@ mod tests {
                 } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("jpg") || x.eq_ignore_ascii_case("jpeg"))
                 {
                     let data = std::fs::read(&p).unwrap();
+                    let t = std::time::Instant::now();
                     if let Ok(d) = decode_jpeg_page(&data, |_, _| 8, JPEG_MAX_MEMORY, 0, true) {
+                        let full = t.elapsed();
+                        let t = std::time::Instant::now();
+                        assert!(!jpeg_short(&data), "{}: short at an eighth", p.display());
+                        let (eighth, ratio) = (t.elapsed(), t.elapsed().as_secs_f64() / full.as_secs_f64());
+                        outln!("{}: full {full:.1?}, check {eighth:.1?} ({:.0}%)", p.display(), ratio * 100.0);
                         assert!(!d.short, "{}", p.display());
                         n += 1;
                     }

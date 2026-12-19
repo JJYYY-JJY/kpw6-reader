@@ -1430,7 +1430,7 @@ impl Download {
                                 let Some(Page::Remote(r)) = pages.get(next.fetch_add(1, Ordering::Relaxed)) else {
                                     return;
                                 };
-                                match r.ensure_cached() {
+                                match r.ensure_whole() {
                                     Ok(got) if !tried || got.is_some() => bump(&|s| s.pages += 1),
                                     Ok(_) => {}
                                     Err(e) => {
@@ -1592,7 +1592,7 @@ fn get_with(dir: &Path, rest: &[String], min_free: u64) -> Result<(), String> {
                 s.spawn(|| loop {
                     let k = next.fetch_add(1, Ordering::Relaxed);
                     let Some(Page::Remote(r)) = pages.get(k) else { return };
-                    match r.ensure_cached() {
+                    match r.ensure_whole() {
                         Ok(_) => done.fetch_add(1, Ordering::Relaxed),
                         Err(e) => {
                             elog!("  {e}");
@@ -1758,6 +1758,11 @@ pub(crate) mod tests {
                         } else if img.starts_with("flaky") && seen == 1 {
                             // A bad moment: the first time only.
                             (503, "text/plain", b"busy".to_vec())
+                        } else if img.starts_with("shortalways") || (img.starts_with("shortfirst") && seen == 1) {
+                            // A JPEG with its data ending early (end marker still there).
+                            (200, "image/jpeg", tests::short_jpeg())
+                        } else if img.starts_with("shortfirst") {
+                            (200, "image/jpeg", include_bytes!("../testdata/jpeg/huff.jpg").to_vec())
                         } else {
                             (200, "image/jpeg", format!("IMG:{img}").into_bytes())
                         }
@@ -2266,6 +2271,58 @@ pub(crate) mod tests {
     }
 
     /// A logged-in cache dir for comic bbbb… against the fake server.
+    /// testdata/jpeg/huff.jpg cut off at four fifths, its end marker put back: whole by its
+    /// ends, but its data ends early.
+    pub(crate) fn short_jpeg() -> Vec<u8> {
+        let good = include_bytes!("../testdata/jpeg/huff.jpg");
+        let mut b = good[..good.len() * 4 / 5].to_vec();
+        b.extend_from_slice(&[0xFF, 0xD9]);
+        b
+    }
+
+    /// Pages downloaded to keep (下载 in the app, `pica get`) whose JPEG data ends early are
+    /// downloaded again once while the network is up; the same again is kept (the server's own
+    /// copy). Only the page that came short is asked twice.
+    #[test]
+    fn downloads_kept_for_offline_ask_again_for_a_page_that_ends_early() {
+        let f = fake();
+        let dir = dl_dir(&f, "dl-short");
+        let id = "aaaaaaaaaaaaaaaaaaaaaaaa";
+        let good = include_bytes!("../testdata/jpeg/huff.jpg").to_vec();
+        assert!(crate::book::bytes_whole(&short_jpeg()) && crate::img::decode::jpeg_short(&short_jpeg()));
+        assert!(!crate::img::decode::jpeg_short(&good));
+        // Page lists saved before (each name says how the fake serves it).
+        let list = |order: u64| {
+            let edir = dir.join("cache").join(id).join(order.to_string());
+            std::fs::create_dir_all(&edir).unwrap();
+            let a = &f.api;
+            let tsv = format!(
+                "title\tC{order}\n0001.jpg\t{a}static/shortfirst-{order}.jpg\n0002.jpg\t{a}static/shortalways-{order}.jpg\n0003.jpg\t{a}static/plain-{order}.jpg\n"
+            );
+            std::fs::write(edir.join("pages.tsv"), tsv).unwrap();
+            edir
+        };
+        let check = |edir: &Path, order: u64| {
+            let hits = f.image_hits.lock().unwrap().clone();
+            let n = |name: String| hits.iter().filter(|h| **h == name).count();
+            assert_eq!(n(format!("shortfirst-{order}.jpg")), 2, "{hits:?}");
+            assert_eq!(n(format!("shortalways-{order}.jpg")), 2, "{hits:?}");
+            assert_eq!(n(format!("plain-{order}.jpg")), 1, "{hits:?}");
+            assert_eq!(std::fs::read(edir.join("0001.jpg")).unwrap(), good);
+            assert_eq!(std::fs::read(edir.join("0002.jpg")).unwrap(), short_jpeg());
+        };
+        // 下载 in the app.
+        let edir = list(1);
+        let d = Download::start(&dir, id, vec![1]).unwrap();
+        assert_eq!(finish(&d, 20).eps_done, 1);
+        check(&edir, 1);
+        // `kpw6 pica get`.
+        let edir = list(2);
+        get_with(&dir, &[id.to_string(), "2".into()], 0).unwrap();
+        check(&edir, 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     pub(crate) fn dl_dir(f: &Fake, name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("kpw6-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
