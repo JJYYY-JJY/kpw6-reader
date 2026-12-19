@@ -24,7 +24,10 @@ pub enum WebpDecoder {
     ImageWebp,
 }
 
-const MAX_DIM: usize = 16384;
+/// Longest side: JPEG's own limit in libjpeg. Long strips (webtoons) come tens of thousands of
+/// pixels tall and only a few hundred wide, well under `MAX_PIXELS`; the reader makes their
+/// screens a chunk at a time (main.rs `STRIP_CHUNK`).
+const MAX_DIM: usize = 65500;
 /// ~40 Mpx: a 40 MB Luma buffer plus crop/resample copies stays well inside the ~370 MB that is
 /// free on a 1 GB, swapless PW6 with the framework still running. That is one byte a pixel;
 /// colour routes hold more and are capped by `MAX_BYTES` as well.
@@ -1040,7 +1043,9 @@ mod tests {
     #[test]
     fn size_limits_apply_before_allocating() {
         let e = err(decode_gray(&with_size(fixture("huff.jpg"), 65000, 65000)));
-        assert!(e.contains("exceeds"), "{e}");
+        assert!(e.contains("Mpx"), "{e}");
+        assert!(check_size("png", MAX_DIM as u64 + 1, 8).unwrap_err().contains("exceeds"));
+        assert!(check_size("png", 8, MAX_DIM as u64).is_ok());
         let e = err(decode_gray(&with_size(fixture("huff.jpg"), 9000, 5000)));
         assert!(e.contains("Mpx"), "{e}");
         // Progressive files buffer every coefficient; that buffer is capped too.
