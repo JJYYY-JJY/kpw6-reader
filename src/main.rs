@@ -2676,6 +2676,56 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Left on a screen in a later chunk of a long strip (made a chunk at a time), the book opens
+    /// again on that same screen, showing what it showed; left on the last screen, on the last.
+    /// Turning back from there goes on screen by screen, across chunks.
+    #[test]
+    fn a_long_strip_reopens_on_the_screen_it_was_left_on() {
+        let dir = std::env::temp_dir().join(format!("kpw6-strip-resume-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("strip.jpg");
+        std::fs::copy(format!("{}/testdata/jpeg/strip420.jpg", env!("CARGO_MANIFEST_DIR")), &f).unwrap();
+        let state = dir.join("progress.txt");
+        let args = [f.to_str().unwrap().to_string(), "--state".into(), state.to_str().unwrap().to_string()];
+        let o = parse(&args).unwrap();
+        let (w, h) = (1272, 1696);
+        let all = prepare(&o.pages[0], w, h, &o, &mut Timings::default()).unwrap();
+        let n = all.len();
+        assert!(n > STRIP_CHUNK + 2, "{n} screens");
+        let d = &mut NullScreen(Duration::ZERO);
+        for left in [STRIP_CHUNK + 2, n - 1] {
+            // Read from the start to `left`, saving as the reader does on each turn.
+            let bm = Bookmark::new(&o, None);
+            let mut r = Reader::new(&o, w, h);
+            let mut p = r.show(d, (0, 0), true, false).unwrap();
+            while p.1 < left {
+                p = r.show(d, r.step(p, true).unwrap(), true, false).unwrap();
+                bm.save(&o, p);
+            }
+            assert_eq!(p, (0, left));
+            // Opened again: a new reader, the position read back.
+            let bm = Bookmark::new(&o, None);
+            assert_eq!(bm.position(&o), Some((0, left)));
+            let mut r = Reader::new(&o, w, h);
+            let p = r.show(d, bm.start(&o), true, false).unwrap();
+            assert_eq!(p, (0, left));
+            assert!(r.cache[&0].get(left).unwrap().unpack().px == all[left].px, "screen {left}");
+            // Back from there, screen by screen into the chunk before.
+            let mut q = p;
+            for k in (left - STRIP_CHUNK..left).rev() {
+                q = r.show(d, r.step(q, false).unwrap(), false, false).unwrap();
+                assert_eq!(q, (0, k));
+                assert!(r.cache[&0].get(k).unwrap().unpack().px == all[k].px, "screen {k}");
+            }
+        }
+        // Saved with more screens than the strip has now (made for another screen size): the last.
+        progress::Progress::new(&state, &o.files).save(0, 999, &o.pages[0].name()).unwrap();
+        let mut r = Reader::new(&o, w, h);
+        assert_eq!(r.show(d, Bookmark::new(&o, None).start(&o), true, false).unwrap(), (0, n - 1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A strip taller than 16384 pixels (but far under the 40 Mpx cap) opens, a chunk at a time.
     #[test]
     fn a_very_tall_strip_opens() {
