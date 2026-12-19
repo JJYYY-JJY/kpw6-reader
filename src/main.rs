@@ -1863,6 +1863,46 @@ mod tests {
     }
 
     #[test]
+    fn a_page_made_ahead_with_old_settings_is_not_shown() {
+        // The only test that touches the page made ahead (a process-wide slot).
+        let dir = std::env::temp_dir().join(format!("kpw6-warm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("p.png");
+        let px = (0..64 * 96).map(|i| (i % 64 * 4) as u8).collect();
+        ui::write_png(&Gray { w: 64, h: 96, px }, path.to_str().unwrap()).unwrap();
+        let args = |extra: &[&str]| {
+            let mut a = vec![path.to_str().unwrap().to_string(), "--no-crop".into()];
+            a.extend(extra.iter().map(|s| s.to_string()));
+            parse(&a).unwrap()
+        };
+        let (w, h) = (1272, 1696);
+        let (old, new) = (args(&[]), args(&["--gamma", "1.5"]));
+        // Made ahead and wanted with the same settings: used as it is.
+        let gen = warm_reset();
+        warm(&old.pages[0], w, h, &old, gen);
+        let mut r = Reader::new(&old, w, h);
+        assert_eq!(r.get(0).unwrap(), "warm");
+        // Made ahead, then the settings change (a new reader starts a new generation): made
+        // again with the new ones, not shown as made before.
+        let gen = warm_reset();
+        warm(&old.pages[0], w, h, &old, gen);
+        warm_reset();
+        let mut r = Reader::new(&new, w, h);
+        assert_eq!(r.get(0).unwrap(), "cold");
+        let fresh = prepare(&new.pages[0], w, h, &new, &mut Timings::default()).unwrap();
+        let stale = prepare(&old.pages[0], w, h, &old, &mut Timings::default()).unwrap();
+        assert!(stale[0].px != fresh[0].px, "the settings change nothing on this page");
+        assert!(r.cache[&0][0].px == fresh[0].px, "shown with the old settings");
+        // Finished after its generation ended (a slow decode): not kept for anyone.
+        let gen = warm_reset();
+        warm_reset();
+        warm(&old.pages[0], w, h, &old, gen);
+        assert_eq!(Reader::new(&old, w, h).get(0).unwrap(), "cold");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_book_with_no_pages_is_an_error_not_a_crash() {
         let dir = std::env::temp_dir().join(format!("kpw6-nopages-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
