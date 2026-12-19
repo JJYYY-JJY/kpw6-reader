@@ -693,6 +693,69 @@ fn quantize_fs(img: &mut Gray) {
 }
 
 /// Fraction (per mille) of "heavy black" pixels (< 32), used by the flash heuristic.
+/// A screen at the panel's 16 levels kept at 4 bits a pixel, half a `Gray`'s bytes: two pixels
+/// a byte, the first in the low nibble. Made from a `quantize16`d screen (whose values are all
+/// level·17) it unpacks exactly; any other value is kept as its nearest level.
+pub struct Packed {
+    pub w: usize,
+    pub h: usize,
+    pub px: Vec<u8>,
+    /// `dark_permille` of the screen, worked out while packing.
+    pub dark: u32,
+}
+
+impl Packed {
+    pub fn new(g: &Gray) -> Packed {
+        // Nearest level (exact for level·17).
+        const LEVEL: [u8; 256] = {
+            let mut t = [0u8; 256];
+            let mut v = 0;
+            while v < 256 {
+                t[v] = ((v * 15 + 127) / 255) as u8;
+                v += 1;
+            }
+            t
+        };
+        let mut px = Vec::with_capacity(g.px.len().div_ceil(2));
+        let mut pairs = g.px.chunks_exact(2);
+        for p in &mut pairs {
+            px.push(LEVEL[p[0] as usize] | LEVEL[p[1] as usize] << 4);
+        }
+        if let [last] = pairs.remainder() {
+            px.push(LEVEL[*last as usize]);
+        }
+        Packed { w: g.w, h: g.h, px, dark: dark_permille(g) }
+    }
+
+    /// Back to one byte a pixel, into `out` (resized to fit; its memory is used again).
+    pub fn unpack_into(&self, out: &mut Gray) {
+        // Each byte's two pixels as one little-endian pair: level·17 = level | level << 4.
+        const PAIR: [[u8; 2]; 256] = {
+            let mut t = [[0u8; 2]; 256];
+            let mut b = 0;
+            while b < 256 {
+                t[b] = [((b & 15) * 17) as u8, ((b >> 4) * 17) as u8];
+                b += 1;
+            }
+            t
+        };
+        let n = self.w * self.h;
+        (out.w, out.h) = (self.w, self.h);
+        out.px.resize(self.px.len() * 2, 0);
+        for (o, &b) in out.px.chunks_exact_mut(2).zip(&self.px) {
+            o.copy_from_slice(&PAIR[b as usize]);
+        }
+        out.px.truncate(n);
+    }
+
+    #[cfg(test)]
+    pub fn unpack(&self) -> Gray {
+        let mut g = Gray { w: 0, h: 0, px: Vec::new() };
+        self.unpack_into(&mut g);
+        g
+    }
+}
+
 pub fn dark_permille(img: &Gray) -> u32 {
     let n = img.px.iter().filter(|&&v| v < 32).count();
     (n * 1000 / img.px.len().max(1)) as u32
@@ -979,6 +1042,29 @@ mod tests {
 
     fn test_image(w: usize, h: usize, seed: u32) -> Gray {
         synth(w, h, seed)
+    }
+
+    /// A screen quantized to the 16 levels, with any dither, packs to half its bytes and unpacks
+    /// to exactly what it was (odd pixel counts too); a buffer used before is resized to fit.
+    #[test]
+    fn packed_screens_unpack_exactly() {
+        let mut out = Gray::new(500, 500, 7);
+        for (w, h) in [(1272, 1696), (37, 21), (1, 1), (3, 3)] {
+            for (k, dither) in [Dither::None, Dither::Bayer, Dither::BlueNoise, Dither::Fs].into_iter().enumerate() {
+                let mut g = test_image(w, h, 11 + k as u32);
+                quantize16(&mut g, dither);
+                let p = Packed::new(&g);
+                assert_eq!(p.px.len(), (w * h).div_ceil(2), "{w}x{h}");
+                assert_eq!(p.dark, dark_permille(&g));
+                p.unpack_into(&mut out);
+                assert!(out.w == w && out.h == h && out.px == g.px, "{w}x{h} {dither:?}");
+            }
+        }
+        // Every level, in both nibbles.
+        let g = Gray { w: 16, h: 2, px: (0..16u8).map(|l| l * 17).chain((0..16u8).rev().map(|l| l * 17)).collect() };
+        assert!(Packed::new(&g).unpack().px == g.px);
+        // A value between levels keeps the nearest.
+        assert_eq!(Packed::new(&Gray { w: 2, h: 1, px: vec![9, 250] }).unpack().px, [17, 255]);
     }
 
     #[test]
