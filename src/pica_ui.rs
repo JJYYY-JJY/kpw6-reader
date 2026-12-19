@@ -17,7 +17,7 @@ use crate::book::{self, Fetch, Remote};
 use crate::calib;
 use crate::hal::display::{wfm_by_name, Display};
 use crate::hal::input::{Phase, TouchDevice};
-use crate::img::decode::{decode_gray_with, WebpDecoder};
+use crate::img::decode::{decode_gray_noting, WebpDecoder};
 use crate::img::pipeline::{self, Filter, Gray};
 use crate::pica::{self, Client, Comic, Ep, Listing};
 use crate::pica_cli::{self, DlStatus, Download, Images};
@@ -727,11 +727,12 @@ impl Covers {
             let r = Remote { name: format!("cover {id}"), url, cache: self.dir.join(&id), fetch: self.fetch.clone() };
             let tx = self.tx.clone();
             std::thread::spawn(move || {
-                let decode = |b: Vec<u8>| {
+                // The cover at its size here, and whether its data ended early (gray from there).
+                let decode_noting = |b: Vec<u8>| {
                     let _turn = DecodeTurn::take();
-                    decode_gray_with(&b, WebpDecoder::Libwebp, true).map(|g| {
+                    decode_gray_noting(&b, WebpDecoder::Libwebp, true).map(|(g, short)| {
                         let (w, h) = pipeline::fit(g.w, g.h, 400, 540);
-                        if w < g.w {
+                        let g = if w < g.w {
                             pipeline::resample_rect(
                                 &g,
                                 pipeline::Rect { x: 0, y: 0, w: g.w, h: g.h },
@@ -741,9 +742,11 @@ impl Covers {
                             )
                         } else {
                             g
-                        }
+                        };
+                        (g, short)
                     })
                 };
+                let decode = |b: Vec<u8>| decode_noting(b).map(|(g, _)| g);
                 let g = match &local {
                     Some(p) => book::open(std::slice::from_ref(p))
                         .and_then(|pages| pages.first().ok_or("没有图片".to_string())?.read())
@@ -755,8 +758,14 @@ impl Covers {
                             Some(b) => b,
                             None => r.read()?,
                         };
-                        match decode(b) {
-                            Ok(g) => Ok(g),
+                        match decode_noting(b) {
+                            // Its data ends early (a piece missing, the rest gray): downloaded
+                            // once more; if that fails, or is the same, shown as it is.
+                            Ok((g, true)) if !r.short_seen() => {
+                                elog!("{}: data ends early; downloading it again", r.name);
+                                Ok(r.redownload().and_then(decode).unwrap_or(g))
+                            }
+                            Ok((g, _)) => Ok(g),
                             // The copy kept on disk does not decode (damaged inside, or not a
                             // picture): dropped and downloaded once more.
                             Err(e) if !downloaded => {
@@ -5939,6 +5948,63 @@ mod tests {
             assert_eq!(load(id), Some(8), "{id}");
             assert_eq!(net.1.load(std::sync::atomic::Ordering::SeqCst), before + 1, "{id}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A cover whose JPEG data ends early (a piece missing: gray from there, though its end marker
+    /// is there) is downloaded once more, kept or just downloaded, and shown whole; with the
+    /// server's own copy like that, it is shown as it is and not downloaded on every start.
+    #[test]
+    fn a_cover_missing_a_piece_is_downloaded_again_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex;
+        struct Net(Mutex<Vec<Vec<u8>>>, AtomicUsize);
+        impl Fetch for Net {
+            fn fetch(&self, _: &str) -> Result<Vec<u8>, String> {
+                self.1.fetch_add(1, Ordering::SeqCst);
+                let mut q = self.0.lock().unwrap();
+                Ok(if q.len() > 1 { q.remove(0) } else { q[0].clone() })
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("kpw6-cover-short-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("covers")).unwrap();
+        let good = include_bytes!("../testdata/jpeg/huff.jpg").to_vec();
+        let short = pica_cli::tests::short_jpeg();
+        let net = Arc::new(Net(Mutex::new(vec![good.clone()]), AtomicUsize::new(0)));
+        // As on a new start of the reader: a new Covers each time.
+        let load = |id: &str| {
+            let mut c = Covers::new(dir.join("covers"), net.clone());
+            c.want(id, "https://img.example/cover.jpg");
+            for _ in 0..500 {
+                c.poll();
+                if !c.busy() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            c.mem.get(id).map(|g| g.px.clone())
+        };
+        let hits = || net.1.load(Ordering::SeqCst);
+        let whole = load("good").unwrap();
+        assert_eq!(hits(), 1);
+        let reply = |v: Vec<Vec<u8>>| *net.0.lock().unwrap() = v;
+        // Kept short: downloaded once more, shown whole, kept whole.
+        std::fs::write(dir.join("covers").join("kept"), &short).unwrap();
+        assert!(load("kept").unwrap() == whole, "kept: still gray");
+        assert_eq!(hits(), 2);
+        assert_eq!(std::fs::read(dir.join("covers").join("kept")).unwrap(), good);
+        // Downloaded short once (a glitch): asked again at once, shown whole.
+        reply(vec![short.clone(), good.clone()]);
+        assert!(load("glitch").unwrap() == whole, "glitch: still gray");
+        assert_eq!(hits(), 4);
+        // The server's copy is short: shown as it is, and not asked for again.
+        reply(vec![short.clone()]);
+        let gray = load("broken").unwrap();
+        assert!(gray != whole, "the short copy decoded whole");
+        assert_eq!(hits(), 6);
+        assert!(load("broken").unwrap() == gray);
+        assert_eq!(hits(), 6, "downloaded again on every start");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
