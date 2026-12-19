@@ -127,13 +127,17 @@ pub fn decode_page_noting(data: &[u8], webp: WebpDecoder, color: bool) -> Result
     let alone = IN_FLIGHT.fetch_add(1, Ordering::Relaxed) == 0;
     let _guard = InFlight;
     if data.starts_with(&[0xFF, 0xD8]) {
-        return decode_jpeg_page(
+        let d = decode_jpeg_page(
             data,
             |_, _| 8,
             JPEG_MAX_MEMORY,
             if alone { SPLIT_MIN_PIXELS } else { usize::MAX },
             color,
-        );
+        )?;
+        return Ok(match jpeg_orientation(data) {
+            1 => d,
+            o => Decoded { gray: orient(&d.gray, o), chroma: orient_chroma(&d.chroma, d.gray.w, d.gray.h, o), ..d },
+        });
     }
     decode_other(data, webp, color).map(|(gray, chroma)| Decoded { gray, chroma, short: false })
 }
@@ -188,13 +192,113 @@ pub fn jpeg_info(data: &[u8]) -> Result<String, String> {
     ))
 }
 
-/// Rows `y0..y1` of a JPEG as `decode_page_noting` gives them (luma, and with `color` the chroma
+/// The EXIF Orientation (tag 0x0112) of a JPEG, 1..=8, as cameras and phones write it in an
+/// APP1 Exif segment before the image data: how the stored picture has to be turned (or
+/// mirrored) to be upright. 1 (as stored) when there is none or it cannot be read.
+pub fn jpeg_orientation(data: &[u8]) -> u8 {
+    let mut at = 2;
+    // Markers up to the first scan; the Exif segment comes right after SOI or APP0.
+    while let Some(&[0xFF, m, hi, lo]) = data.get(at..at + 4) {
+        if m == 0xDA || m == 0xD9 {
+            break;
+        }
+        let len = u16::from_be_bytes([hi, lo]) as usize;
+        if len < 2 {
+            break;
+        }
+        let seg = data.get(at + 4..at + 2 + len).unwrap_or(&[]);
+        if m == 0xE1 && seg.starts_with(b"Exif\0\0") {
+            return exif_orientation(&seg[6..]).unwrap_or(1);
+        }
+        at += 2 + len;
+    }
+    1
+}
+
+/// Orientation from the TIFF structure of an Exif segment: IFD0's 0x0112 entry, a SHORT.
+fn exif_orientation(t: &[u8]) -> Option<u8> {
+    let be = match t.get(..4)? {
+        [b'I', b'I', 42, 0] => false,
+        [b'M', b'M', 0, 42] => true,
+        _ => return None,
+    };
+    let u16at = |o: usize| -> Option<u16> {
+        let b = [*t.get(o)?, *t.get(o + 1)?];
+        Some(if be { u16::from_be_bytes(b) } else { u16::from_le_bytes(b) })
+    };
+    let u32at = |o: usize| -> Option<u32> {
+        let b = [*t.get(o)?, *t.get(o + 1)?, *t.get(o + 2)?, *t.get(o + 3)?];
+        Some(if be { u32::from_be_bytes(b) } else { u32::from_le_bytes(b) })
+    };
+    let ifd = u32at(4)? as usize;
+    let n = u16at(ifd)? as usize;
+    (0..n)
+        .find_map(|i| {
+            let e = ifd.checked_add(2 + 12 * i)?;
+            (u16at(e)? == 0x0112 && u16at(e + 2)? == 3).then(|| u16at(e + 8))?
+        })
+        .and_then(|o| u8::try_from(o).ok())
+        .filter(|o| (1..=8).contains(o))
+}
+
+/// Where pixel (x, y) of a picture turned by EXIF orientation `o` comes from in the stored
+/// `w`×`h` picture; the turned size is (w, h), or (h, w) for 5 to 8.
+fn oriented_from(o: u8, x: usize, y: usize, w: usize, h: usize) -> (usize, usize) {
+    match o {
+        2 => (w - 1 - x, y),
+        3 => (w - 1 - x, h - 1 - y),
+        4 => (x, h - 1 - y),
+        5 => (y, x),
+        6 => (y, h - 1 - x),
+        7 => (w - 1 - y, h - 1 - x),
+        8 => (w - 1 - y, x),
+        _ => (x, y),
+    }
+}
+
+/// `g` turned (or mirrored) upright as EXIF orientation `o` says.
+fn orient(g: &Gray, o: u8) -> Gray {
+    let (w, h) = (g.w, g.h);
+    let (ow, oh) = if o >= 5 { (h, w) } else { (w, h) };
+    let mut px = Vec::with_capacity(w * h);
+    for y in 0..oh {
+        px.extend((0..ow).map(|x| {
+            let (sx, sy) = oriented_from(o, x, y, w, h);
+            g.px[sy * w + sx]
+        }));
+    }
+    Gray { w: ow, h: oh, px }
+}
+
+/// The chroma (Cb,Cr pairs at half size, see img::color) of a `w`×`h` picture, turned as
+/// `orient` turns the picture: each pair is the one under the stored pixel that the turned
+/// pair's first pixel comes from (with an odd side mirrored, the 2×2 blocks do not line up).
+/// Empty stays empty.
+fn orient_chroma(c: &[u8], w: usize, h: usize, o: u8) -> Vec<u8> {
+    let cw = w.div_ceil(2);
+    if c.len() < cw * h.div_ceil(2) * 2 {
+        return Vec::new();
+    }
+    let (ow, oh) = if o >= 5 { (h, w) } else { (w, h) };
+    let mut out = Vec::with_capacity(ow.div_ceil(2) * oh.div_ceil(2) * 2);
+    for y in (0..oh).step_by(2) {
+        for x in (0..ow).step_by(2) {
+            let (sx, sy) = oriented_from(o, x, y, w, h);
+            let at = (sy / 2 * cw + sx / 2) * 2;
+            out.extend_from_slice(&c[at..at + 2]);
+        }
+    }
+    out
+}
+
+/// Rows `y0..y1` of a JPEG as `decode_page_noting` gives them/// Rows `y0..y1` of a JPEG as `decode_page_noting` gives them (luma, and with `color` the chroma
 /// of a colour file), without the work for the other rows: libjpeg only entropy-decodes the rows
 /// above and stops after `y1`. Decoding starts at row `top` <= `y0` (a row libjpeg can start at,
 /// even when there is chroma), so the rows given are `top..y1`. None for a file that cannot start
 /// part-way (progressive, arithmetic coded) or that is not a JPEG.
 pub fn decode_jpeg_rows(data: &[u8], color: bool, y0: usize, y1: usize) -> Result<Option<(Decoded, usize)>, String> {
-    if !data.starts_with(&[0xFF, 0xD8]) {
+    // A turned photo's rows are not the page's rows.
+    if !data.starts_with(&[0xFF, 0xD8]) || jpeg_orientation(data) != 1 {
         return Ok(None);
     }
     let (mut dec, hdr) = turbo::Decoder::new(data, JPEG_MAX_MEMORY)?;
@@ -764,6 +868,133 @@ fn find_plain_vp8_chunk(d: &[u8]) -> Option<&[u8]> {
 mod tests {
     use super::*;
     use crate::img::pipeline::{resample, Filter};
+
+    /// `data` (a JPEG) with an APP1 Exif segment saying Orientation `o`, in either byte order,
+    /// after a JFIF APP0 and before the rest, as cameras write it.
+    fn with_orientation(data: &[u8], o: u16, big_endian: bool) -> Vec<u8> {
+        let u16b = |v: u16| if big_endian { v.to_be_bytes() } else { v.to_le_bytes() };
+        let u32b = |v: u32| if big_endian { v.to_be_bytes() } else { v.to_le_bytes() };
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(if big_endian { b"MM" } else { b"II" });
+        tiff.extend_from_slice(&u16b(42));
+        tiff.extend_from_slice(&u32b(8));
+        // Two entries: an image description first, so the tag is not always the first.
+        tiff.extend_from_slice(&u16b(2));
+        tiff.extend_from_slice(&u16b(0x010E));
+        tiff.extend_from_slice(&u16b(2));
+        tiff.extend_from_slice(&u32b(4));
+        tiff.extend_from_slice(b"abc\0");
+        tiff.extend_from_slice(&u16b(0x0112));
+        tiff.extend_from_slice(&u16b(3));
+        tiff.extend_from_slice(&u32b(1));
+        tiff.extend_from_slice(&u16b(o));
+        tiff.extend_from_slice(&[0, 0]);
+        tiff.extend_from_slice(&u32b(0));
+        let mut out = data[..2].to_vec();
+        out.extend_from_slice(&[0xFF, 0xE0, 0, 16]);
+        out.extend_from_slice(b"JFIF\0\x01\x01\0\0\x01\0\x01\0\0");
+        out.extend_from_slice(&[0xFF, 0xE1]);
+        out.extend_from_slice(&((2 + 6 + tiff.len()) as u16).to_be_bytes());
+        out.extend_from_slice(b"Exif\0\0");
+        out.extend_from_slice(&tiff);
+        out.extend_from_slice(&data[2..]);
+        out
+    }
+
+    /// A photo's EXIF Orientation turns the page as the standard says: as PIL's exif_transpose,
+    /// composed here of transposes and flips, gray and colour alike; values outside 1..=8 and
+    /// damaged segments are taken as upright.
+    #[test]
+    fn exif_orientation_turns_the_page() {
+        let t = |g: &Gray| Gray {
+            w: g.h,
+            h: g.w,
+            px: (0..g.w).flat_map(|x| (0..g.h).map(move |y| (x, y))).map(|(x, y)| g.px[y * g.w + x]).collect(),
+        };
+        let fh = |g: &Gray| Gray {
+            w: g.w,
+            h: g.h,
+            px: (0..g.h).flat_map(|y| (0..g.w).rev().map(move |x| (x, y))).map(|(x, y)| g.px[y * g.w + x]).collect(),
+        };
+        let fv = |g: &Gray| Gray { w: g.w, h: g.h, px: (0..g.h).rev().flat_map(|y| g.row(y).to_vec()).collect() };
+        for name in ["huff.jpg", "gray.jpg", "prog420.jpg", "rgb444.jpg"] {
+            let data = fixture(name);
+            let plain = decode_gray(&data).unwrap();
+            let want = |o: u16| match o {
+                2 => fh(&plain),
+                3 => fv(&fh(&plain)),
+                4 => fv(&plain),
+                5 => t(&plain),
+                6 => fh(&t(&plain)),
+                7 => fv(&fh(&t(&plain))),
+                8 => fv(&t(&plain)),
+                _ => plain.clone(),
+            };
+            for o in 0..=9 {
+                for be in [false, true] {
+                    let got = decode_gray(&with_orientation(&data, o, be)).unwrap();
+                    let w = want(o);
+                    assert_eq!((got.w, got.h), (w.w, w.h), "{name} orientation {o}");
+                    assert!(got.px == w.px, "{name} orientation {o} big-endian {be}");
+                }
+            }
+            // Colour: the chroma keeps its size for the turned page.
+            for o in 1..=8 {
+                let (g, c) = decode_page(&with_orientation(&data, o, false), WebpDecoder::Libwebp, true).unwrap();
+                assert!(c.is_empty() || c.len() == g.w.div_ceil(2) * g.h.div_ceil(2) * 2, "{name} {o}");
+            }
+            // Rows alone are not decoded from a turned file (the caller decodes it whole).
+            assert!(decode_jpeg_rows(&with_orientation(&data, 6, false), false, 0, 4).unwrap().is_none());
+            if name != "prog420.jpg" {
+                assert!(decode_jpeg_rows(&with_orientation(&data, 1, false), false, 0, 4).unwrap().is_some());
+            }
+        }
+        // The chroma turns with the luma: on an even-sized page, each half-size plane turns
+        // exactly as the page does.
+        let data = fixture("strip420.jpg");
+        let planes = |c: &[u8], w: usize, h: usize| -> [Gray; 2] {
+            let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+            [0, 1].map(|k| Gray { w: cw, h: ch, px: c.chunks_exact(2).map(|p| p[k]).collect() })
+        };
+        let (g, c) = decode_page(&data, WebpDecoder::Libwebp, true).unwrap();
+        assert!(g.w % 2 == 0 && g.h % 2 == 0 && !c.is_empty());
+        let upright = planes(&c, g.w, g.h);
+        for o in 2..=8 {
+            let (tg, tc) = decode_page(&with_orientation(&data, o, true), WebpDecoder::Libwebp, true).unwrap();
+            for (k, p) in planes(&tc, tg.w, tg.h).iter().enumerate() {
+                let u = &upright[k];
+                let w = match o {
+                    2 => fh(u),
+                    3 => fv(&fh(u)),
+                    4 => fv(u),
+                    5 => t(u),
+                    6 => fh(&t(u)),
+                    7 => fv(&fh(&t(u))),
+                    _ => fv(&t(u)),
+                };
+                assert!((p.w, p.h) == (w.w, w.h) && p.px == w.px, "strip420 orientation {o}, plane {k}");
+            }
+        }
+
+        // A segment cut short or pointing past its end: upright, and no panic.
+        let data = fixture("huff.jpg");
+        let plain = decode_gray(&data).unwrap();
+        let good = with_orientation(&data, 6, false);
+        let app1 = good.windows(2).position(|w| w == [0xFF, 0xE1]).unwrap();
+        for cut in 0..40 {
+            let mut bad = good.clone();
+            // Shorten what the segment says it holds: the rest is then read as markers or data.
+            let len = (cut as u16 + 2).to_be_bytes();
+            bad[app1 + 2..app1 + 4].copy_from_slice(&len);
+            let _ = decode_gray(&bad);
+            let mut odd = good.clone();
+            odd[app1 + 4 + 6 + 4..app1 + 4 + 6 + 8].copy_from_slice(&(cut as u32 * 1000).to_le_bytes());
+            let g = decode_gray(&odd).unwrap();
+            if cut != 0 {
+                assert_eq!((g.w, g.h), (plain.w, plain.h), "IFD offset {}", cut * 1000);
+            }
+        }
+    }
 
     fn fixture(name: &str) -> Vec<u8> {
         let p = format!("{}/testdata/jpeg/{name}", env!("CARGO_MANIFEST_DIR"));
