@@ -420,6 +420,43 @@ fn method_note(m: u16) -> String {
     format!("图片用 {name} 压缩，这里读不了：在电脑上重新打包，压缩方式选“存储”或“标准（Deflate）”")
 }
 
+/// How many times the reader is waiting, now, for a page it has to download to show.
+static READER_WAITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Held while the reader waits for a page it has to download: background downloads give way
+/// (see [`give_way`]) until it is dropped.
+pub struct ReaderWaits(());
+
+pub fn reader_waits() -> ReaderWaits {
+    READER_WAITS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    ReaderWaits(())
+}
+
+impl Drop for ReaderWaits {
+    fn drop(&mut self) {
+        READER_WAITS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// How many waits [`reader_waits`] has open now (tests).
+#[cfg(test)]
+pub fn readers_waiting() -> usize {
+    READER_WAITS.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Called by background downloads (a chapter's pages ahead, the download queue, the next
+/// chapter's first pages) before they start a page: while the reader waits for a page it has to
+/// download, they start none, so on a slow network that page has the link to itself instead of
+/// a fifth of it (downloads already running finish). Returns at once otherwise, or when `stop`
+/// is set.
+pub fn give_way(stop: &std::sync::atomic::AtomicBool) {
+    while READER_WAITS.load(std::sync::atomic::Ordering::Acquire) > 0
+        && !stop.load(std::sync::atomic::Ordering::Relaxed)
+    {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
 /// Archives read as books.
 pub const ARCHIVE_EXT: [&str; 3] = ["cbz", "zip", "epub"];
 
