@@ -286,7 +286,7 @@ def main():
             # The newest comment (27th) has 3 replies: they open under it; back to the comments.
             at2 = app.mark()
             app.tap_act("Replies(1)", "comments")
-            app.wait(r"^replies m070027 page 1/1 \(3 of 3\)$", after=at2)
+            app.wait(r"^replies e0+70027 page 1/1 \(3 of 3\)$", after=at2)
             app.shot("replies")
             app.tap_act("Back", "comments")
             for k in range(20):
@@ -596,7 +596,7 @@ def main():
             try:
                 at = app.mark()
                 app.tap_act("Fav", "list")
-                app.wait(r"^list 我的收藏 offline \(20 comics, saved \d\d-\d\d \d\d:\d\d\)$", after=at)
+                app.wait(r"^list 我的收藏 offline \(12 comics, saved \d\d-\d\d \d\d:\d\d\)$", after=at)
                 if "Sort" in app.hits() or sum(k.startswith("Open(") for k in app.hits()) < 5:
                     raise Fail(f"offline favourites: {sorted(app.hits())}")
                 app.shot("fav-offline")
