@@ -911,7 +911,7 @@ fn read_central_directory(path: &Path) -> Result<Vec<Entry>, String> {
         if p + 46 + nlen + xlen + clen > cd.len() {
             return Err("corrupt ZIP (entry runs past the central directory)".into());
         }
-        let name = String::from_utf8_lossy(&cd[p + 46..p + 46 + nlen]).into_owned();
+        let name = entry_name(&cd[p + 46..p + 46 + nlen], flags, &cd[p + 46 + nlen..p + 46 + nlen + xlen]);
         let mut e = Entry {
             name,
             method,
@@ -932,6 +932,73 @@ fn read_central_directory(path: &Path) -> Result<Vec<Entry>, String> {
         out.push(e);
     }
     Ok(out)
+}
+
+/// An entry's name from its bytes as the archive meant them: UTF-8 when the "UTF-8" flag (bit
+/// 11) says so, when an Info-ZIP Unicode Path field gives the UTF-8 name of these very bytes, or
+/// when they are UTF-8 anyway (macOS and Info-ZIP write it without the flag); otherwise GBK,
+/// as Chinese Windows writes names (Explorer's compressed folders, older WinRAR), where a
+/// UTF-8 read would make every character a replacement character: chapters would lose their
+/// numbers and their order, and two names could become one (progress is kept by name).
+fn entry_name(raw: &[u8], flags: u16, extra: &[u8]) -> String {
+    if flags & 0x800 != 0 {
+        return String::from_utf8_lossy(raw).into_owned();
+    }
+    if let Some(name) = unicode_path(extra, raw) {
+        return name;
+    }
+    match std::str::from_utf8(raw) {
+        Ok(s) => s.to_string(),
+        Err(_) => gbk_decode(raw),
+    }
+}
+
+/// The Info-ZIP Unicode Path extra field (0x7075): version 1, the CRC-32 of the name it stands
+/// for, then that name in UTF-8. A field for other bytes (the entry renamed since) is ignored.
+fn unicode_path(mut extra: &[u8], raw: &[u8]) -> Option<String> {
+    while extra.len() >= 4 {
+        let (id, len) = (u16le(extra, 0), u16le(extra, 2) as usize);
+        let body = extra.get(4..4 + len)?;
+        if id == 0x7075 && len >= 5 && body[0] == 1 && u32le(body, 1) == crc32(raw) {
+            return std::str::from_utf8(&body[5..]).ok().map(String::from);
+        }
+        extra = &extra[4 + len..];
+    }
+    None
+}
+
+/// GBK (code page 936) to text. A byte that starts no GBK character is kept as its own
+/// private-use character (U+F700 + byte), so different names stay different.
+fn gbk_decode(b: &[u8]) -> String {
+    static TABLE: &[u8] = include_bytes!("../assets/gbk.bin");
+    let keep = |x: u8| char::from_u32(0xF700 + x as u32).unwrap_or('\u{FFFD}');
+    let mut out = String::with_capacity(b.len() * 3 / 2);
+    let mut i = 0;
+    while i < b.len() {
+        let x = b[i];
+        if x < 0x80 {
+            out.push(x as char);
+        } else if x == 0x80 {
+            out.push('€');
+        } else {
+            let c = b
+                .get(i + 1)
+                .filter(|&&t| (0x40..=0xFE).contains(&t) && x != 0xFF)
+                .map(|&t| (x as usize - 0x81) * 191 + (t as usize - 0x40))
+                .map(|k| u16::from_le_bytes([TABLE[2 * k], TABLE[2 * k + 1]]))
+                .filter(|&u| u != 0)
+                .and_then(|u| char::from_u32(u as u32));
+            match c {
+                Some(c) => {
+                    out.push(c);
+                    i += 1;
+                }
+                None => out.push(keep(x)),
+            }
+        }
+        i += 1;
+    }
+    out
 }
 
 fn read_entry(path: &Path, e: &Entry) -> Result<Vec<u8>, String> {
@@ -1267,14 +1334,24 @@ pub(crate) mod tests {
 
     /// Minimal ZIP writer for the tests: (name, data, deflate?) entries.
     pub(crate) fn zip(entries: &[(&str, &[u8], bool)]) -> Vec<u8> {
+        let raw: Vec<RawEntry> = entries.iter().map(|&(n, d, z)| (n.as_bytes(), d, z, 0, &[][..])).collect();
+        zip_raw(&raw)
+    }
+
+    /// (name, data, deflate?, general-purpose flags, central directory extra field).
+    type RawEntry<'a> = (&'a [u8], &'a [u8], bool, u16, &'a [u8]);
+
+    /// As [`zip`], with each name as bytes, its flags and its extra field.
+    fn zip_raw(entries: &[RawEntry]) -> Vec<u8> {
         let (mut out, mut cd) = (Vec::new(), Vec::new());
-        for &(name, data, deflate) in entries {
+        for &(name, data, deflate, flags, extra) in entries {
             let comp = if deflate { miniz_oxide::deflate::compress_to_vec(data, 6) } else { data.to_vec() };
             let off = out.len() as u32;
             let method: u16 = if deflate { 8 } else { 0 };
             let mut h = Vec::new();
             h.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
-            h.extend_from_slice(&[20, 0, 0, 0]);
+            h.extend_from_slice(&[20, 0]);
+            h.extend_from_slice(&flags.to_le_bytes());
             h.extend_from_slice(&method.to_le_bytes());
             h.extend_from_slice(&[0; 4]);
             h.extend_from_slice(&crc32(data).to_le_bytes());
@@ -1283,21 +1360,24 @@ pub(crate) mod tests {
             h.extend_from_slice(&(name.len() as u16).to_le_bytes());
             h.extend_from_slice(&3u16.to_le_bytes()); // 3 bytes of local extra, absent from the CD
             out.extend_from_slice(&h);
-            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(name);
             out.extend_from_slice(&[0xAA; 3]);
             out.extend_from_slice(&comp);
             let mut c = Vec::new();
             c.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
-            c.extend_from_slice(&[20, 0, 20, 0, 0, 0]);
+            c.extend_from_slice(&[20, 0, 20, 0]);
+            c.extend_from_slice(&flags.to_le_bytes());
             c.extend_from_slice(&method.to_le_bytes());
             c.extend_from_slice(&[0; 4]);
             c.extend_from_slice(&crc32(data).to_le_bytes());
             c.extend_from_slice(&(comp.len() as u32).to_le_bytes());
             c.extend_from_slice(&(data.len() as u32).to_le_bytes());
             c.extend_from_slice(&(name.len() as u16).to_le_bytes());
-            c.extend_from_slice(&[0; 12]);
+            c.extend_from_slice(&(extra.len() as u16).to_le_bytes());
+            c.extend_from_slice(&[0; 10]);
             c.extend_from_slice(&off.to_le_bytes());
-            c.extend_from_slice(name.as_bytes());
+            c.extend_from_slice(name);
+            c.extend_from_slice(extra);
             cd.extend_from_slice(&c);
         }
         let cd_off = out.len() as u32;
@@ -1312,6 +1392,91 @@ pub(crate) mod tests {
         out.extend_from_slice(&5u16.to_le_bytes());
         out.extend_from_slice(b"hello");
         out
+    }
+
+    /// Names as Chinese Windows writes them (GBK, no UTF-8 flag) read as the characters they
+    /// are: each one distinct, chapters in order, and an EPUB's spine still finds its pages.
+    #[test]
+    fn names_zipped_on_chinese_windows_read_as_chinese() {
+        let d = tmpdir("gbk");
+        let gbk = |s: &str| -> Vec<u8> {
+            s.chars()
+                .flat_map(|c| match c {
+                    '第' => vec![0xB5, 0xDA],
+                    '一' => vec![0xD2, 0xBB],
+                    '二' => vec![0xB6, 0xFE],
+                    '十' => vec![0xCA, 0xAE],
+                    '话' => vec![0xBB, 0xB0],
+                    '封' => vec![0xB7, 0xE2],
+                    '面' => vec![0xC3, 0xE6],
+                    c => vec![c as u8],
+                })
+                .collect()
+        };
+        // The archive lists them backwards, so only the names can put them in order.
+        let names = ["第十话/001.jpg", "第二话/002.jpg", "第二话/001.jpg", "第一话/002.jpg", "第一话/001.jpg"];
+        let raw: Vec<Vec<u8>> = names.iter().map(|n| gbk(n)).collect();
+        let entries: Vec<RawEntry> =
+            raw.iter().zip(names).map(|(r, n)| (&r[..], n.as_bytes(), false, 0, &[][..])).collect();
+        let p = d.join("gbk.cbz");
+        std::fs::write(&p, zip_raw(&entries)).unwrap();
+        let pages = open(&[p.to_string_lossy().into_owned()]).unwrap();
+        let got: Vec<String> = pages.iter().map(|p| p.name().split_once(':').unwrap().1.to_string()).collect();
+        assert_eq!(got, ["第一话/001.jpg", "第一话/002.jpg", "第二话/001.jpg", "第二话/002.jpg", "第十话/001.jpg"]);
+        for (page, name) in pages.iter().zip(&got) {
+            assert_eq!(page.read().unwrap(), name.as_bytes());
+        }
+
+        // UTF-8 with the flag, UTF-8 without it (macOS, Info-ZIP), and GBK with an Info-ZIP
+        // Unicode Path field giving the UTF-8 name (here of plain "cover.jpg"), all read as
+        // the archive means them.
+        let mut field = vec![0x75, 0x70];
+        let up = "封面.jpg".as_bytes();
+        field.extend_from_slice(&((5 + up.len()) as u16).to_le_bytes());
+        field.push(1);
+        field.extend_from_slice(&crc32(b"cover.jpg").to_le_bytes());
+        field.extend_from_slice(up);
+        // A field whose name was written for other bytes (renamed since) is not used.
+        let mut stale = field.clone();
+        stale[5] ^= 1;
+        let (b, c, e) = (gbk("第一话.jpg"), gbk("第二话.jpg"), gbk("第十话.jpg"));
+        let entries: Vec<RawEntry> = vec![
+            ("1 一.jpg".as_bytes(), b"a", false, 0x800, &[][..]),
+            ("2 二.jpg".as_bytes(), b"b", false, 0, &[][..]),
+            (b"cover.jpg", b"c", false, 0, &field),
+            (&b, b"d", false, 0, &stale),
+            // Bytes that are not GBK either stay distinct, not one replacement character.
+            (&[b'x', 0xFF, b'.', b'j', b'p', b'g'][..], b"e", false, 0, &[][..]),
+            (&[b'x', 0x80, 0x7F, b'.', b'j', b'p', b'g'][..], b"f", false, 0, &[][..]),
+            (&c, b"g", false, 0, &[][..]),
+            (&e, b"h", false, 0, &[][..]),
+        ];
+        std::fs::write(&p, zip_raw(&entries)).unwrap();
+        let pages = open(&[p.to_string_lossy().into_owned()]).unwrap();
+        let got: Vec<String> = pages.iter().map(|p| p.name().split_once(':').unwrap().1.to_string()).collect();
+        assert_eq!(got.len(), 8);
+        assert_eq!(got[..2], ["1 一.jpg", "2 二.jpg"]);
+        assert!(got[2..4].iter().all(|n| n.starts_with('x') && !n.contains('\u{FFFD}')), "{got:?}");
+        assert_ne!(got[2], got[3]);
+        assert_eq!(got[4..], ["封面.jpg", "第一话.jpg", "第二话.jpg", "第十话.jpg"]);
+
+        // An EPUB packed the same way: its package names the pages in UTF-8.
+        let opf = r#"<package><manifest><item id="p1" href="%E7%AC%AC%E4%BA%8C%E8%AF%9D.jpg" media-type="image/jpeg"/><item id="p2" href="第一话.jpg" media-type="image/jpeg"/></manifest><spine><itemref idref="p1"/><itemref idref="p2"/></spine></package>"#;
+        let container = r#"<container><rootfiles><rootfile full-path="书.opf"/></rootfiles></container>"#;
+        let opf_name = [0xCA, 0xE9, b'.', b'o', b'p', b'f'];
+        let entries: Vec<RawEntry> = vec![
+            (b"mimetype", b"application/epub+zip", false, 0, &[][..]),
+            (b"META-INF/container.xml", container.as_bytes(), true, 0, &[][..]),
+            (&opf_name[..], opf.as_bytes(), true, 0, &[][..]),
+            (&b, b"1", false, 0, &[][..]),
+            (&c, b"2", false, 0, &[][..]),
+        ];
+        let p = d.join("gbk.epub");
+        std::fs::write(&p, zip_raw(&entries)).unwrap();
+        let pages = open(&[p.to_string_lossy().into_owned()]).unwrap();
+        let read: Vec<Vec<u8>> = pages.iter().map(|p| p.read().unwrap()).collect();
+        assert_eq!(read, [b"2".to_vec(), b"1".to_vec()]);
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     fn tmpdir(tag: &str) -> PathBuf {
