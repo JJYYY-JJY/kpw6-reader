@@ -1941,6 +1941,54 @@ mod tests {
     }
 
     #[test]
+    fn a_downloaded_page_that_does_not_decode_is_downloaded_again_when_tried_again() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Net(Vec<u8>, AtomicUsize);
+        impl book::Fetch for Net {
+            fn fetch(&self, _: &str) -> Result<Vec<u8>, String> {
+                self.1.fetch_add(1, Ordering::SeqCst);
+                Ok(self.0.clone())
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("kpw6-redownload-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("good.png");
+        let px = (0..64 * 96).map(|i| (i * 7 % 251) as u8).collect();
+        ui::write_png(&Gray { w: 64, h: 96, px }, src.to_str().unwrap()).unwrap();
+        let png = std::fs::read(&src).unwrap();
+        // On disk from an earlier download: whole by its start and end (PNG signature, IEND),
+        // but its image data is garbage (a server that sent a broken picture once).
+        let cache = dir.join("0000.png");
+        let mut broken = png.clone();
+        let mid = broken.len() / 2;
+        broken[mid - 40..mid + 40].fill(0x55);
+        std::fs::write(&cache, &broken).unwrap();
+        assert!(book::cached_whole(&cache), "the broken copy should look whole");
+        let net = std::sync::Arc::new(Net(png.clone(), AtomicUsize::new(0)));
+        let mut o = parse(&[src.to_str().unwrap().to_string()]).unwrap();
+        o.pages = vec![book::Page::Remote(std::sync::Arc::new(book::Remote {
+            name: "c/1/0000.png".into(),
+            url: "http://x/0.png".into(),
+            cache: cache.clone(),
+            fetch: net.clone(),
+        }))];
+        let mut r = Reader::new(&o, 1272, 1696);
+        let d = &mut NullScreen(Duration::ZERO);
+        // Shown: it does not decode (its error page), and the broken copy goes.
+        assert!(r.show(d, (0, 0), true, false).is_err());
+        assert!(!cache.exists(), "the broken copy was kept");
+        assert_eq!(net.1.load(Ordering::SeqCst), 0);
+        // Turned to again (the retry after an error page): downloaded once more, and shown.
+        let failed = Some(Failed::record(None, (0, 0), true));
+        let target = target_after(&r, (0, 0), failed, true).unwrap();
+        assert_eq!(r.show(d, target, true, true).unwrap(), (0, 0));
+        assert_eq!(net.1.load(Ordering::SeqCst), 1);
+        assert_eq!(std::fs::read(&cache).unwrap(), png);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_broken_picture_is_turned_past() {
         let dir = std::env::temp_dir().join(format!("kpw6-broken-page-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
