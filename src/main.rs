@@ -282,9 +282,9 @@ fn parse(args: &[String]) -> Result<Opts, String> {
 /// A landscape image (a two-page spread) becomes two pages in reading order unless --no-split.
 /// A page file read, decoded and made gray; and whether it was in colour.
 fn decode_source(page: &book::Page, o: &Opts, t: &mut Timings, lap: &mut Instant) -> Result<(Gray, bool), String> {
-    let (data, kept) = match page {
+    let (data, got) = match page {
         book::Page::Remote(r) => r.read_noting()?,
-        _ => (page.read()?, false),
+        _ => (page.read()?, book::Got::Kept),
     };
     t.lap("read", lap);
     let decode = |data: &[u8]| {
@@ -299,19 +299,16 @@ fn decode_source(page: &book::Page, o: &Opts, t: &mut Timings, lap: &mut Instant
     let mut d = decode(&data)?;
     drop(data);
     if d.short {
-        // Its data ends early (the rest would be gray): a kept copy missing a piece inside is
-        // downloaded again; one just downloaded, or with no network, is shown as it is.
+        // Its data ends early (the rest would be gray, though the end marker can be there): a
+        // download is downloaded again once. A cut-short copy (its download failed) has its own
+        // retry; with Wi-Fi off, or the server's own copy like that, it is shown as it is.
         let why = match page {
-            book::Page::Remote(r) if !kept => {
-                // Just downloaded like that (or a cut-short copy, the download having failed).
-                r.note_short();
-                "not downloaded again"
-            }
-            book::Page::Remote(_) if pica::wifi_down() => "Wi-Fi is off",
-            book::Page::Remote(r) if !r.short_seen() => match r.redownload() {
+            book::Page::Remote(_) if got == book::Got::CutShort => "the download failed",
+            book::Page::Remote(r) if r.short_seen() => "downloaded again already",
+            book::Page::Remote(_) if got == book::Got::Kept && pica::wifi_down() => "Wi-Fi is off",
+            book::Page::Remote(r) => match r.redownload() {
                 Ok(b) => {
                     elog!("{}: data ended early; downloaded again", page.name());
-                    r.note_short();
                     d = decode(&b)?;
                     ""
                 }
@@ -320,7 +317,7 @@ fn decode_source(page: &book::Page, o: &Opts, t: &mut Timings, lap: &mut Instant
                     ""
                 }
             },
-            _ => "not downloaded again",
+            _ => "not a download",
         };
         if !why.is_empty() {
             elog!("{}: data ends early, shown as it is ({why})", page.name());
@@ -2023,10 +2020,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A kept page whose data ends early inside (a piece missing, so its end marker is there and
-    /// it looks whole) shows gray from there on. It is downloaded again once; with no network it
-    /// is still shown as it is, and a download that is broken the same way (the server's own
-    /// copy) is shown without being downloaded again on every view.
+    /// A page whose data ends early inside (a piece missing, so its end marker is there and it
+    /// looks whole) shows gray from there on. It is downloaded again once, kept or just
+    /// downloaded; with no network it is shown as it is, and if the server's own copy is like
+    /// that it is shown without being downloaded again on every view.
     #[test]
     fn a_kept_page_missing_a_piece_is_downloaded_again_once() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2084,18 +2081,39 @@ mod tests {
         assert!(show(&page("0002.jpg"))[0].px == whole[0].px);
         assert_eq!(hits(), 3);
 
-        // The server sends it broken: shown as it is once downloaded, and not downloaded again
-        // when it is next made from the kept copy.
+        // The server sends it broken: downloaded, at once again, then shown as it is, and not
+        // downloaded again when it is next made from the kept copy.
         reply(Ok(short.clone()));
         assert!(show(&page("0003.jpg"))[0].px == gray[0].px);
-        assert_eq!(hits(), 4);
+        assert_eq!(hits(), 5);
         assert!(show(&page("0003.jpg"))[0].px == gray[0].px);
-        assert_eq!(hits(), 4, "downloaded again on every view");
+        assert_eq!(hits(), 5, "downloaded again on every view");
         // Kept before this run: downloaded again once, then shown as it is.
         std::fs::write(dir.join("0004.jpg"), &short).unwrap();
         assert!(show(&page("0004.jpg"))[0].px == gray[0].px);
         assert!(show(&page("0004.jpg"))[0].px == gray[0].px);
-        assert_eq!(hits(), 5);
+        assert_eq!(hits(), 6);
+        // Just downloaded short, a moment's glitch: the second download is whole.
+        *net.0.lock().unwrap() = Ok(short.clone());
+        let p = page("0005.jpg");
+        let book::Page::Remote(r) = &p else { unreachable!() };
+        assert_eq!(r.read_noting().unwrap(), (short.clone(), book::Got::Downloaded));
+        std::fs::remove_file(dir.join("0005.jpg")).unwrap();
+        struct Glitch(AtomicUsize, Vec<u8>, Vec<u8>);
+        impl book::Fetch for Glitch {
+            fn fetch(&self, _: &str) -> Result<Vec<u8>, String> {
+                Ok(if self.0.fetch_add(1, Ordering::SeqCst) == 0 { self.1.clone() } else { self.2.clone() })
+            }
+        }
+        let glitch = Arc::new(Glitch(AtomicUsize::new(0), short.clone(), good.clone()));
+        let p = book::Page::Remote(Arc::new(book::Remote {
+            name: "c/1/0006.jpg".into(),
+            url: "http://x/0006.jpg".into(),
+            cache: dir.join("0006.jpg"),
+            fetch: glitch.clone(),
+        }));
+        assert!(show(&p)[0].px == whole[0].px);
+        assert_eq!(glitch.0.load(Ordering::SeqCst), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
