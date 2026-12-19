@@ -409,10 +409,6 @@ fn resample_generic(img: &Gray, r: Rect, tx: &Taps, ty: &Taps, dw: usize, dh: us
     out
 }
 
-pub fn apply_lut(img: &mut Gray, lut: &[u8; 256]) {
-    img.px.iter_mut().for_each(|v| *v = lut[*v as usize]);
-}
-
 /// Histogram of every other row (plenty for levels; four tables so successive increments do
 /// not wait on each other).
 pub fn histogram(img: &Gray) -> [u32; 256] {
@@ -434,23 +430,35 @@ pub fn histogram(img: &Gray) -> [u32; 256] {
     h
 }
 
-/// Levels and gamma in place: a vectorised linear stretch when gamma is 1 (the default),
-/// otherwise through `tone_lut`.
+/// Levels and gamma in place (see `Tone`).
 pub fn apply_tone(img: &mut Gray, black: u8, white: u8, gamma: f32) {
-    if (gamma - 1.0).abs() > 1e-3 {
-        return apply_lut(img, &tone_lut(black, white, gamma));
+    Tone::new(black, white, gamma).apply(&mut img.px);
+}
+
+/// What `apply_tone` does to each pixel, as a table, to run over any run of pixels. Levels alone
+/// are v' = (v − black) · k / 128 with k = 255·128 / (white − black) ≤ 255; a gamma curve comes
+/// from `tone_lut`. A table lookup a pixel measured faster than the vectorised arithmetic on the
+/// host (x86) and on armv7 (in qemu), and it lets `sharpen` tone each row as it reads it.
+/// None when it changes nothing.
+struct Tone(Option<[u8; 256]>);
+
+impl Tone {
+    fn new(black: u8, white: u8, gamma: f32) -> Tone {
+        if (gamma - 1.0).abs() > 1e-3 {
+            return Tone(Some(tone_lut(black, white, gamma)));
+        }
+        if (black, white) == (0, 255) {
+            return Tone(None);
+        }
+        let k = ((255 * 128) as f32 / (white.max(black + 1) - black) as f32).round().min(255.0) as u16;
+        Tone(Some(std::array::from_fn(|v| ((((v as u8).saturating_sub(black) as u16 * k) + 64) >> 7).min(255) as u8)))
     }
-    if (black, white) == (0, 255) {
-        return;
+
+    fn apply(&self, px: &mut [u8]) {
+        if let Some(lut) = &self.0 {
+            px.iter_mut().for_each(|v| *v = lut[*v as usize]);
+        }
     }
-    // v' = (v − black) · k / 128 with k = 255·128 / (white − black) ≤ 255: all in u16.
-    let k = ((255 * 128) as f32 / (white.max(black + 1) - black) as f32).round().min(255.0) as u16;
-    let mut chunks = img.px.chunks_exact_mut(16);
-    let f = |v: &mut u8| *v = ((((*v).saturating_sub(black) as u16 * k) + 64) >> 7).min(255) as u8;
-    for c in &mut chunks {
-        c.iter_mut().for_each(f);
-    }
-    chunks.into_remainder().iter_mut().for_each(f);
 }
 
 /// Black and white points for a page, from its histogram: the lower edge of the paper peak
@@ -509,14 +517,35 @@ pub fn tone_lut(black: u8, white: u8, gamma: f32) -> [u8; 256] {
     lut
 }
 
+/// `apply_tone` then `sharpen`, in one pass over the screen: each row is toned just before
+/// sharpening first reads it. The same result, with one fewer trip through the screen's memory.
+pub fn tone_and_sharpen(img: &mut Gray, black: u8, white: u8, gamma: f32, amount: f32) {
+    if !sharpens(img, amount) {
+        return apply_tone(img, black, white, gamma);
+    }
+    sharpen_toned(img, amount, &Tone::new(black, white, gamma));
+}
+
+/// Whether `sharpen` changes anything on `img`.
+fn sharpens(img: &Gray, amount: f32) -> bool {
+    !(amount.is_nan() || amount <= 0.0 || img.w < 3 || img.h < 3)
+}
+
 /// Unsharp mask with a 3×3 binomial blur: v + amount·(v − blur), in place. Restores the edge
 /// contrast that downscaling takes off line art and lettering (0.5 ≈ the softening of a 0.7×
 /// tent downscale). Rows are blurred horizontally into a 3-row ring before they are overwritten.
+#[cfg(test)]
 pub fn sharpen(img: &mut Gray, amount: f32) {
+    sharpen_toned(img, amount, &Tone(None));
+}
+
+/// `sharpen`, with each row first toned just before it is first read.
+fn sharpen_toned(img: &mut Gray, amount: f32, tone: &Tone) {
     let (w, h) = (img.w, img.h);
-    if amount.is_nan() || amount <= 0.0 || w < 3 || h < 3 {
+    if !sharpens(img, amount) {
         return;
     }
+    let tone_row = |px: &mut [u8], y: usize| tone.apply(&mut px[y * w..(y + 1) * w]);
     // In 1/16, so a·(v − blur) ≤ 64·255 stays inside i16 (8 Neon lanes).
     let a = (amount.min(4.0) * 16.0).round() as i16;
     let hblur = |row: &[u8], out: &mut [u16]| {
@@ -530,10 +559,12 @@ pub fn sharpen(img: &mut Gray, amount: f32) {
     let (r0, rest) = ring.split_at_mut(w);
     let (r1, r2) = rest.split_at_mut(w);
     let (mut prev, mut cur, mut next) = (r0, r1, r2);
+    tone_row(&mut img.px, 0);
     hblur(img.row(0), cur);
     prev.copy_from_slice(cur);
     for y in 0..h {
         if y + 1 < h {
+            tone_row(&mut img.px, y + 1);
             hblur(img.row(y + 1), next);
         } else {
             next.copy_from_slice(cur);
@@ -692,7 +723,6 @@ fn quantize_fs(img: &mut Gray) {
     }
 }
 
-/// Fraction (per mille) of "heavy black" pixels (< 32), used by the flash heuristic.
 /// A screen at the panel's 16 levels kept at 4 bits a pixel, half a `Gray`'s bytes: two pixels
 /// a byte, the first in the low nibble. Made from a `quantize16`d screen (whose values are all
 /// level·17) it unpacks exactly; any other value is kept as its nearest level.
@@ -756,6 +786,7 @@ impl Packed {
     }
 }
 
+/// Fraction (per mille) of "heavy black" pixels (< 32), used by the flash heuristic.
 pub fn dark_permille(img: &Gray) -> u32 {
     let n = img.px.iter().filter(|&&v| v < 32).count();
     (n * 1000 / img.px.len().max(1)) as u32
@@ -1042,6 +1073,40 @@ mod tests {
 
     fn test_image(w: usize, h: usize, seed: u32) -> Gray {
         synth(w, h, seed)
+    }
+
+    /// Tone and sharpen in one pass give exactly what tone then sharpen gave, for linear levels,
+    /// gamma, no change at all, any sharpening (none included), and screens down to 1 pixel.
+    #[test]
+    fn tone_and_sharpen_together_are_tone_then_sharpen() {
+        let tones = [(0, 255, 1.0), (16, 235, 1.0), (40, 200, 1.0), (0, 255, 1.6), (10, 240, 0.8), (200, 201, 1.0)];
+        for (k, (w, h)) in [(1272, 1696), (37, 21), (3, 3), (2, 9), (1, 1)].into_iter().enumerate() {
+            for &(black, white, gamma) in &tones {
+                for amount in [0.0, 0.5, 1.0, 4.0] {
+                    let src = test_image(w, h, 3 + k as u32);
+                    let mut a = src.clone();
+                    apply_tone(&mut a, black, white, gamma);
+                    sharpen(&mut a, amount);
+                    let mut b = src.clone();
+                    tone_and_sharpen(&mut b, black, white, gamma, amount);
+                    assert!(a.px == b.px, "{w}x{h} levels {black}..{white} gamma {gamma} sharpen {amount}");
+                }
+                // Levels alone are the stretch they always were: (v − black)·k/128, rounded.
+                if gamma == 1.0 {
+                    let mut ramp = Gray { w: 256, h: 1, px: (0..=255).collect() };
+                    apply_tone(&mut ramp, black, white, gamma);
+                    let k = ((255 * 128) as f32 / (white.max(black + 1) - black) as f32).round().min(255.0) as u32;
+                    for v in 0..=255u32 {
+                        let want = if (black, white) == (0, 255) {
+                            v
+                        } else {
+                            ((v.saturating_sub(black as u32) * k + 64) >> 7).min(255)
+                        };
+                        assert_eq!(ramp.px[v as usize] as u32, want, "{black}..{white} at {v}");
+                    }
+                }
+            }
+        }
     }
 
     /// A screen quantized to the 16 levels, with any dither, packs to half its bytes and unpacks
