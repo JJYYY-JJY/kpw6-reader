@@ -285,7 +285,13 @@ fn parse(args: &[String]) -> Result<Opts, String> {
 /// was turned to gray with (img::color; None for plain luma).
 type Source = (Gray, bool, Option<(i32, i32)>);
 
+/// Pages `decode_source` decoded whole (tests count them).
+#[cfg(test)]
+static DECODED_WHOLE: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
 fn decode_source(page: &book::Page, o: &Opts, t: &mut Timings, lap: &mut Instant) -> Result<Source, String> {
+    #[cfg(test)]
+    DECODED_WHOLE.lock().unwrap().push(page.key());
     let (data, got) = match page {
         book::Page::Remote(r) => r.read_noting()?,
         _ => (page.read()?, book::Got::Kept),
@@ -496,10 +502,87 @@ impl<S: Bytes> Made<S> {
 fn prepare(page: &book::Page, w: usize, h: usize, o: &Opts, t: &mut Timings) -> Result<Vec<Gray>, String> {
     let mut m = prepare_from(page, w, h, o, t, 0)?;
     while m.first + m.screens.len() < m.total {
-        let next = prepare_from(page, w, h, o, t, m.first + m.screens.len())?;
+        let next = prepare_chunk(page, w, h, o, t, m.first + m.screens.len(), m.plan.as_ref())?;
         m.screens.extend(next.screens);
     }
     Ok(m.screens)
+}
+
+/// Tone, sharpen and quantize a screen-sized picture.
+fn finish_screen(mut s: Gray, levels: (u8, u8), o: &Opts, t: &mut Timings, lap: &mut Instant) -> Gray {
+    pipeline::apply_tone(&mut s, levels.0, levels.1, o.gamma);
+    t.lap("tone", lap);
+    if o.sharpen > 0.0 {
+        pipeline::sharpen(&mut s, o.sharpen);
+        t.lap("sharpen", lap);
+    }
+    pipeline::quantize16(&mut s, o.dither);
+    t.lap("quantize", lap);
+    s
+}
+
+/// `prepare_from`, but with the `plan` of a long strip made a chunk at a time (noted when its
+/// first chunk was made) a chunk is made from only its rows of a JPEG: the same screens, without
+/// decoding the whole strip again. Without a plan, or for a file that cannot be decoded part-way,
+/// as `prepare_from`.
+fn prepare_chunk(
+    page: &book::Page,
+    w: usize,
+    h: usize,
+    o: &Opts,
+    t: &mut Timings,
+    want: usize,
+    plan: Option<&Arc<StripPlan>>,
+) -> Result<Made, String> {
+    if let Some(p) = plan {
+        if let Some(m) = chunk_from_rows(page, w, h, o, t, want, p)? {
+            return Ok(m);
+        }
+    }
+    prepare_from(page, w, h, o, t, want)
+}
+
+/// The chunk holding screen `want` of strip `p`, from only its rows of the page; None when they
+/// cannot be decoded alone (not a JPEG that can start part-way, or data that ends early, which
+/// `prepare_from` deals with).
+fn chunk_from_rows(
+    page: &book::Page,
+    w: usize,
+    h: usize,
+    o: &Opts,
+    t: &mut Timings,
+    want: usize,
+    p: &Arc<StripPlan>,
+) -> Result<Option<Made>, String> {
+    let total = p.cuts.len();
+    if total <= STRIP_CHUNK {
+        return Ok(None);
+    }
+    let mut lap = Instant::now();
+    let first = want.min(total - 1) / STRIP_CHUNK * STRIP_CHUNK;
+    let cuts = &p.cuts[first..total.min(first + STRIP_CHUNK)];
+    let (ya, yb) = (cuts.iter().map(|c| c.0).min().unwrap_or(0), cuts.iter().map(|c| c.1).max().unwrap_or(0));
+    let data = page.read()?;
+    t.lap("read", &mut lap);
+    let rows = img::decode::decode_jpeg_rows(&data, o.color, ya, yb).map_err(|e| format!("{}: {e}", page.name()))?;
+    drop(data);
+    let Some((mut d, top)) = rows.filter(|(d, _)| !d.short && d.gray.w == p.size.0) else { return Ok(None) };
+    t.lap("decode", &mut lap);
+    if let (Some((a, b)), false) = (p.weights, d.chroma.is_empty()) {
+        img::color::apply(&mut d.gray, &d.chroma, a, b);
+        t.lap("color", &mut lap);
+    }
+    let r = p.rect;
+    let scale = w as f64 / r.w.max(1) as f64;
+    let mut screens = Vec::with_capacity(cuts.len());
+    for &(y0, y1) in cuts {
+        let sub = pipeline::Rect { x: r.x, y: y0 - top, w: r.w, h: y1 - y0 };
+        let dh = ((sub.h as f64 * scale).round() as usize).clamp(1, h);
+        let s = pipeline::resample_rect(&d.gray, sub, w, dh, o.filter);
+        t.lap("resample", &mut lap);
+        screens.push(finish_screen(s, p.levels, o, t, &mut lap));
+    }
+    Ok(Some(Made { first, total, screens, plan: Some(p.clone()) }))
 }
 
 /// The screens of `page`: all of them, or for a long strip of more than `STRIP_CHUNK` screens
@@ -511,17 +594,7 @@ fn prepare_from(page: &book::Page, w: usize, h: usize, o: &Opts, t: &mut Timings
     let mut pages = Vec::with_capacity(parts.len());
     let mut chunk = None;
     let mut plan = None;
-    let finish = |mut s: Gray, levels: (u8, u8), t: &mut Timings, lap: &mut Instant| {
-        pipeline::apply_tone(&mut s, levels.0, levels.1, o.gamma);
-        t.lap("tone", lap);
-        if o.sharpen > 0.0 {
-            pipeline::sharpen(&mut s, o.sharpen);
-            t.lap("sharpen", lap);
-        }
-        pipeline::quantize16(&mut s, o.dither);
-        t.lap("quantize", lap);
-        s
-    };
+    let finish = |s: Gray, levels: (u8, u8), t: &mut Timings, lap: &mut Instant| finish_screen(s, levels, o, t, lap);
     let parts_n = parts.len();
     for part in parts {
         let r = if o.crop {
@@ -1301,8 +1374,10 @@ impl<'a> Reader<'a> {
                 return true;
             }
             let (f, o, w, h) = (self.o.pages[p].clone(), self.o.clone(), self.w, self.h);
-            let job =
-                std::thread::spawn(move || prepare_from(&f, w, h, &o, &mut Timings::default(), screen).map(Made::pack));
+            let plan = self.cache.get(&p).and_then(|m| m.plan.clone());
+            let job = std::thread::spawn(move || {
+                prepare_chunk(&f, w, h, &o, &mut Timings::default(), screen, plan.as_ref()).map(Made::pack)
+            });
             self.jobs.push((p, screen, job));
         }
         !self.jobs.is_empty()
@@ -1314,11 +1389,16 @@ impl<'a> Reader<'a> {
             return Err(format!("没有第 {} 页（共 {} 页）", i + 1, self.o.pages.len()));
         }
         self.reap(i);
-        let make = |r: &Self| prepare_from(&r.o.pages[i], r.w, r.h, r.o, &mut Timings::default(), k).map(Made::pack);
+        let make = |r: &Self| {
+            let plan = r.cache.get(&i).and_then(|m| m.plan.clone());
+            prepare_chunk(&r.o.pages[i], r.w, r.h, r.o, &mut Timings::default(), k, plan.as_ref()).map(Made::pack)
+        };
         if self.refresh_due(i) {
             // Made from a cut-short copy with Wi-Fi off: downloaded whole now if it can be,
-            // else shown as it was.
-            match make(self) {
+            // else shown as it was. Made afresh: a strip's plan from the cut-short copy is not
+            // its plan.
+            let fresh = prepare_from(&self.o.pages[i], self.w, self.h, self.o, &mut Timings::default(), k);
+            match fresh.map(Made::pack) {
                 Ok(g) => {
                     self.cache.remove(&i);
                     self.keep(i, g, k);
@@ -2541,6 +2621,59 @@ mod tests {
         let d = &mut NullScreen(Duration::ZERO);
         r.show(d, (0, STRIP_CHUNK + 1), true, false).unwrap();
         assert!(r.cache[&0].plan.is_some());
+    }
+
+    /// With the plan noted when a JPEG strip's first chunk was made, its other chunks are made
+    /// from only their rows: the same screens as from the whole page, colour and gray. Read
+    /// through, the strip is decoded whole once.
+    #[test]
+    fn strip_chunks_after_the_first_decode_only_their_rows() {
+        let fixture = |n: &str| format!("{}/testdata/jpeg/{n}", env!("CARGO_MANIFEST_DIR"));
+        let (w, h) = (1272, 1696);
+        for name in ["strip420.jpg", "strip_gray.jpg"] {
+            let o = parse(&[fixture(name)]).unwrap();
+            let m = prepare_from(&o.pages[0], w, h, &o, &mut Timings::default(), 0).unwrap();
+            let plan = m.plan.clone().unwrap();
+            for want in (STRIP_CHUNK..m.total).step_by(STRIP_CHUNK).chain([usize::MAX]) {
+                let a = chunk_from_rows(&o.pages[0], w, h, &o, &mut Timings::default(), want, &plan).unwrap();
+                let a = a.unwrap_or_else(|| panic!("{name} {want}: not from rows"));
+                let b = prepare_from(&o.pages[0], w, h, &o, &mut Timings::default(), want).unwrap();
+                assert_eq!((a.first, a.total, a.screens.len()), (b.first, b.total, b.screens.len()), "{name} {want}");
+                for (k, (x, y)) in a.screens.iter().zip(&b.screens).enumerate() {
+                    assert!(x.w == y.w && x.h == y.h && x.px == y.px, "{name} screen {}", a.first + k);
+                }
+                assert!(a.plan.is_some());
+            }
+        }
+        // The reader, reading a copy of the colour strip to the end: one whole decode.
+        let dir = std::env::temp_dir().join(format!("kpw6-strip-rows-read-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("strip.jpg");
+        std::fs::copy(fixture("strip420.jpg"), &f).unwrap();
+        let o = parse(&[f.to_str().unwrap().to_string()]).unwrap();
+        let all = prepare(&o.pages[0], w, h, &o, &mut Timings::default()).unwrap();
+        let key = o.pages[0].key();
+        let whole = || DECODED_WHOLE.lock().unwrap().iter().filter(|k| **k == key).count();
+        let before = whole();
+        let mut r = Reader::new(&o, w, h);
+        let d = &mut NullScreen(Duration::ZERO);
+        let mut p = (0, 0);
+        loop {
+            p = r.show(d, p, true, false).unwrap();
+            assert!(r.cache[&0].get(p.1).unwrap().unpack().px == all[p.1].px, "screen {}", p.1);
+            r.tick(0, true);
+            match r.step(p, true) {
+                Some(q) => p = q,
+                None => break,
+            }
+        }
+        for (_, _, j) in r.jobs.drain(..) {
+            let _ = j.join();
+        }
+        assert_eq!(p.1 + 1, all.len());
+        assert_eq!(whole() - before, 1, "the strip decoded whole more than once");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A strip taller than 16384 pixels (but far under the 40 Mpx cap) opens, a chunk at a time.
