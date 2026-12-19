@@ -873,6 +873,38 @@ impl Screen for NullScreen {
 /// Position in the book: (file, page within the file). A spread file holds two pages.
 type Pos = (usize, usize);
 
+/// A page that could not be shown (its error page is up): where, the way it was turned to,
+/// and how many times running it failed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Failed {
+    at: Pos,
+    fwd: bool,
+    times: u32,
+}
+
+impl Failed {
+    /// `at` failed (again, if it is the page that failed last).
+    fn record(last: Option<Failed>, at: Pos, fwd: bool) -> Failed {
+        let times = last.filter(|f| f.at == at).map_or(0, |f| f.times) + 1;
+        Failed { at, fwd, times }
+    }
+}
+
+/// Where a page turn goes from `cur` (`fwd`: forward), after an error page or not. The same way
+/// tries the failed page again (a download may come now), and once it has failed twice running
+/// passes over it (a broken picture would fail for ever); the other way goes back to the page it
+/// was turned from, or past the failed one when nothing was shown before it (the book opened
+/// on it).
+fn target_after(r: &Reader, cur: Pos, failed: Option<Failed>, fwd: bool) -> Option<Pos> {
+    match failed {
+        Some(f) if f.fwd == fwd && f.times >= 2 => r.step(f.at, fwd),
+        Some(f) if f.fwd == fwd => Some(f.at),
+        Some(f) if f.at == cur => r.step(f.at, fwd),
+        Some(_) => Some(cur),
+        None => r.step(cur, fwd),
+    }
+}
+
 /// Page cache holding the current file and both neighbours (all pages of each). While the user
 /// reads, `tick` keeps both neighbours decoding in the background (direction of travel first),
 /// so a page turn either way is normally a cache hit. Jobs are never waited for unless they
@@ -1223,15 +1255,25 @@ fn flip_loop(d: &mut Display, t: &mut TouchDevice, o: &Opts, bm: &Bookmark, ctx:
     let (w, h) = (d.w(), d.h());
     let mut r = Reader::new(o, w, h);
     let mut heading = true; // last page turn was forward
-    let mut cur = r.show(d, bm.start(o), heading, false)?;
+                            // The page the book opens at could not be shown (a broken picture where it was left):
+                            // its error page, and the turns go on from there, instead of the book not opening at all.
+    let start = bm.start(o);
+    let mut failed: Option<Failed> = None;
+    let mut cur = match r.show(d, start, heading, false) {
+        Ok(p) => p,
+        Err(e) if !o.pages.is_empty() => {
+            show_failed(d, &mut None, start.0, &e)?;
+            failed = Some(Failed::record(None, start, true));
+            start
+        }
+        Err(e) => return Err(e),
+    };
     bm.save(o, cur);
     let idle = Duration::from_secs(o.secs.max(30));
     let mut last_input = Instant::now();
     let mut down_at: Option<(usize, usize, Duration)> = None;
     let mut fonts: Option<ui::Fonts> = None;
     let mut zoom: Option<Zoom> = None;
-    // A page that could not be shown (its error page is up), and the way it was turned to.
-    let mut failed: Option<(Pos, bool)> = None;
     let mut working = r.tick(cur.0, heading);
     let mut awake_at = Instant::now();
     loop {
@@ -1349,10 +1391,11 @@ fn flip_loop(d: &mut Display, t: &mut TouchDevice, o: &Opts, bm: &Bookmark, ctx:
                     menu::Out::Chapter(next) => return Ok(Outcome::Chapter(next)),
                     menu::Out::Goto(i) => return Ok(Outcome::Goto(i)),
                     menu::Out::Direction => return Ok(Outcome::Direction),
-                    menu::Out::Close => {
-                        failed = None;
-                        r.show(d, cur, heading, false)?;
-                    }
+                    menu::Out::Close => match r.show(d, cur, heading, false) {
+                        Ok(_) => failed = None,
+                        // Still the page that could not be shown (the book opened on it).
+                        Err(e) => show_failed(d, &mut fonts, cur.0, &e)?,
+                    },
                     menu::Out::Jump(p) => {
                         let fwd = p > cur.0;
                         if r.needs_download(p) {
@@ -1366,7 +1409,7 @@ fn flip_loop(d: &mut Display, t: &mut TouchDevice, o: &Opts, bm: &Bookmark, ctx:
                             }
                             Err(e) => {
                                 show_failed(d, &mut fonts, p, &e)?;
-                                failed = Some(((p, 0), fwd));
+                                failed = Some(Failed::record(failed, (p, 0), fwd));
                             }
                         }
                         if t_show.elapsed() > Duration::from_millis(SLOW_PAGE_MS) {
@@ -1392,14 +1435,9 @@ fn flip_loop(d: &mut Display, t: &mut TouchDevice, o: &Opts, bm: &Bookmark, ctx:
             if !(fwd || back) {
                 continue;
             }
-            // After an error page: the same way tries that page again, the other way goes back
-            // to the page it was turned from.
             let after_error = failed.is_some();
-            let target = match failed.take() {
-                Some((t, way)) if way == fwd => Some(t),
-                Some(_) => Some(cur),
-                None => r.step(cur, fwd),
-            };
+            let last = failed.take();
+            let target = target_after(&r, cur, last, fwd);
             let Some(target) = target else {
                 if fwd && ctx.stop_at_end {
                     outln!("end");
@@ -1418,7 +1456,7 @@ fn flip_loop(d: &mut Display, t: &mut TouchDevice, o: &Opts, bm: &Bookmark, ctx:
                 }
                 Err(e) => {
                     show_failed(d, &mut fonts, target.0, &e)?;
-                    failed = Some((target, fwd));
+                    failed = Some(Failed::record(last, target, fwd));
                 }
             }
             // Taps made while a slow page was coming were aimed at the page before it: they go
@@ -1899,6 +1937,52 @@ mod tests {
         warm_reset();
         warm(&old.pages[0], w, h, &old, gen);
         assert_eq!(Reader::new(&old, w, h).get(0).unwrap(), "cold");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_broken_picture_is_turned_past() {
+        let dir = std::env::temp_dir().join(format!("kpw6-broken-page-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut files = Vec::new();
+        for i in 0..3 {
+            let p = dir.join(format!("{i}.png"));
+            ui::write_png(&Gray { w: 64, h: 96, px: vec![200; 64 * 96] }, p.to_str().unwrap()).unwrap();
+            files.push(p.to_str().unwrap().to_string());
+        }
+        // The middle page: a picture that does not decode, whatever is tried.
+        std::fs::write(&files[1], b"\x89PNG\r\n\x1a\n not a picture").unwrap();
+        let o = parse(&files).unwrap();
+        let mut r = Reader::new(&o, 1272, 1696);
+        let d = &mut NullScreen(Duration::ZERO);
+        // As flip_loop turns: a page that fails is tried once more the same way, then passed.
+        fn turn(r: &mut Reader, d: &mut NullScreen, cur: &mut Pos, failed: &mut Option<Failed>, fwd: bool) -> Pos {
+            let last = failed.take();
+            let target = target_after(r, *cur, last, fwd).expect("no page that way");
+            match r.show(d, target, fwd, last.is_some()) {
+                Ok(p) => *cur = p,
+                Err(_) => *failed = Some(Failed::record(last, target, fwd)),
+            }
+            target
+        }
+        let (mut cur, mut failed) = (r.show(d, (0, 0), true, false).unwrap(), None);
+        assert_eq!(turn(&mut r, d, &mut cur, &mut failed, true), (1, 0));
+        assert_eq!(failed.map(|f| f.times), Some(1));
+        // Back the other way: the page it was turned from.
+        let mut back = failed;
+        assert_eq!(turn(&mut r, d, &mut cur, &mut back, false), (0, 0));
+        // Forward again: tried once more, and then passed over.
+        assert_eq!(turn(&mut r, d, &mut cur, &mut failed, true), (1, 0));
+        assert_eq!(failed.map(|f| f.times), Some(2));
+        assert_eq!(turn(&mut r, d, &mut cur, &mut failed, true), (2, 0));
+        assert_eq!((cur, failed), ((2, 0), None));
+        // The book opened on the broken page (left there): back goes to the page before it.
+        let mut r = Reader::new(&o, 1272, 1696);
+        assert!(r.show(d, (1, 0), true, false).is_err());
+        let (mut cur, mut failed) = ((1, 0), Some(Failed::record(None, (1, 0), true)));
+        assert_eq!(turn(&mut r, d, &mut cur, &mut failed, false).0, 0);
+        assert_eq!(cur.0, 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
