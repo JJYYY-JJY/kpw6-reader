@@ -397,6 +397,39 @@ mod tests {
 
     /// Needs a CJK font on the machine (the Kindle's, via $KPW6_FONTS, or Noto Sans CJK).
     #[test]
+    fn long_unbroken_words_and_links_wrap_within_the_width() {
+        let Some(f) = Fonts::for_test() else { return };
+        let s = 32.0;
+        let url = format!("https://example.com/{}?q=中文&page=1", "path/".repeat(40));
+        let inputs = [
+            "a".repeat(400),
+            url.clone(),
+            format!("看这里 {url} 很好看"),
+            format!("I said: {}!", "W".repeat(150)),
+            format!("{}，{}。", "長".repeat(60), "x".repeat(60)),
+            "aaa ".repeat(80),
+        ];
+        for text in &inputs {
+            for max_w in [80, 300, 1100] {
+                for max_lines in [1, 3, 1000] {
+                    let lines = f.wrap(s, text, max_w, max_lines);
+                    let at = format!("{max_w} px, {max_lines} lines: {text:?}");
+                    assert!(!lines.is_empty() && lines.len() <= max_lines, "{at}: {lines:?}");
+                    for l in &lines {
+                        assert!(!l.is_empty() && !l.starts_with(' '), "{at}: {lines:?}");
+                        assert!(f.width(s, l) <= max_w, "{at}: {l:?} is {} px", f.width(s, l));
+                    }
+                    // Nothing lost when there is room for it all (spaces at breaks aside).
+                    if max_lines == 1000 {
+                        let squeeze = |t: &str| t.chars().filter(|c| *c != ' ').collect::<String>();
+                        assert_eq!(squeeze(&lines.concat()), squeeze(text), "{at}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn text_wraps_and_draws() {
         let Some(f) = Fonts::for_test() else { return };
         let s = 40.0;
