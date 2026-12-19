@@ -54,6 +54,23 @@ def smooth():
     return Image.composite(Image.new("L", (w, h), 230), img, disc)
 
 
+def strip():
+    """A long strip (webtoon), 200x3200: 360-row panels between 40-row white gutters, with ink
+    lines, a gradient and red/green blocks of about equal luma (so colour decoding picks
+    weights), for the tests of zooming a strip screen from only its rows."""
+    w, h = 200, 3200
+    img = Image.new("RGB", (w, h), (255, 255, 255))
+    d = ImageDraw.Draw(img)
+    for k, y in enumerate(range(0, h, 400)):
+        for x in range(w):
+            d.line((x, y, x, y + 359), fill=(60 + (x + k * 7) % w * 170 // w,) * 3)
+        d.rectangle((20, y + 40, 90, y + 150), fill=(200, 60, 60))
+        d.rectangle((110, y + 40, 180, y + 150), fill=(40, 150, 40))
+        for i in range(3):
+            d.line((0, y + 180 + i * 50, w - 1, y + 200 + i * 40 + k), fill=(0, 0, 0), width=2)
+    return img
+
+
 def build_cjpeg(tmp):
     """Compile cjpeg (PPM/PGM input only) and return its path."""
     cfg = tmp / "cfg"
@@ -105,6 +122,8 @@ def main():
     # Gray pixels in an RGB file with optimised Huffman tables: one chroma DC and one AC symbol,
     # which the decoder takes as "no colour here" (and skips the chroma).
     gray.convert("RGB").save(OUT / "optgray.jpg", subsampling=2, optimize=True, **q)
+    strip().save(OUT / "strip420.jpg", subsampling=2, quality=80)
+    strip().convert("L").save(OUT / "strip_gray.jpg", quality=80)
 
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)

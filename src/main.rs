@@ -108,7 +108,7 @@ use std::time::{Duration, Instant};
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use hal::display::{wfm_by_name, Display};
@@ -281,7 +281,11 @@ fn parse(args: &[String]) -> Result<Opts, String> {
 /// Read + decode, then crop + resample + tone + quantize each page for a (w, h) target.
 /// A landscape image (a two-page spread) becomes two pages in reading order unless --no-split.
 /// A page file read, decoded and made gray; and whether it was in colour.
-fn decode_source(page: &book::Page, o: &Opts, t: &mut Timings, lap: &mut Instant) -> Result<(Gray, bool), String> {
+/// A page file read, decoded and made gray: whether it was in colour, and the weights its colour
+/// was turned to gray with (img::color; None for plain luma).
+type Source = (Gray, bool, Option<(i32, i32)>);
+
+fn decode_source(page: &book::Page, o: &Opts, t: &mut Timings, lap: &mut Instant) -> Result<Source, String> {
     let (data, got) = match page {
         book::Page::Remote(r) => r.read_noting()?,
         _ => (page.read()?, book::Got::Kept),
@@ -325,11 +329,13 @@ fn decode_source(page: &book::Page, o: &Opts, t: &mut Timings, lap: &mut Instant
     }
     let img::decode::Decoded { gray: mut g, chroma, .. } = d;
     t.lap("decode", lap);
+    let mut weights = None;
     let colour = !chroma.is_empty() && {
         let c = img::color::decolor(&mut g, &chroma);
         if std::env::var_os("KPW6_DEBUG_COLOR").is_some() {
             elog!("{}: {c:?}", page.name());
         }
+        weights = c.weights;
         c.colourful
     };
     if !chroma.is_empty() {
@@ -340,7 +346,7 @@ fn decode_source(page: &book::Page, o: &Opts, t: &mut Timings, lap: &mut Instant
         g = pipeline::rotate_ccw(&g);
         t.lap("rotate", lap);
     }
-    Ok((g, colour))
+    Ok((g, colour, weights))
 }
 
 /// The halves of a spread in reading order, or the whole page.
@@ -391,6 +397,20 @@ struct Made<S = Gray> {
     first: usize,
     total: usize,
     screens: Vec<S>,
+    /// For a long strip, how its screens were made (zoom makes one again from only its rows).
+    plan: Option<Arc<StripPlan>>,
+}
+
+/// How the screens of a long strip are made from its page: what the zoom of one needs to make
+/// it from only its rows of the page.
+struct StripPlan {
+    /// The decoded page's size, its content box, and the rows of each screen in it.
+    size: (usize, usize),
+    rect: pipeline::Rect,
+    cuts: Vec<(usize, usize)>,
+    /// The tone of every screen, and the weights colour was turned to gray with.
+    levels: (u8, u8),
+    weights: Option<(i32, i32)>,
 }
 
 /// What a kept screen costs in memory.
@@ -412,13 +432,13 @@ impl Bytes for pipeline::Packed {
 
 impl Made {
     fn all(screens: Vec<Gray>) -> Made {
-        Made { first: 0, total: screens.len(), screens }
+        Made { first: 0, total: screens.len(), screens, plan: None }
     }
 
     /// Packed for keeping (half the memory).
     fn pack(self) -> Made<pipeline::Packed> {
         let screens = self.screens.iter().map(pipeline::Packed::new).collect();
-        Made { first: self.first, total: self.total, screens }
+        Made { first: self.first, total: self.total, screens, plan: self.plan }
     }
 }
 
@@ -441,6 +461,7 @@ impl<S: Bytes> Made<S> {
     /// touch or overlap (else it replaces them), keeping at most two chunks' worth, the screens
     /// nearest screen `near`.
     fn merge(&mut self, more: Made<S>, near: usize) {
+        let plan = more.plan.clone().or_else(|| self.plan.take());
         let (end, more_end) = (self.first + self.screens.len(), more.first + more.screens.len());
         if more.total != self.total || more.first > end || more_end < self.first {
             *self = more;
@@ -455,6 +476,7 @@ impl<S: Bytes> Made<S> {
             }
             (self.first, self.screens) = (first, slots.into_iter().map(|g| g.expect("a gap")).collect());
         }
+        self.plan = plan;
         let near = self.at(near);
         while self.screens.len() > 2 * STRIP_CHUNK {
             let n = (self.screens.len() - 2 * STRIP_CHUNK).min(STRIP_CHUNK);
@@ -484,10 +506,11 @@ fn prepare(page: &book::Page, w: usize, h: usize, o: &Opts, t: &mut Timings) -> 
 /// the chunk that holds screen `want` (`usize::MAX`: the last).
 fn prepare_from(page: &book::Page, w: usize, h: usize, o: &Opts, t: &mut Timings, want: usize) -> Result<Made, String> {
     let mut lap = Instant::now();
-    let (g, colour) = decode_source(page, o, t, &mut lap)?;
+    let (g, colour, weights) = decode_source(page, o, t, &mut lap)?;
     let parts = page_parts(&g, o);
     let mut pages = Vec::with_capacity(parts.len());
     let mut chunk = None;
+    let mut plan = None;
     let finish = |mut s: Gray, levels: (u8, u8), t: &mut Timings, lap: &mut Instant| {
         pipeline::apply_tone(&mut s, levels.0, levels.1, o.gamma);
         t.lap("tone", lap);
@@ -515,6 +538,10 @@ fn prepare_from(page: &book::Page, w: usize, h: usize, o: &Opts, t: &mut Timings
             let levels = strip_levels(&g, colour, o);
             let mut cuts = strip_screens(&g, r, w, h);
             t.lap("strip", &mut lap);
+            if parts_n == 1 {
+                let p = StripPlan { size: (g.w, g.h), rect: r, cuts: cuts.clone(), levels, weights };
+                plan = Some(Arc::new(p));
+            }
             if parts_n == 1 && cuts.len() > STRIP_CHUNK {
                 // One chunk of it: the cuts are the same each time (same picture, same maths).
                 let total = cuts.len();
@@ -538,10 +565,12 @@ fn prepare_from(page: &book::Page, w: usize, h: usize, o: &Opts, t: &mut Timings
         let levels = if o.levels { pipeline::auto_levels(&pipeline::histogram(&s), colour) } else { (0, 255) };
         pages.push(finish(s, levels, t, &mut lap));
     }
-    Ok(match chunk {
-        Some((first, total)) => Made { first, total, screens: pages },
+    let mut m = match chunk {
+        Some((first, total)) => Made { first, total, screens: pages, plan: None },
         None => Made::all(pages),
-    })
+    };
+    m.plan = plan;
+    Ok(m)
 }
 
 /// A part of a page shown at twice the size it has on screen (long press on it).
@@ -563,10 +592,41 @@ impl Zoom {
     /// Part `part` of page file `file`, centred where (fx, fy) (0..1 across the part as shown)
     /// was pressed. Of a long strip, `part` is the screen shown: its rows only, at twice the
     /// screen's width.
-    fn new(o: &Opts, file: usize, part: usize, fx: f64, fy: f64, w: usize, h: usize) -> Result<Zoom, String> {
+    /// `plan`, when the reader has it for a long strip, makes it from only the screen's rows of
+    /// a JPEG (much less to decode on a tall strip).
+    #[allow(clippy::too_many_arguments)] // where, how big, and the plan
+    fn new(
+        o: &Opts,
+        file: usize,
+        part: usize,
+        fx: f64,
+        fy: f64,
+        w: usize,
+        h: usize,
+        plan: Option<&StripPlan>,
+    ) -> Result<Zoom, String> {
+        if let Some(p) = plan {
+            let &(y0, y1) = p.cuts.get(part).ok_or("no such part")?;
+            let data = o.pages[file].read()?;
+            let rows = img::decode::decode_jpeg_rows(&data, o.color, y0, y1)
+                .map_err(|e| format!("{}: {e}", o.pages[file].name()))?;
+            if let Some((mut d, top)) = rows.filter(|(d, _)| d.gray.w == p.size.0) {
+                if let (Some((a, b)), false) = (p.weights, d.chroma.is_empty()) {
+                    img::color::apply(&mut d.gray, &d.chroma, a, b);
+                }
+                let r = p.rect;
+                let mut src = Gray { w: r.w, h: y1 - y0, px: Vec::with_capacity(r.w * (y1 - y0)) };
+                for y in y0 - top..y1 - top {
+                    src.px.extend_from_slice(&d.gray.px[y * d.gray.w + r.x..y * d.gray.w + r.x + r.w]);
+                }
+                let rect = pipeline::Rect { x: 0, y: 0, w: src.w, h: src.h };
+                let (cx, cy) = (fx.clamp(0.0, 1.0) * src.w as f64, fy.clamp(0.0, 1.0) * src.h as f64);
+                return Ok(Zoom { file, part, src, rect, levels: p.levels, cx, cy });
+            }
+        }
         let mut t = Timings::default();
         let mut lap = Instant::now();
-        let (src, colour) = decode_source(&o.pages[file], o, &mut t, &mut lap)?;
+        let (src, colour, _) = decode_source(&o.pages[file], o, &mut t, &mut lap)?;
         let rects: Vec<pipeline::Rect> = page_parts(&src, o)
             .into_iter()
             .map(|p| if o.crop { pipeline::autocrop_in(&src, p, 235, 5, 12) } else { p })
@@ -1567,7 +1627,8 @@ fn flip_loop(d: &mut Display, t: &mut TouchDevice, o: &Opts, bm: &Bookmark, ctx:
                 let fx = (mx as f64 - w.saturating_sub(gw) as f64 / 2.0) / gw.max(1) as f64;
                 let fy = (my as f64 - h.saturating_sub(gh) as f64 / 2.0) / gh.max(1) as f64;
                 let t1 = Instant::now();
-                match Zoom::new(o, cur.0, cur.1, fx, fy, w, h) {
+                let plan = r.cache.get(&cur.0).and_then(|m| m.plan.clone());
+                match Zoom::new(o, cur.0, cur.1, fx, fy, w, h, plan.as_deref()) {
                     Ok(mut z) => {
                         let g = z.render(w, h, o);
                         let ms = r.present_zoom(d, &g, true)?;
@@ -2105,7 +2166,7 @@ mod tests {
                         assert_eq!(g.px.len(), g.w * g.h, "{at}");
                     }
                     for part in 0..pages.len() {
-                        if let Ok(mut z) = Zoom::new(&o, 0, part, 0.5, 0.5, w, h) {
+                        if let Ok(mut z) = Zoom::new(&o, 0, part, 0.5, 0.5, w, h, None) {
                             zoomed += 1;
                             z.pan(1.0, -1.0, w, h);
                             let g = z.render(w, h, &o);
@@ -2327,7 +2388,12 @@ mod tests {
     #[test]
     fn strip_chunks_join_and_the_far_ones_go() {
         let g = |k: usize| Gray { w: 1, h: 1, px: vec![k as u8] };
-        let run = |first: usize, n: usize| Made { first, total: 40, screens: (first..first + n).map(g).collect() };
+        let run = |first: usize, n: usize| Made {
+            first,
+            total: 40,
+            screens: (first..first + n).map(g).collect(),
+            plan: None,
+        };
         let ids = |m: &Made| (m.first, m.screens.iter().map(|s| s.px[0] as usize).collect::<Vec<_>>());
         let c = STRIP_CHUNK;
         let mut m = run(0, c);
@@ -2420,7 +2486,7 @@ mod tests {
         assert_eq!(cuts.len(), n);
         let k = STRIP_CHUNK + 2;
         let (y0, y1) = cuts[k];
-        let mut z = Zoom::new(&o, 0, k, 0.5, 0.5, w, h).unwrap();
+        let mut z = Zoom::new(&o, 0, k, 0.5, 0.5, w, h, None).unwrap();
         assert_eq!((z.src.w, z.src.h), (r.w, y1 - y0));
         assert!(z.src.px.len() * 10 < full.px.len(), "the whole strip held");
         assert_eq!(z.levels, strip_levels(&full, false, &o));
@@ -2439,9 +2505,42 @@ mod tests {
         let low = z.render(w, h, &o);
         assert!(low.px != g.px && z.cy <= z.src.h as f64);
         // Another screen, another picture; past the last there is none.
-        assert!(Zoom::new(&o, 0, k + 1, 0.5, 0.5, w, h).unwrap().render(w, h, &o).px != g.px);
-        assert!(Zoom::new(&o, 0, n, 0.5, 0.5, w, h).is_err());
+        assert!(Zoom::new(&o, 0, k + 1, 0.5, 0.5, w, h, None).unwrap().render(w, h, &o).px != g.px);
+        assert!(Zoom::new(&o, 0, n, 0.5, 0.5, w, h, None).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A long press on a strip screen the reader made is zoomed from only that screen's rows of
+    /// the JPEG (with the strip's tone and colour weights the reader noted), and it is exactly
+    /// the zoom made from the whole page: colour and gray, any screen, anywhere on it. Files that
+    /// cannot be decoded from part-way (progressive) are decoded whole, as before.
+    #[test]
+    fn a_strip_screen_zooms_from_only_its_rows() {
+        let fixture = |n: &str| format!("{}/testdata/jpeg/{n}", env!("CARGO_MANIFEST_DIR"));
+        let (w, h) = (1272, 1696);
+        for (name, colour) in [("strip420.jpg", true), ("strip_gray.jpg", false)] {
+            let o = parse(&[fixture(name)]).unwrap();
+            let m = prepare_from(&o.pages[0], w, h, &o, &mut Timings::default(), 0).unwrap();
+            let plan = m.plan.clone().expect("no plan for a strip");
+            assert!(m.total > STRIP_CHUNK, "{name}: {} screens", m.total);
+            assert_eq!(plan.cuts.len(), m.total);
+            assert_eq!(plan.weights.is_some(), colour, "{name}: weights {:?}", plan.weights);
+            for k in [0, 1, STRIP_CHUNK + 1, m.total - 1] {
+                for (fx, fy) in [(0.5, 0.5), (0.1, 0.9)] {
+                    let mut a = Zoom::new(&o, 0, k, fx, fy, w, h, Some(&plan)).unwrap();
+                    let mut b = Zoom::new(&o, 0, k, fx, fy, w, h, None).unwrap();
+                    assert!(a.src.px == b.src.px && a.levels == b.levels, "{name} screen {k}");
+                    assert!(a.render(w, h, &o).px == b.render(w, h, &o).px, "{name} screen {k} at {fx},{fy}");
+                }
+            }
+            assert!(Zoom::new(&o, 0, m.total, 0.5, 0.5, w, h, Some(&plan)).is_err());
+        }
+        // The reader keeps the plan with the strip's screens, also as chunks come and go.
+        let o = parse(&[fixture("strip420.jpg")]).unwrap();
+        let mut r = Reader::new(&o, w, h);
+        let d = &mut NullScreen(Duration::ZERO);
+        r.show(d, (0, STRIP_CHUNK + 1), true, false).unwrap();
+        assert!(r.cache[&0].plan.is_some());
     }
 
     /// A strip taller than 16384 pixels (but far under the 40 Mpx cap) opens, a chunk at a time.
@@ -2580,7 +2679,7 @@ mod tests {
         o.levels = false;
         let (w, h) = (1272, 1696);
         // Pressed in the black half, near the top: a black view, as big as the screen allows.
-        let mut z = Zoom::new(&o, 0, 0, 0.1, 0.1, w, h).unwrap();
+        let mut z = Zoom::new(&o, 0, 0, 0.1, 0.1, w, h, None).unwrap();
         let g = z.render(w, h, &o);
         assert!(g.w <= w && g.h <= h && g.w * g.h > w * h / 2, "{}x{}", g.w, g.h);
         assert!(mean(&g) < 10.0, "{}", mean(&g));
@@ -2599,10 +2698,10 @@ mod tests {
         let band = &g.px[(g.h - 10) * g.w..];
         assert!(band.iter().all(|&v| (100..160).contains(&v)), "the band at the bottom of the view");
         // Pressed outside the page (beside it on screen): the nearest edge.
-        let mut z = Zoom::new(&o, 0, 0, -3.0, 9.0, w, h).unwrap();
+        let mut z = Zoom::new(&o, 0, 0, -3.0, 9.0, w, h, None).unwrap();
         z.render(w, h, &o);
         assert_eq!((z.cx.round(), z.cy.round()), ((pw / 4) as f64, (ph * 3 / 4) as f64));
-        assert!(Zoom::new(&o, 0, 1, 0.5, 0.5, w, h).is_err(), "no second part");
+        assert!(Zoom::new(&o, 0, 1, 0.5, 0.5, w, h, None).is_err(), "no second part");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
