@@ -5154,6 +5154,35 @@ mod tests {
     /// once the network is back: its 离线 mark is a button, and with the server still out of
     /// reach the saved details stay.
     #[test]
+    fn a_crowded_details_page_stays_in_its_place() {
+        if Fonts::for_test().is_none() {
+            return;
+        }
+        let f = pica_cli::tests::fake();
+        let dir = pica_cli::tests::dl_dir(&f, "pica-crowded");
+        let mut a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
+        a.no_covers = true;
+        let cover_end = HEAD + 30 + BIG_COVER.1;
+        for id in ["8".repeat(24), "9".repeat(24)] {
+            a.open_comic(&id).unwrap();
+            a.render();
+            check_hits(&a);
+            let chips: Vec<Rect> =
+                a.hits.iter().filter(|(_, x)| matches!(x, Act::Cat(_) | Act::Tag(_))).map(|(r, _)| *r).collect();
+            // Tags beside the cover, never down into the description under it.
+            assert!(chips.iter().all(|r| r.y >= HEAD + 30 && r.y + r.h <= cover_end + 10), "{id} {chips:?}");
+            // The author and uploader links, however long the names, stay in the column too.
+            for (r, x) in &a.hits {
+                if matches!(x, Act::Author | Act::Uploader) {
+                    assert!(r.x >= PAD + BIG_COVER.0 && r.y + r.h <= cover_end + 30, "{id} {x:?} {r:?}");
+                }
+            }
+            assert!(chips.len() >= 5, "{id}: only {} tags shown", chips.len());
+            a.stack.truncate(1);
+        }
+    }
+
+    #[test]
     fn another_random_batch_replaces_the_last_or_keeps_it_offline() {
         if Fonts::for_test().is_none() {
             return;
