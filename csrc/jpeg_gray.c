@@ -34,6 +34,7 @@
  * layout is the one we were compiled with. */
 #define JPEG_INTERNALS
 #include "jpeglib.h"
+#include "jerror.h"
 
 /* Progressive files can have any number of scans, and every scan makes libjpeg walk the whole
  * coefficient buffer, so a small hostile file can take minutes. libjpeg.txt recommends a limit;
@@ -65,6 +66,7 @@ typedef struct kj_dec {
   struct jpeg_progress_mgr progress;
   int mode;
   int state;
+  int short_data;
 } kj_dec;
 
 /* kj_* call order; after any failure the state stays KJ_FAILED. */
@@ -101,10 +103,18 @@ static void kj_error_exit(j_common_ptr cinfo)
 }
 
 /* Warnings (corrupt or truncated data: libjpeg fills in the rest of the image and goes on) are
- * counted in num_warnings but never printed. */
-static void kj_output_message(j_common_ptr cinfo)
+ * counted in num_warnings but never printed. Two of them say the data stopped before the image
+ * did: the file ran out (JWRN_JPEG_EOF) or a scan reached a marker while it still needed bits
+ * (JWRN_HIT_MARKER). Whole files from any encoder never cause these (unlike "extraneous bytes
+ * before marker", which padding or junk between segments in good files can), so kj_short_data
+ * reports them: the rows past that point are gray fill. */
+static void kj_emit_message(j_common_ptr cinfo, int msg_level)
 {
-  (void)cinfo;
+  if (msg_level >= 0)
+    return;
+  if (cinfo->err->msg_code == JWRN_JPEG_EOF || cinfo->err->msg_code == JWRN_HIT_MARKER)
+    ((kj_dec *)cinfo)->short_data = 1; /* cinfo is kj_dec's first member */
+  cinfo->err->num_warnings++;
 }
 
 static void kj_progress(j_common_ptr cinfo)
@@ -138,7 +148,7 @@ kj_dec *kj_new(void)
     return NULL;
   d->cinfo.err = jpeg_std_error(&d->err.pub);
   d->err.pub.error_exit = kj_error_exit;
-  d->err.pub.output_message = kj_output_message;
+  d->err.pub.emit_message = kj_emit_message;
   return d;
 }
 
@@ -154,6 +164,12 @@ void kj_free(kj_dec *d)
 const char *kj_message(const kj_dec *d)
 {
   return d->err.msg;
+}
+
+/* Whether the data ran out before the rows decoded so far (see kj_emit_message). */
+int kj_short_data(const kj_dec *d)
+{
+  return d->short_data;
 }
 
 /* Parse markers up to the first SOS. `data` must stay valid until kj_free. max_memory caps what
