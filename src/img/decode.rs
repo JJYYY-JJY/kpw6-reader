@@ -179,6 +179,37 @@ pub fn jpeg_info(data: &[u8]) -> Result<String, String> {
     ))
 }
 
+/// Rows `y0..y1` of a JPEG as `decode_page_noting` gives them (luma, and with `color` the chroma
+/// of a colour file), without the work for the other rows: libjpeg only entropy-decodes the rows
+/// above and stops after `y1`. Decoding starts at row `top` <= `y0` (a row libjpeg can start at,
+/// even when there is chroma), so the rows given are `top..y1`. None for a file that cannot start
+/// part-way (progressive, arithmetic coded) or that is not a JPEG.
+pub fn decode_jpeg_rows(data: &[u8], color: bool, y0: usize, y1: usize) -> Result<Option<(Decoded, usize)>, String> {
+    if !data.starts_with(&[0xFF, 0xD8]) {
+        return Ok(None);
+    }
+    let (mut dec, hdr) = turbo::Decoder::new(data, JPEG_MAX_MEMORY)?;
+    check_size("jpeg", hdr.width as u64, hdr.height as u64)?;
+    // As decode_jpeg_page: no chroma for a file whose tables show it was gray.
+    let color = color && !(hdr.chroma_dc_syms == 1 && hdr.chroma_ac_syms == 1);
+    let (ow, oh, has_chroma) = dec.start(8, color)?;
+    if y0 >= y1 || y1 > oh {
+        return Err(format!("jpeg: rows {y0}..{y1} of {oh}"));
+    }
+    let unit = dec.split_rows();
+    if unit == 0 || hdr.arith != 0 {
+        return Ok(None);
+    }
+    let step = if has_chroma && unit % 2 == 1 { unit * 2 } else { unit };
+    let top = y0 / step * step;
+    let rows = y1 - top;
+    let mut px = vec![0u8; ow * rows];
+    let mut chroma = if has_chroma { vec![128u8; ow.div_ceil(2) * 2 * rows.div_ceil(2)] } else { vec![] };
+    dec.decode_rows(&mut px, &mut chroma, top, y1)?;
+    let short = dec.short_data();
+    Ok(Some((Decoded { gray: Gray { w: ow, h: rows, px }, chroma, short }, top)))
+}
+
 /// Whether a JPEG's data ends before its image does (`Decoded::short`), checked cheaply at an
 /// eighth of the size: the entropy-coded data is all read, but little else is done. False for
 /// anything that is not a JPEG, or one that does not decode at all (reading it says so).
@@ -1219,6 +1250,50 @@ mod tests {
             assert_eq!(short(&hole), (true, true), "{name} with a piece missing");
             assert_eq!(short(&junk), (false, false), "{name} with junk after the end");
         }
+    }
+
+    /// Rows of a JPEG decoded alone are those rows of the whole decode, luma and chroma, for any
+    /// subsampling, restart markers and rows starting anywhere; files that cannot start part-way
+    /// say so.
+    #[test]
+    fn rows_decoded_alone_are_those_of_the_whole_page() {
+        for name in [
+            "rgb420.jpg",
+            "rgb422.jpg",
+            "rgb444.jpg",
+            "gray.jpg",
+            "huff.jpg",
+            "restart.jpg",
+            "optgray.jpg",
+            "strip420.jpg",
+        ] {
+            let data = fixture(name);
+            for color in [true, false] {
+                let whole = decode_page_noting(&data, WebpDecoder::Libwebp, color).unwrap();
+                let (w, h) = (whole.gray.w, whole.gray.h);
+                let cw = w.div_ceil(2) * 2;
+                for (y0, y1) in [(0, h), (1, h / 2), (h / 3, h / 3 + 5), (h / 2 + 1, h), (h - 1, h)] {
+                    let (d, top) = decode_jpeg_rows(&data, color, y0, y1).unwrap().unwrap_or_else(|| panic!("{name}"));
+                    assert!(top <= y0 && d.gray.w == w && d.gray.h == y1 - top, "{name} {y0}..{y1}: from {top}");
+                    assert!(d.gray.px[..] == whole.gray.px[top * w..y1 * w], "{name} {color} {y0}..{y1}");
+                    assert_eq!(d.chroma.is_empty(), whole.chroma.is_empty(), "{name} {color}");
+                    if !d.chroma.is_empty() {
+                        assert_eq!(top % 2, 0);
+                        let rows = (y1 - top).div_ceil(2);
+                        assert!(
+                            d.chroma[..] == whole.chroma[top / 2 * cw..(top / 2 + rows) * cw],
+                            "{name} {y0}..{y1} chroma"
+                        );
+                    }
+                    assert!(!d.short);
+                }
+            }
+        }
+        for name in ["prog420.jpg", "proggray.jpg", "arith.jpg", "arith_prog.jpg"] {
+            assert!(decode_jpeg_rows(&fixture(name), true, 2, 6).unwrap().is_none(), "{name}");
+        }
+        assert!(decode_jpeg_rows(b"\x89PNG\r\n\x1a\n", true, 0, 1).unwrap().is_none());
+        assert!(decode_jpeg_rows(&fixture("huff.jpg"), true, 5, 5).is_err());
     }
 
     /// Every .jpg under $KPW6_JPEG_CORPUS, subfolders too: none decodes as short, in a full
