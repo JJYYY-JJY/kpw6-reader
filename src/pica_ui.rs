@@ -422,6 +422,15 @@ fn offline_note(e: String, keeps_copy: bool) -> String {
     format!("{e}\n\n{note}")
 }
 
+/// Another order could not be fetched for want of a network: the list shown stays as it was.
+fn sort_note(e: String) -> String {
+    if e.starts_with("网络错误") {
+        format!("{e}\n\n换排序要联网，列表还是原来的顺序。")
+    } else {
+        e
+    }
+}
+
 /// A chapter that could not be opened: the reason, and the login hint when logging in would
 /// help (not logged in, or the server turned the token down: pica::Error::Auth as text).
 fn chapter_error(e: String, logged_in: bool) -> String {
@@ -3433,7 +3442,8 @@ impl App {
                 let Some(i) = sorts.iter().position(|s| s.0 == sort) else { return Ok(Flow::Redraw(false)) };
                 let (next, label) = sorts[(i + 1) % sorts.len()];
                 self.busy(&format!("正在按{label}排序…"));
-                let (got, _) = self.fetch_list(&src, 1, next)?;
+                // Not fetched (no network): the list stays as it is, in its order.
+                let (got, _) = self.fetch_list(&src, 1, next).map_err(sort_note)?;
                 if let Some(View::List(l)) = self.stack.last_mut() {
                     l.total = (got.total as usize).max(got.comics.len());
                     (l.items, l.server_page, l.server_pages, l.screen, l.sort) =
@@ -5180,6 +5190,39 @@ mod tests {
             assert!(chips.len() >= 5, "{id}: only {} tags shown", chips.len());
             a.stack.truncate(1);
         }
+    }
+
+    #[test]
+    fn another_order_that_fails_leaves_the_list_as_it_was() {
+        if Fonts::for_test().is_none() {
+            return;
+        }
+        use std::sync::atomic::Ordering;
+        let f = pica_cli::tests::fake();
+        let dir = pica_cli::tests::dl_dir(&f, "pica-sort-offline");
+        let mut a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
+        a.no_covers = true;
+        a.open_list("分类", Source::Cat("长篇".into())).unwrap();
+        let state = |a: &App| match a.stack.last() {
+            Some(View::List(l)) => (l.sort, l.items.iter().map(|c| c.id.clone()).collect::<Vec<_>>(), a.stack.len()),
+            _ => panic!("no list"),
+        };
+        let before = state(&a);
+        a.render();
+        assert!(a.hits.iter().any(|(_, x)| *x == Act::Sort), "no order chip");
+        // The server out of reach: the order chip fails, the list and its order stay.
+        f.down.store(true, Ordering::SeqCst);
+        let Err(e) = a.act(Act::Sort) else { panic!("another order offline did not fail") };
+        assert!(!e.is_empty());
+        assert_eq!(state(&a), before);
+        // Back: the next order.
+        f.down.store(false, Ordering::SeqCst);
+        a.act(Act::Sort).unwrap();
+        assert_ne!(state(&a).0, before.0);
+        // Said for a network error, not for others.
+        let net = "网络错误（试了 1 次）：host: Network is unreachable (os error 101)";
+        assert!(sort_note(net.into()).starts_with(net) && sort_note(net.into()).contains("原来的顺序"));
+        assert_eq!(sort_note(LOGIN_HINT.into()), LOGIN_HINT);
     }
 
     #[test]
