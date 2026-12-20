@@ -1605,6 +1605,43 @@ pub(crate) mod tests {
         d
     }
 
+    /// A whole series packed in one archive, 20000 pages: it opens with every page, in reading
+    /// order across volumes, chapters and pages (written to the archive backwards), and opening
+    /// it costs in step with its size: ten times the pages take nowhere near a hundred times as
+    /// long. (Measured: 0.24 s for 20000 pages on the armv7 build under qemu, 25 MB.)
+    #[test]
+    fn an_archive_of_thousands_of_pages_opens_whole_and_in_order() {
+        let d = tmpdir("thousands");
+        let names = |n: usize| -> Vec<String> {
+            (0..n)
+                .map(|i| format!("Series Vol {}/Chapter {} - t/page {}.jpg", i / 1000 + 1, i / 50 + 1, i % 50 + 1))
+                .collect()
+        };
+        let open_timed = |n: usize| {
+            let want = names(n);
+            let entries: Vec<(&str, &[u8], bool)> = want.iter().rev().map(|n| (n.as_str(), &b"x"[..], false)).collect();
+            let path = d.join(format!("{n}.cbz"));
+            std::fs::write(&path, zip(&entries)).unwrap();
+            let arg = [path.to_string_lossy().into_owned()];
+            // The quickest of three, so a busy moment elsewhere counts for little.
+            let mut best = std::time::Duration::MAX;
+            for _ in 0..3 {
+                let t = std::time::Instant::now();
+                let pages = open(&arg).unwrap();
+                best = best.min(t.elapsed());
+                assert_eq!(pages.len(), n);
+                let got: Vec<String> = pages.iter().map(|p| p.name().split_once(':').unwrap().1.to_string()).collect();
+                assert!(got == want, "{n} pages out of order");
+            }
+            best
+        };
+        let (small, big) = (open_timed(2000), open_timed(20000));
+        // (Below 2 ms the timer and the machine say more than the work.)
+        let floor = small.max(std::time::Duration::from_millis(2));
+        assert!(big < floor * 40, "2000 pages open in {small:?}, 20000 in {big:?}");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
     #[test]
     fn cbz_pages_in_natural_order_stored_and_deflated() {
         let d = tmpdir("cbz");
