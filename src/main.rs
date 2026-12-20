@@ -1535,7 +1535,12 @@ struct Bookmark(Option<progress::Progress>);
 
 impl Bookmark {
     fn new(o: &Opts, default: Option<&str>) -> Self {
-        Bookmark(o.state.as_deref().or(default).map(|p| progress::Progress::new(Path::new(p), &o.files)))
+        Bookmark(
+            o.state
+                .as_deref()
+                .or(default)
+                .map(|p| progress::Progress::new(Path::new(p), &o.files).with_id(book::identity(&o.pages))),
+        )
     }
 
     /// Where the book opens (saved position, unless --from-start).

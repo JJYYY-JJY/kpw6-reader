@@ -39,6 +39,34 @@ pub struct Entry {
     local_offset: u64,
 }
 
+/// What a book is made of, for knowing it again after it was moved or renamed: its pages' names
+/// (in an archive, without the archive's own name) and contents (an archive's checksums, a
+/// file's size). Empty for pages read online, which never move.
+pub fn identity(pages: &[Page]) -> String {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mut eat = |b: &[u8]| {
+        for &x in b {
+            h = (h ^ x as u64).wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    for p in pages {
+        match p {
+            Page::File(f) => {
+                eat(f.file_name().unwrap_or_default().as_encoded_bytes());
+                eat(&std::fs::metadata(f).map_or(0, |m| m.len()).to_le_bytes());
+            }
+            Page::Zip(_, e) => {
+                eat(e.name.as_bytes());
+                eat(&e.crc.to_le_bytes());
+                eat(&e.usize.to_le_bytes());
+            }
+            Page::Remote(_) => return String::new(),
+        }
+        eat(b"\0");
+    }
+    format!("{}-{h:016x}", pages.len())
+}
+
 /// One page: cheap to clone and `Send`, so prefetch threads can read it themselves.
 #[derive(Clone, Debug)]
 pub enum Page {

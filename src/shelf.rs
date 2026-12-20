@@ -44,11 +44,20 @@ impl Item {
     /// the saved page's name, so a page added or removed before it moves it, and a book whose
     /// page is gone shows no place (it opens at the start). Only books with a saved place are
     /// opened again to see their pages.
+    ///
+    /// A book with no place under its path may have been moved or renamed: when the file has a
+    /// place under a path gone since, the book is opened to see whether it is that one.
     pub fn progress_in(&self, table: &Table) -> Option<(usize, usize)> {
         let Kind::Book(_) = self.kind else { return None };
-        let saved = table.get(&[self.arg()])?;
-        let names: Vec<String> = book::open(&[self.arg()]).ok()?.iter().map(book::Page::name).collect();
-        crate::progress::resolve(saved, &names).map(|(f, _)| (f + 1, names.len()))
+        let args = [self.arg()];
+        let found = table.get(&args).cloned();
+        if found.is_none() && !table.has_moved() {
+            return None;
+        }
+        let pages = book::open(&args).ok()?;
+        let saved = found.or_else(|| table.get_with_id(&args, &book::identity(&pages)))?;
+        let names: Vec<String> = pages.iter().map(book::Page::name).collect();
+        crate::progress::resolve(&saved, &names).map(|(f, _)| (f + 1, names.len()))
     }
 }
 
@@ -323,6 +332,58 @@ mod tests {
             by_recent.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(),
             ["Vol 10", "Series", "Vol 2", "bad", "Book"]
         );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A book moved into a folder, renamed or both (over USB, or another file manager) keeps
+    /// its place, found by what is inside it: the same pages with the same contents. Another
+    /// book of the same size with pages of the same names is not taken for it, and a copy left
+    /// where the first one was keeps the place to itself.
+    #[test]
+    fn a_book_moved_or_renamed_keeps_its_place() {
+        let d = std::env::temp_dir().join(format!("kpw6-shelf-moved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("Series")).unwrap();
+        let state = d.join("progress.txt");
+        let zip = |tag: u8| {
+            let pages: Vec<(String, Vec<u8>)> = (1..=3).map(|i| (format!("p{i}.jpg"), vec![tag, i])).collect();
+            let entries: Vec<(&str, &[u8], bool)> =
+                pages.iter().map(|(n, b)| (n.as_str(), b.as_slice(), false)).collect();
+            crate::book::tests::zip(&entries)
+        };
+        let path = |p: &str| d.join(p).to_string_lossy().into_owned();
+        let read_at = |p: &str, file: usize| {
+            let pages = book::open(&[path(p)]).unwrap();
+            let name = pages[file].name();
+            Progress::new(&state, &[path(p)]).with_id(book::identity(&pages)).save(file, 0, &name).unwrap();
+        };
+        let place = |p: &str| {
+            let pages = book::open(&[path(p)]).unwrap();
+            let names: Vec<String> = pages.iter().map(book::Page::name).collect();
+            let saved = Progress::new(&state, &[path(p)]).with_id(book::identity(&pages)).load();
+            saved.and_then(|s| crate::progress::resolve(&s, &names))
+        };
+        let shelf_place = |dir: &str, name: &str| {
+            let items = scan(&d.join(dir)).unwrap();
+            items.iter().find(|i| i.name == name).unwrap().progress(&state)
+        };
+        std::fs::write(d.join("Vol 1.cbz"), zip(1)).unwrap();
+        std::fs::write(d.join("Vol 2.cbz"), zip(2)).unwrap();
+        read_at("Vol 1.cbz", 2);
+        // Moved into the series' folder and renamed.
+        std::fs::rename(d.join("Vol 1.cbz"), d.join("Series/第1卷.cbz")).unwrap();
+        assert_eq!(place("Series/第1卷.cbz"), Some((2, 0)));
+        assert_eq!(shelf_place("Series", "第1卷"), Some((3, 3)));
+        // The same size and page names, other pictures: not the book read.
+        assert_eq!(place("Vol 2.cbz"), None);
+        assert_eq!(shelf_place("", "Vol 2"), None);
+        // Read on where it is now: one place kept, under its new name.
+        read_at("Series/第1卷.cbz", 1);
+        assert_eq!(crate::progress::keys(&state).len(), 1, "{:?}", crate::progress::keys(&state));
+        // A copy left in the old place: each keeps to its own.
+        std::fs::copy(d.join("Series/第1卷.cbz"), d.join("Vol 1.cbz")).unwrap();
+        assert_eq!(place("Vol 1.cbz"), None);
+        assert_eq!(place("Series/第1卷.cbz"), Some((1, 0)));
         let _ = std::fs::remove_dir_all(&d);
     }
 
