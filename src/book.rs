@@ -349,8 +349,15 @@ pub fn open(args: &[String]) -> Result<Vec<Page>, String> {
                 .collect();
             files.sort_by(|x, y| natural_cmp(&x.to_string_lossy(), &y.to_string_lossy()));
             pages.extend(files.into_iter().map(Page::File));
-        } else if has_ext(a, &ARCHIVE_EXT) {
+        } else if has_ext(a, &ARCHIVE_EXT) || has_ext(a, &OTHER_ARCHIVE_EXT) {
             let z = Arc::new(p.to_path_buf());
+            // A RAR or 7z (a CBR as it says, or one named .cbz): said so, rather than as a ZIP
+            // that is broken.
+            let other =
+                || other_format(p).filter(|_| has_ext(a, &OTHER_ARCHIVE_EXT) || read_central_directory(p).is_err());
+            if let Some(f) = other() {
+                return Err(format!("{a}: {}", format_note(f)));
+            }
             let all = read_central_directory(p).map_err(|e| format!("{a}: {e}"))?;
             if let Some(why) = unreadable_why(&all) {
                 return Err(format!("{a}: {why}"));
@@ -398,10 +405,14 @@ fn unreadable_why(entries: &[Entry]) -> Option<String> {
 /// [`unreadable_why`] for the archive at `path`, for the shelf to say why a book it lists as
 /// not opening does not.
 pub fn unreadable(path: &Path) -> Option<String> {
-    has_ext(&path.to_string_lossy(), &ARCHIVE_EXT)
-        .then(|| read_central_directory(path).ok())
-        .flatten()
-        .and_then(|all| unreadable_why(&all))
+    let name = path.to_string_lossy();
+    if !has_ext(&name, &ARCHIVE_EXT) && !has_ext(&name, &OTHER_ARCHIVE_EXT) {
+        return None;
+    }
+    match read_central_directory(path) {
+        Ok(all) => unreadable_why(&all),
+        Err(_) => other_format(path).map(format_note),
+    }
 }
 
 const LOCKED_NOTE: &str = "图片加了密码，这里读不了：在电脑上解压后重新打包，不要设密码";
@@ -459,6 +470,44 @@ pub fn give_way(stop: &std::sync::atomic::AtomicBool) {
 
 /// Archives read as books.
 pub const ARCHIVE_EXT: [&str; 3] = ["cbz", "zip", "epub"];
+
+/// Archives named as RAR, 7-Zip or TAR (CBR, CB7, CBT). Listed on the shelf all the same: one
+/// that is a ZIP inside (often the case) opens as one; the others say why they do not.
+pub const OTHER_ARCHIVE_EXT: [&str; 6] = ["cbr", "rar", "cb7", "7z", "cbt", "tar"];
+
+/// The format of an archive read nowhere here (RAR, 7z or TAR), by its first bytes; for one too
+/// short to tell, by its name. None for a ZIP, whatever its name.
+pub fn other_format(path: &Path) -> Option<&'static str> {
+    use std::io::Read;
+    let mut head = [0u8; 262];
+    let n = std::fs::File::open(path).and_then(|f| f.take(262).read(&mut head)).unwrap_or(0);
+    let h = &head[..n];
+    if h.starts_with(b"PK") {
+        None
+    } else if h.starts_with(b"Rar!\x1a\x07") {
+        Some("RAR")
+    } else if h.starts_with(b"7z\xbc\xaf\x27\x1c") {
+        Some("7z")
+    } else if h.len() == 262 && &h[257..262] == b"ustar" {
+        Some("TAR")
+    } else {
+        let name = path.to_string_lossy();
+        if has_ext(&name, &["cbr", "rar"]) {
+            Some("RAR")
+        } else if has_ext(&name, &["cb7", "7z"]) {
+            Some("7z")
+        } else if has_ext(&name, &["cbt", "tar"]) {
+            Some("TAR")
+        } else {
+            None
+        }
+    }
+}
+
+/// An archive in format `f` (from [`other_format`]), and what to do.
+fn format_note(f: &str) -> String {
+    format!("{f} 格式这里读不了：在电脑上解压后打包成 ZIP，扩展名改成 .cbz")
+}
 
 /// The page order a book says it has: Some(true) left to right, Some(false) right to left
 /// (manga), None when it does not say. EPUB: the spine's page-progression-direction (KCC writes

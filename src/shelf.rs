@@ -82,7 +82,9 @@ fn list(dir: &Path) -> Result<Vec<Listed>, String> {
                 return None;
             }
             let t = file_type(&e)?;
-            if t.is_file() && book::has_ext(&name, &book::ARCHIVE_EXT) {
+            if t.is_file()
+                && (book::has_ext(&name, &book::ARCHIVE_EXT) || book::has_ext(&name, &book::OTHER_ARCHIVE_EXT))
+            {
                 let name = name.rsplit_once('.').map_or(name.clone(), |(s, _)| s.to_string());
                 Some(Listed { path: e.path(), name, file: true })
             } else if t.is_dir() {
@@ -108,7 +110,8 @@ fn dir_kind(p: &Path, depth: usize) -> Option<Kind> {
         let Some(t) = file_type(&e) else { continue };
         if t.is_file() && book::is_image(&name) {
             images += 1;
-        } else if (t.is_file() && book::has_ext(&name, &book::ARCHIVE_EXT))
+        } else if (t.is_file()
+            && (book::has_ext(&name, &book::ARCHIVE_EXT) || book::has_ext(&name, &book::OTHER_ARCHIVE_EXT)))
             || (depth < 3 && t.is_dir() && dir_kind(&e.path(), depth + 1).is_some())
         {
             inner += 1;

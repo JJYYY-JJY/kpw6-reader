@@ -2737,7 +2737,10 @@ impl App {
                         format!("文件夹 · {n} 本"),
                         shelf::first_book(&it.path).map(|p| format!("local:{}", p.display())).unwrap_or_default(),
                     ),
-                    shelf::Kind::Book(0) => ("打不开（没有图片，或者不是 ZIP）".to_string(), String::new()),
+                    shelf::Kind::Book(0) => match book::other_format(&it.path) {
+                        Some(f) if !it.path.is_dir() => (format!("打不开（{f} 格式）"), String::new()),
+                        _ => ("打不开（没有图片，或者不是 ZIP）".to_string(), String::new()),
+                    },
                     shelf::Kind::Book(n) => {
                         let what = if it.path.is_dir() {
                             "图片"
@@ -6294,6 +6297,43 @@ mod tests {
         a.refresh_shelf();
         let e = a.act(Act::Open(0)).err().unwrap();
         assert!(e.starts_with("「a」打不开") && e.contains("LZMA") && e.contains("重新打包"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Books copied over as RAR or 7-Zip archives (CBR, CB7), or a CBZ that is really a RAR
+    /// inside: listed on the shelf, said there not to open and why, and tapped, what to do. A
+    /// CBR that is a ZIP inside (common) opens as one.
+    #[test]
+    fn rar_and_7z_books_on_the_shelf_say_they_cannot_be_read() {
+        if Fonts::for_test().is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("kpw6-shelf-rar-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let shelf = dir.join("comics");
+        std::fs::create_dir_all(shelf.join("Series")).unwrap();
+        let rar = b"Rar!\x1a\x07\x01\x00 the rest of a RAR archive";
+        std::fs::write(shelf.join("b.cbr"), rar).unwrap();
+        std::fs::write(shelf.join("c.cb7"), b"7z\xbc\xaf\x27\x1c the rest of a 7-Zip archive").unwrap();
+        std::fs::write(shelf.join("d.cbr"), crate::book::tests::zip(&[("1.png", b"png", false)])).unwrap();
+        std::fs::write(shelf.join("e.cbz"), rar).unwrap();
+        // A folder holding only RAR books is still a folder on the shelf.
+        std::fs::write(shelf.join("Series").join("v1.rar"), rar).unwrap();
+        let mut a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
+        a.no_covers = true;
+        a.open_shelf(&shelf, "本地漫画").unwrap();
+        let Some(View::List(l)) = a.stack.last() else { panic!("no shelf") };
+        let rows: Vec<(String, String)> = l.items.iter().map(|c| (c.title.clone(), c.author.clone())).collect();
+        let names: Vec<&str> = rows.iter().map(|r| r.0.as_str()).collect();
+        assert_eq!(names, ["Series", "b", "c", "d", "e"], "{rows:?}");
+        for (k, f) in [(1, "RAR"), (2, "7z"), (4, "RAR")] {
+            assert!(rows[k].1.contains(&format!("{f} 格式")), "{rows:?}");
+            let e = a.act(Act::Open(k)).err().unwrap();
+            assert!(e.starts_with(&format!("「{}」打不开", rows[k].0)) && e.contains(f) && e.contains(".cbz"), "{e}");
+        }
+        assert!(rows[3].1.contains("1 页"), "{rows:?}");
+        let e = a.act(Act::Open(3)).err().unwrap();
+        assert!(e.contains("没有屏幕"), "{e}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
