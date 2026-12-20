@@ -1743,6 +1743,41 @@ pub(crate) mod tests {
                         buf.extend_from_slice(&tmp[..n]);
                     }
                     let body = String::from_utf8_lossy(&buf[head_end..]).to_string();
+                    // Pictures that come slowly: half then silence (stall-), steadily in tenths
+                    // a tenth of a second apart (trickle-), or a byte now and then for ever
+                    // (endless-, as long as the client listens).
+                    if let Some(img) = path
+                        .strip_prefix("static/")
+                        .filter(|i| ["stall", "trickle", "endless"].iter().any(|k| i.starts_with(k)))
+                    {
+                        hits.lock().unwrap().push(img.to_string());
+                        let data = include_bytes!("../testdata/jpeg/huff.jpg");
+                        let len = if img.starts_with("endless") { 10 << 20 } else { data.len() };
+                        let head = format!(
+                            "HTTP/1.1 200 X\r\nContent-Type: image/jpeg\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
+                        );
+                        let pause = |ms| std::thread::sleep(std::time::Duration::from_millis(ms));
+                        let _ = s.write_all(head.as_bytes());
+                        if img.starts_with("stall") {
+                            let _ = s.write_all(&data[..data.len() / 2]);
+                            pause(3000);
+                        } else if img.starts_with("trickle") {
+                            for c in data.chunks(data.len().div_ceil(10)) {
+                                pause(100);
+                                if s.write_all(c).is_err() {
+                                    return;
+                                }
+                            }
+                        } else {
+                            for b in data.iter().cycle().take(300) {
+                                pause(100);
+                                if s.write_all(&[*b]).is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                        return;
+                    }
                     let (status, ctype, out): (u16, &str, Vec<u8>) = if is_down.load(Ordering::SeqCst)
                         && !path.starts_with("static/")
                     {
@@ -1973,6 +2008,33 @@ pub(crate) mod tests {
 
     fn net_for(f: &Fake) -> Net {
         Net { api: f.api.clone(), ..Net::default() }
+    }
+
+    /// A picture is given up on after a silence, not after a fixed time: one coming slowly but
+    /// steadily arrives whole; one that stops keeps what came (shown cut short, fetched again
+    /// later) instead of nothing; and one trickling for ever still ends, at the body's limit.
+    #[test]
+    fn slow_pictures_end_on_silence_not_on_a_clock() {
+        use std::time::{Duration, Instant};
+        let f = fake();
+        let (idle, body) = (Duration::from_millis(600), Duration::from_millis(2500));
+        let c = Client::with_timeouts(net_for(&f), None, idle, body).unwrap();
+        let whole = include_bytes!("../testdata/jpeg/huff.jpg").to_vec();
+        // Steady, about a second in all: more than the silence allowed, never that long silent.
+        let t = Instant::now();
+        assert_eq!(c.image(&format!("{}static/trickle-1.jpg", f.api)).unwrap(), whole);
+        assert!(t.elapsed() > idle, "came too fast to tell: {:?}", t.elapsed());
+        // Half, then silence: ends after the silence (and one more try), with the half kept.
+        let t = Instant::now();
+        let half = c.image(&format!("{}static/stall-1.jpg", f.api)).unwrap();
+        assert_eq!(half, whole[..whole.len() / 2]);
+        assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+        assert!(!book::bytes_whole(&half), "kept as cut short");
+        // A byte now and then for ever: ends at the body's limit (each try), with what came.
+        let t = Instant::now();
+        let some = c.image(&format!("{}static/endless-1.jpg", f.api)).unwrap();
+        assert!(t.elapsed() < Duration::from_secs(15), "{:?}", t.elapsed());
+        assert!(!some.is_empty() && some.len() < 100, "{}", some.len());
     }
 
     #[test]

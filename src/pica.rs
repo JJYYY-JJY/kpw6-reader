@@ -17,6 +17,7 @@
 //! and OpenSSL do not matter.
 
 use std::fmt;
+use std::io::Read;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -519,8 +520,20 @@ pub struct Client {
     rng: SystemRandom,
 }
 
+/// Silence that ends a download: no bytes for this long (a picture still coming, however
+/// slowly, goes on).
+const IDLE: Duration = Duration::from_secs(30);
+/// The most a response body may take in all, so a connection trickling a byte now and then
+/// still ends: a 3 MB picture at 10 KB/s fits.
+const BODY_MAX: Duration = Duration::from_secs(300);
+
 impl Client {
     pub fn new(net: Net, token: Option<String>) -> Result<Self> {
+        Self::with_timeouts(net, token, IDLE, BODY_MAX)
+    }
+
+    /// `new` with other limits on silence and on a body's whole time (tests).
+    pub(crate) fn with_timeouts(net: Net, token: Option<String>, idle: Duration, body: Duration) -> Result<Self> {
         if net.ip.is_some() && net.proxy.is_some() {
             return Err(other("ip（分流）和 proxy 只能用一个"));
         }
@@ -543,7 +556,8 @@ impl Client {
             .user_agent(USER_AGENT)
             .timeout_connect(Some(Duration::from_secs(15)))
             .timeout_recv_response(Some(Duration::from_secs(30)))
-            .timeout_recv_body(Some(Duration::from_secs(120)))
+            .timeout_per_read(Some(idle))
+            .timeout_recv_body(Some(body))
             .build();
         let agent = ureq::Agent::with_parts(
             config,
@@ -855,7 +869,23 @@ impl Client {
                 }
                 match self.agent.get(u).call() {
                     Ok(r) if r.status().as_u16() == 200 => {
-                        match r.into_body().with_config().limit(MAX_IMAGE).read_to_vec() {
+                        // Read as far as it comes: a time-out (silence, or the body's whole
+                        // time) keeps what came, as a picture cut short, rather than nothing.
+                        let mut b = Vec::new();
+                        let read = r.into_body().with_config().limit(MAX_IMAGE).reader().read_to_end(&mut b);
+                        let read = match read {
+                            Err(e) if is_timeout(&e) && !b.is_empty() => {
+                                errs.push(format!("{}: {e}（已收到 {} 字节）", host_of(u), b.len()));
+                                if !crate::book::not_a_picture(&b[..b.len().min(64)])
+                                    && b.len() > short.as_ref().map_or(0, Vec::len)
+                                {
+                                    short = Some(b);
+                                }
+                                continue;
+                            }
+                            r => r.map(|_| b),
+                        };
+                        match read {
                             Ok(b) if crate::book::bytes_whole(&b) => return Ok(b),
                             // An error page sent as a success (a proxy, a CDN): asked again, and
                             // never kept as the picture.
@@ -945,6 +975,15 @@ fn before_sending(e: &ureq::Error) -> bool {
         }
         _ => false,
     }
+}
+
+/// A body read that stopped at a time-out (silence, or the body's whole time). A connection
+/// that broke is not one: what came then is not kept (the server or the Wi-Fi went away).
+fn is_timeout(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::TimedOut
+        || e.get_ref()
+            .and_then(|i| i.downcast_ref::<ureq::Error>())
+            .is_some_and(|u| matches!(u, ureq::Error::Timeout(_)) || matches!(u, ureq::Error::Io(io) if is_timeout(io)))
 }
 
 /// Whether trying the same request again a few seconds later could go differently. A certificate
