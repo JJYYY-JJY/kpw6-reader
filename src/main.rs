@@ -598,7 +598,7 @@ fn chunk_from_rows(
     let (ya, yb) = (cuts.iter().map(|c| c.0).min().unwrap_or(0), cuts.iter().map(|c| c.1).max().unwrap_or(0));
     let data = page.read()?;
     t.lap("read", &mut lap);
-    let rows = img::decode::decode_jpeg_rows(&data, o.color, ya, yb).map_err(|e| format!("{}: {e}", page.name()))?;
+    let rows = img::decode::decode_rows(&data, o.color, ya, yb, p.size).map_err(|e| format!("{}: {e}", page.name()))?;
     drop(data);
     let Some((mut d, top)) = rows.filter(|(d, _)| !d.short && d.gray.w == p.size.0) else { return Ok(None) };
     t.lap("decode", &mut lap);
@@ -715,7 +715,7 @@ impl Zoom {
         if let Some(p) = plan {
             let &(y0, y1) = p.cuts.get(part).ok_or("no such part")?;
             let data = o.pages[file].read()?;
-            let rows = img::decode::decode_jpeg_rows(&data, o.color, y0, y1)
+            let rows = img::decode::decode_rows(&data, o.color, y0, y1, p.size)
                 .map_err(|e| format!("{}: {e}", o.pages[file].name()))?;
             if let Some((mut d, top)) = rows.filter(|(d, _)| d.gray.w == p.size.0) {
                 if let (Some((a, b)), false) = (p.weights, d.chroma.is_empty()) {
@@ -3042,8 +3042,13 @@ mod tests {
     fn a_strip_screen_zooms_from_only_its_rows() {
         let fixture = |n: &str| format!("{}/testdata/jpeg/{n}", env!("CARGO_MANIFEST_DIR"));
         let (w, h) = (1272, 1696);
-        for (name, colour) in [("strip420.jpg", true), ("strip_gray.jpg", false)] {
-            let o = parse(&[fixture(name)]).unwrap();
+        let pngs = png_strips("png-strips-zoom");
+        let colours = [true, true, false, true];
+        let all = [(fixture("strip420.jpg"), true), (fixture("strip_gray.jpg"), false)]
+            .into_iter()
+            .chain(pngs.iter().cloned().zip(colours));
+        for (name, colour) in all {
+            let o = parse(std::slice::from_ref(&name)).unwrap();
             let m = prepare_from(&o.pages[0], w, h, &o, &mut Timings::default(), 0).unwrap();
             let plan = m.plan.clone().expect("no plan for a strip");
             assert!(m.total > STRIP_CHUNK, "{name}: {} screens", m.total);
@@ -3067,6 +3072,52 @@ mod tests {
         assert!(r.cache[&0].plan.is_some());
     }
 
+    /// Long PNG strips, written once per test into a folder named `tag`: RGB, RGBA (part see
+    /// through), gray, and 16-bit RGB with colour in only part of it; each of an odd height.
+    fn png_strips(tag: &str) -> Vec<String> {
+        let dir = std::env::temp_dir().join(format!("kpw6-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (w, h) = (300usize, 6001usize);
+        let shade = |x: usize, y: usize| ((x * 3 + y / 7 + (y / 400) * 50) % 256) as u8;
+        let mut out = Vec::new();
+        for (name, ct, depth) in [
+            ("rgb.png", png::ColorType::Rgb, png::BitDepth::Eight),
+            ("rgba.png", png::ColorType::Rgba, png::BitDepth::Eight),
+            ("gray.png", png::ColorType::Grayscale, png::BitDepth::Eight),
+            ("rgb16.png", png::ColorType::Rgb, png::BitDepth::Sixteen),
+        ] {
+            let mut px = Vec::new();
+            for y in 0..h {
+                for x in 0..w {
+                    let v = shade(x, y);
+                    // Colour only in the strip's upper half for the 16-bit one.
+                    let (r, g, b) =
+                        if depth == png::BitDepth::Sixteen && y > h / 2 { (v, v, v) } else { (v, 255 - v, v / 2) };
+                    let s: Vec<u8> = match ct {
+                        png::ColorType::Rgb => vec![r, g, b],
+                        png::ColorType::Rgba => vec![r, g, b, if (x / 20 + y / 30) % 3 == 0 { 120 } else { 255 }],
+                        _ => vec![v],
+                    };
+                    for c in s {
+                        px.push(c);
+                        if depth == png::BitDepth::Sixteen {
+                            px.push(c ^ 0x5A);
+                        }
+                    }
+                }
+            }
+            let f = dir.join(name);
+            let mut e =
+                png::Encoder::new(std::io::BufWriter::new(std::fs::File::create(&f).unwrap()), w as u32, h as u32);
+            e.set_color(ct);
+            e.set_depth(depth);
+            e.write_header().unwrap().write_image_data(&px).unwrap();
+            out.push(f.to_string_lossy().into_owned());
+        }
+        out
+    }
+
     /// With the plan noted when a JPEG strip's first chunk was made, its other chunks are made
     /// from only their rows: the same screens as from the whole page, colour and gray. Read
     /// through, the strip is decoded whole once.
@@ -3074,8 +3125,9 @@ mod tests {
     fn strip_chunks_after_the_first_decode_only_their_rows() {
         let fixture = |n: &str| format!("{}/testdata/jpeg/{n}", env!("CARGO_MANIFEST_DIR"));
         let (w, h) = (1272, 1696);
-        for name in ["strip420.jpg", "strip_gray.jpg"] {
-            let o = parse(&[fixture(name)]).unwrap();
+        let pngs = png_strips("png-strips-rows");
+        for name in ["strip420.jpg", "strip_gray.jpg"].map(fixture).into_iter().chain(pngs.iter().cloned()) {
+            let o = parse(std::slice::from_ref(&name)).unwrap();
             let m = prepare_from(&o.pages[0], w, h, &o, &mut Timings::default(), 0).unwrap();
             let plan = m.plan.clone().unwrap();
             for want in (STRIP_CHUNK..m.total).step_by(STRIP_CHUNK).chain([usize::MAX]) {
@@ -3089,34 +3141,37 @@ mod tests {
                 assert!(a.plan.is_some());
             }
         }
-        // The reader, reading a copy of the colour strip to the end: one whole decode.
+        // The reader, reading a copy of the colour strip to the end, JPEG and PNG: one whole
+        // decode.
         let dir = std::env::temp_dir().join(format!("kpw6-strip-rows-read-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let f = dir.join("strip.jpg");
-        std::fs::copy(fixture("strip420.jpg"), &f).unwrap();
-        let o = parse(&[f.to_str().unwrap().to_string()]).unwrap();
-        let all = prepare(&o.pages[0], w, h, &o, &mut Timings::default()).unwrap();
-        let key = o.pages[0].key();
-        let whole = || DECODED_WHOLE.lock().unwrap().iter().filter(|k| **k == key).count();
-        let before = whole();
-        let mut r = Reader::new(&o, w, h);
-        let d = &mut NullScreen(Duration::ZERO);
-        let mut p = (0, 0);
-        loop {
-            p = r.show(d, p, true, false).unwrap();
-            assert!(r.cache[&0].get(p.1).unwrap().unpack().px == all[p.1].px, "screen {}", p.1);
-            r.tick(0, true);
-            match r.step(p, true) {
-                Some(q) => p = q,
-                None => break,
+        for (src, name) in [(fixture("strip420.jpg"), "strip.jpg"), (pngs[0].clone(), "strip.png")] {
+            let f = dir.join(name);
+            std::fs::copy(src, &f).unwrap();
+            let o = parse(&[f.to_str().unwrap().to_string()]).unwrap();
+            let all = prepare(&o.pages[0], w, h, &o, &mut Timings::default()).unwrap();
+            let key = o.pages[0].key();
+            let whole = || DECODED_WHOLE.lock().unwrap().iter().filter(|k| **k == key).count();
+            let before = whole();
+            let mut r = Reader::new(&o, w, h);
+            let d = &mut NullScreen(Duration::ZERO);
+            let mut p = (0, 0);
+            loop {
+                p = r.show(d, p, true, false).unwrap();
+                assert!(r.cache[&0].get(p.1).unwrap().unpack().px == all[p.1].px, "{name} screen {}", p.1);
+                r.tick(0, true);
+                match r.step(p, true) {
+                    Some(q) => p = q,
+                    None => break,
+                }
             }
+            for (_, _, j) in r.jobs.drain(..) {
+                let _ = j.join();
+            }
+            assert_eq!(p.1 + 1, all.len());
+            assert_eq!(whole() - before, 1, "{name}: the strip decoded whole more than once");
         }
-        for (_, _, j) in r.jobs.drain(..) {
-            let _ = j.join();
-        }
-        assert_eq!(p.1 + 1, all.len());
-        assert_eq!(whole() - before, 1, "the strip decoded whole more than once");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

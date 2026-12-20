@@ -291,7 +291,7 @@ fn orient_chroma(c: &[u8], w: usize, h: usize, o: u8) -> Vec<u8> {
     out
 }
 
-/// Rows `y0..y1` of a JPEG as `decode_page_noting` gives them/// Rows `y0..y1` of a JPEG as `decode_page_noting` gives them (luma, and with `color` the chroma
+/// Rows `y0..y1` of a JPEG as `decode_page_noting` gives them (luma, and with `color` the chroma
 /// of a colour file), without the work for the other rows: libjpeg only entropy-decodes the rows
 /// above and stops after `y1`. Decoding starts at row `top` <= `y0` (a row libjpeg can start at,
 /// even when there is chroma), so the rows given are `top..y1`. None for a file that cannot start
@@ -684,6 +684,11 @@ fn rgb_chroma(px: &[u8], stride: usize, w: usize, h: usize, bpp: usize) -> Vec<u
     if !has_colour(px, stride, w, h, bpp) {
         return Vec::new();
     }
+    rgb_chroma_of(px, stride, w, h, bpp)
+}
+
+/// `rgb_chroma`, whether or not the rows have colour.
+fn rgb_chroma_of(px: &[u8], stride: usize, w: usize, h: usize, bpp: usize) -> Vec<u8> {
     let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
     let mut out = vec![0u8; cw * ch * 2];
     for (cy, o) in out.chunks_exact_mut(cw * 2).enumerate() {
@@ -753,8 +758,15 @@ fn decode_png(data: &[u8], color: bool) -> Result<(Gray, Vec<u8>), String> {
         return Err("png: unexpected output layout".into());
     }
     let chroma = if color && bpp >= 3 { rgb_chroma(&buf, fi.line_size, w, h, bpp) } else { Vec::new() };
+    let px = png_gray(&buf, fi.line_size, w, h, bpp);
+    Ok((Gray { w, h, px }, chroma))
+}
+
+/// 8-bit PNG rows (`stride` bytes apart, `bpp` samples a pixel) as gray: alpha composited over
+/// white, colour as BT.601 luma.
+fn png_gray(buf: &[u8], stride: usize, w: usize, h: usize, bpp: usize) -> Vec<u8> {
     let mut px = Vec::with_capacity(w * h);
-    for row in buf.chunks_exact(fi.line_size).take(h) {
+    for row in buf.chunks_exact(stride).take(h) {
         let row = &row[..w * bpp];
         match bpp {
             1 => px.extend_from_slice(row),
@@ -765,7 +777,86 @@ fn decode_png(data: &[u8], color: bool) -> Result<(Gray, Vec<u8>), String> {
             _ => px.extend(rgb_to_gray(row, bpp)),
         }
     }
-    Ok((Gray { w, h, px }, chroma))
+    px
+}
+
+/// Rows `y0..y1` of a PNG as `decode_page_noting` gives them (luma, and with `color` the chroma
+/// of a colour file, given whether or not these rows have colour: the caller has the page's own
+/// colour weights), holding only those rows: the rows above are inflated and passed over, the
+/// rows below not read. The rows given start at the even row `top` <= `y0` (chroma averages
+/// pairs of rows) and end at `y1`, or one row after it to finish a pair. None for an interlaced
+/// or animated PNG, one whose data fails part-way (`decode_page` says how), or not a PNG.
+pub fn decode_png_rows(data: &[u8], color: bool, y0: usize, y1: usize) -> Result<Option<(Decoded, usize)>, String> {
+    if !data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Ok(None);
+    }
+    let limits = png::Limits { bytes: (MAX_PIXELS as usize) * 4 + (16 << 20) };
+    let mut dec = png::Decoder::new_with_limits(Cursor::new(data), limits);
+    dec.set_transformations(png::Transformations::normalize_to_color8());
+    let Ok(mut r) = dec.read_info() else { return Ok(None) };
+    if r.info().interlaced || r.info().animation_control.is_some() {
+        return Ok(None);
+    }
+    let (w, h) = (r.info().width as usize, r.info().height as usize);
+    check_size("png", w as u64, h as u64)?;
+    if y0 >= y1 || y1 > h {
+        return Err(format!("png: rows {y0}..{y1} of {h}"));
+    }
+    let (ct, depth) = r.output_color_type();
+    let bpp = ct.samples();
+    if depth != png::BitDepth::Eight || !(1..=4).contains(&bpp) {
+        return Ok(None);
+    }
+    let top = y0 / 2 * 2;
+    let end = (y1 + (y1 - top) % 2).min(h);
+    let (line, rows) = (w * bpp, end - top);
+    check_bytes("png", w, rows, (line * rows + w * rows + if color { w * rows / 2 } else { 0 }) as u64)?;
+    let mut buf = Vec::with_capacity(line * rows);
+    for y in 0..end {
+        match r.next_row() {
+            Ok(Some(row)) if row.data().len() >= line => {
+                if y >= top {
+                    buf.extend_from_slice(&row.data()[..line]);
+                }
+            }
+            _ => return Ok(None),
+        }
+    }
+    let chroma = if color && bpp >= 3 { rgb_chroma_of(&buf, line, w, rows, bpp) } else { Vec::new() };
+    let px = png_gray(&buf, line, w, rows, bpp);
+    Ok(Some((Decoded { gray: Gray { w, h: rows, px }, chroma, short: false }, top)))
+}
+
+/// Rows `y0..y1` of a JPEG or a PNG of `size` (width, height): `decode_jpeg_rows` or
+/// `decode_png_rows`. None for a picture of another size (rows planned on the page turned, or
+/// on another version of the file).
+pub fn decode_rows(
+    data: &[u8],
+    color: bool,
+    y0: usize,
+    y1: usize,
+    size: (usize, usize),
+) -> Result<Option<(Decoded, usize)>, String> {
+    if image_size(data) != Some(size) {
+        return Ok(None);
+    }
+    if data.starts_with(b"\x89PNG") {
+        decode_png_rows(data, color, y0, y1)
+    } else {
+        decode_jpeg_rows(data, color, y0, y1)
+    }
+}
+
+/// A JPEG's or PNG's width and height from its header, as decoded (a JPEG turned by its Exif
+/// orientation is not; `decode_jpeg_rows` declines it anyway).
+fn image_size(data: &[u8]) -> Option<(usize, usize)> {
+    if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        let w = u32::from_be_bytes(data.get(16..20)?.try_into().ok()?);
+        let h = u32::from_be_bytes(data.get(20..24)?.try_into().ok()?);
+        return Some((w as usize, h as usize));
+    }
+    let (_, hdr) = turbo::Decoder::new(data, JPEG_MAX_MEMORY).ok()?;
+    Some((hdr.width as usize, hdr.height as usize))
 }
 
 fn decode_webp_generic(data: &[u8]) -> Result<Gray, String> {
