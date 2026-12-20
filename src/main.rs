@@ -120,9 +120,13 @@ use img::decode::WebpDecoder;
 /// after 3000 page turns, still climbing). mimalloc levels off. glibc (host builds) is fine.
 /// Built with mimalloc's "override", C's malloc (the decoders, FBInk) goes to it as well: with
 /// only Rust's allocations there, memory still crept up (69 to 93 MB over 6240 turns).
-#[cfg(target_env = "musl")]
+#[cfg(all(target_env = "musl", not(test)))]
 #[global_allocator]
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+/// The tests of the Kindle build use the same allocator, counting what Rust holds in it.
+#[cfg(all(target_env = "musl", test))]
+#[global_allocator]
+static ALLOC: tests::Counting = tests::Counting(mimalloc::MiMalloc);
 use img::pipeline::{self, Dither, Filter, Gray, Timings};
 
 /// Touchscreen, found by name (never by event number; never grab bd71828-pwrkey).
@@ -2314,6 +2318,55 @@ mod tests {
     fn memory_levels_off_under_the_readers_way_of_using_it() {
         let (grew, text) = memory_grew_in_child("tests::memory_churn_child");
         assert!(grew < 8 << 10, "memory grew by {grew} KB over 2000 rounds\n{text}");
+    }
+
+    /// Bytes Rust holds in the allocator now (counted on the Kindle build only).
+    #[cfg(target_env = "musl")]
+    pub(crate) static LIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    /// mimalloc, counting the bytes it holds for Rust in LIVE: under qemu-arm, where the armv7
+    /// tests run, the process's resident size grows by about 28 KB for every thread ever started
+    /// (qemu's own), and what mimalloc has taken from the system grows in steps of megabytes, so
+    /// neither tells whether memory piles up.
+    #[cfg(target_env = "musl")]
+    pub(crate) struct Counting(pub mimalloc::MiMalloc);
+
+    #[cfg(target_env = "musl")]
+    // SAFETY: every call is passed on to mimalloc unchanged; only a counter is kept beside it.
+    unsafe impl std::alloc::GlobalAlloc for Counting {
+        unsafe fn alloc(&self, l: std::alloc::Layout) -> *mut u8 {
+            // SAFETY: as GlobalAlloc::alloc.
+            let p = unsafe { self.0.alloc(l) };
+            if !p.is_null() {
+                LIVE.fetch_add(l.size(), std::sync::atomic::Ordering::Relaxed);
+            }
+            p
+        }
+
+        unsafe fn alloc_zeroed(&self, l: std::alloc::Layout) -> *mut u8 {
+            // SAFETY: as GlobalAlloc::alloc_zeroed.
+            let p = unsafe { self.0.alloc_zeroed(l) };
+            if !p.is_null() {
+                LIVE.fetch_add(l.size(), std::sync::atomic::Ordering::Relaxed);
+            }
+            p
+        }
+
+        unsafe fn dealloc(&self, p: *mut u8, l: std::alloc::Layout) {
+            // SAFETY: as GlobalAlloc::dealloc.
+            unsafe { self.0.dealloc(p, l) };
+            LIVE.fetch_sub(l.size(), std::sync::atomic::Ordering::Relaxed);
+        }
+
+        unsafe fn realloc(&self, p: *mut u8, l: std::alloc::Layout, size: usize) -> *mut u8 {
+            // SAFETY: as GlobalAlloc::realloc.
+            let q = unsafe { self.0.realloc(p, l, size) };
+            if !q.is_null() {
+                LIVE.fetch_add(size, std::sync::atomic::Ordering::Relaxed);
+                LIVE.fetch_sub(l.size(), std::sync::atomic::Ordering::Relaxed);
+            }
+            q
+        }
     }
 
     /// Runs ignored test `name` alone in a process of its own and reads what it printed as

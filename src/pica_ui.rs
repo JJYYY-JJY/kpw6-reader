@@ -7205,29 +7205,12 @@ mod tests {
                 .and_then(|s| s.lines().find(|l| l.starts_with("VmRSS"))?.split_whitespace().nth(1)?.parse().ok())
                 .unwrap_or(0)
         }
-        // On the Kindle build, what the allocator holds from the system (C's allocations
-        // included): the armv7 tests run under qemu-arm, which itself keeps about 28 KB for every
-        // thread ever started, so the process's resident size grows there with the covers'
-        // download threads whatever the program does.
+        // On the Kindle build, what Rust holds in the allocator (see crate::tests::Counting):
+        // the armv7 tests run under qemu-arm, where the resident size grows with every thread
+        // started (covers are downloaded on threads of their own) whatever the program does.
         #[cfg(target_env = "musl")]
         fn used_kb() -> usize {
-            unsafe extern "C" {
-                fn mi_process_info(
-                    elapsed: *mut usize,
-                    user: *mut usize,
-                    system: *mut usize,
-                    rss: *mut usize,
-                    peak_rss: *mut usize,
-                    commit: *mut usize,
-                    peak_commit: *mut usize,
-                    faults: *mut usize,
-                );
-            }
-            let mut v = [0usize; 8];
-            let [a, b, c, d, e, f, g, h] = v.each_mut();
-            // SAFETY: eight valid places for it to write to.
-            unsafe { mi_process_info(a, b, c, d, e, f, g, h) };
-            v[5] >> 10
+            crate::tests::LIVE.load(std::sync::atomic::Ordering::Relaxed) >> 10
         }
         #[cfg(not(target_env = "musl"))]
         fn used_kb() -> usize {
