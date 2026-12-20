@@ -7032,4 +7032,104 @@ mod tests {
         assert!(e.contains("pica login"), "{e}");
         std::fs::remove_dir_all(&a.dir).unwrap();
     }
+
+    /// A long online session (list after list with covers never seen before, comics opened,
+    /// chapters downloaded) does not keep taking more memory: after a warm-up, twice as many
+    /// rounds again add less than 8 MB. Measured in a process of its own
+    /// (`browsing_churn_child`), since other tests share this one.
+    #[test]
+    fn a_long_online_session_does_not_keep_growing() {
+        let (grew, text) = crate::tests::memory_grew_in_child("pica_ui::tests::browsing_churn_child");
+        assert!(grew < 8 << 10, "memory grew by {grew} KB\n{text}");
+    }
+
+    /// The measurement for a long online session, run alone in its own process: 随机本子 batch
+    /// after batch (each with 20 covers never seen before), every screen of each with its covers
+    /// waited for, a comic's details opened and left, and a chapter downloaded and deleted.
+    /// Prints the lowest memory over the last rounds of a warm-up and of a longer run after it.
+    #[test]
+    #[ignore = "run by a_long_online_session_does_not_keep_growing, in a process of its own"]
+    fn browsing_churn_child() {
+        fn rss_kb() -> usize {
+            std::fs::read_to_string("/proc/self/status")
+                .ok()
+                .and_then(|s| s.lines().find(|l| l.starts_with("VmRSS"))?.split_whitespace().nth(1)?.parse().ok())
+                .unwrap_or(0)
+        }
+        // On the Kindle build, what the allocator holds from the system (C's allocations
+        // included): the armv7 tests run under qemu-arm, which itself keeps about 28 KB for every
+        // thread ever started, so the process's resident size grows there with the covers'
+        // download threads whatever the program does.
+        #[cfg(target_env = "musl")]
+        fn used_kb() -> usize {
+            unsafe extern "C" {
+                fn mi_process_info(
+                    elapsed: *mut usize,
+                    user: *mut usize,
+                    system: *mut usize,
+                    rss: *mut usize,
+                    peak_rss: *mut usize,
+                    commit: *mut usize,
+                    peak_commit: *mut usize,
+                    faults: *mut usize,
+                );
+            }
+            let mut v = [0usize; 8];
+            let [a, b, c, d, e, f, g, h] = v.each_mut();
+            // SAFETY: eight valid places for it to write to.
+            unsafe { mi_process_info(a, b, c, d, e, f, g, h) };
+            v[5] >> 10
+        }
+        #[cfg(not(target_env = "musl"))]
+        fn used_kb() -> usize {
+            rss_kb()
+        }
+        if Fonts::for_test().is_none() {
+            outln!("memory grew KB 0");
+            return;
+        }
+        let rounds: usize = std::env::var("KPW6_CHURN_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(40);
+        let f = pica_cli::tests::fake();
+        let dir = pica_cli::tests::dl_dir(&f, "pica-churn");
+        let mut a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
+        a.open_list("随机本子", Source::Random).unwrap();
+        let round = |a: &mut App, k: usize| {
+            for _ in 0..20usize.div_ceil(a.rows_per_screen()) {
+                a.render();
+                let until = Instant::now() + Duration::from_secs(10);
+                while a.covers.busy() && Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(5));
+                    a.update_covers().unwrap();
+                }
+                a.update_covers().unwrap();
+                a.act(Act::Next).unwrap();
+            }
+            a.act(Act::Sort).unwrap();
+            let id = if k % 2 == 0 { "8".repeat(24) } else { "9".repeat(24) };
+            a.open_comic(&id).unwrap();
+            a.render();
+            a.act(Act::Back).unwrap();
+            let d = Download::start(&dir, "bbbbbbbbbbbbbbbbbbbbbbbb", vec![1, 2]).unwrap();
+            pica_cli::tests::finish(&d, 20);
+            let _ = std::fs::remove_dir_all(dir.join("bbbbbbbbbbbbbbbbbbbbbbbb"));
+        };
+        let low = |a: &mut App, from: usize, n: usize| {
+            let mut low = usize::MAX;
+            for k in from..from + n {
+                round(a, k);
+                if k + n / 4 >= from + n {
+                    low = low.min(used_kb());
+                }
+                if std::env::var_os("KPW6_CHURN_TRACE").is_some() {
+                    outln!("round {k} used {} rss {}", used_kb(), rss_kb());
+                }
+            }
+            low
+        };
+        let before = low(&mut a, 0, rounds);
+        let after = low(&mut a, rounds, rounds * 2);
+        outln!("memory from KB {before}");
+        outln!("memory grew KB {}", after.saturating_sub(before));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

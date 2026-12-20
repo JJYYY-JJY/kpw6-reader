@@ -2304,10 +2304,6 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// While the reader waits for a touch it makes the pages around the one shown: two ahead the
-    /// way it is going and one behind. So a tap either way finds its page made, with no need to
-    /// start on touch-down (which could not tell the way anyway), and turning round costs nothing.
-    /// Pages outside that window are let go.
     /// The reader's way of using memory, alone: worker threads that use mid-size scratch
     /// buffers and hand back a big result with small things that live on, freed later on the
     /// reader's thread, a few kept at a time. Memory must level off. With musl's own allocator
@@ -2316,8 +2312,15 @@ mod tests {
     /// (`memory_churn_child`), since other tests share this one.
     #[test]
     fn memory_levels_off_under_the_readers_way_of_using_it() {
+        let (grew, text) = memory_grew_in_child("tests::memory_churn_child");
+        assert!(grew < 8 << 10, "memory grew by {grew} KB over 2000 rounds\n{text}");
+    }
+
+    /// Runs ignored test `name` alone in a process of its own and reads what it printed as
+    /// "memory grew KB N": N, and all it printed.
+    pub(crate) fn memory_grew_in_child(name: &str) -> (usize, String) {
         let exe = std::env::current_exe().unwrap();
-        let args = ["--exact", "tests::memory_churn_child", "--ignored", "--nocapture", "--test-threads=1"];
+        let args = ["--exact", name, "--ignored", "--nocapture", "--test-threads=1"];
         let out = match std::process::Command::new(&exe).args(args).output() {
             Ok(o) => o,
             // An armv7 test binary run under qemu-arm with no binfmt handler: its child is
@@ -2327,15 +2330,15 @@ mod tests {
             }
             Err(e) => panic!("{}: {e}", exe.display()),
         };
-        let text = String::from_utf8_lossy(&out.stdout);
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
         let grew: usize = text
             .lines()
             .find_map(|l| l.strip_prefix("memory grew KB "))
-            .unwrap_or_else(|| panic!("no reading from the child: {text}{}", String::from_utf8_lossy(&out.stderr)))
+            .unwrap_or_else(|| panic!("no reading from {name}: {text}{}", String::from_utf8_lossy(&out.stderr)))
             .trim()
             .parse()
             .unwrap();
-        assert!(grew < 8 << 10, "memory grew by {grew} KB over 2000 rounds\n{text}");
+        (grew, text)
     }
 
     /// On the Kindle build C's malloc (libjpeg-turbo, libwebp, FBInk) goes to mimalloc too, not
@@ -2422,6 +2425,10 @@ mod tests {
         outln!("memory grew KB {}", after.saturating_sub(before));
     }
 
+    /// While the reader waits for a touch it makes the pages around the one shown: two ahead the
+    /// way it is going and one behind. So a tap either way finds its page made, with no need to
+    /// start on touch-down (which could not tell the way anyway), and turning round costs nothing.
+    /// Pages outside that window are let go.
     #[test]
     fn the_pages_either_side_are_made_before_the_next_tap() {
         let dir = std::env::temp_dir().join(format!("kpw6-ahead-{}", std::process::id()));
