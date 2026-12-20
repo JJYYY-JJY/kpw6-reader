@@ -766,6 +766,7 @@ pub(crate) fn background_then(
             (remotes.clone(), next.clone(), stop.clone(), left.clone(), then.clone());
         let _ = std::thread::Builder::new().name("pica-dl".into()).spawn(move || {
             loop {
+                book::give_way(&stop);
                 let k = next.fetch_add(1, Ordering::Relaxed);
                 if k >= remotes.len() || stop.load(Ordering::Relaxed) {
                     break;
@@ -807,6 +808,7 @@ pub(crate) fn prefetch_chapter(
     let mut got = 0;
     let pages = remote_pages(dir, id, order, &list, fetch);
     for p in pages.iter().take(n) {
+        book::give_way(stop);
         if stop.load(Ordering::Relaxed) {
             return None;
         }
@@ -1424,6 +1426,7 @@ impl Download {
                     std::thread::scope(|s| {
                         for _ in 0..2 {
                             s.spawn(|| loop {
+                                book::give_way(&sp);
                                 if sp.load(Ordering::Relaxed) {
                                     return;
                                 }
@@ -2031,6 +2034,23 @@ pub(crate) mod tests {
         hits.sort();
         assert_eq!(hits, ["c2p0.jpg", "c2p1.jpg", "c2p2.jpg"], "every page downloaded exactly once");
         assert!(dir.join("cache").join(id).join("2").join("0003.jpg").is_file());
+
+        // While the reader waits for a page it has to download, background downloads start no
+        // new page (on a slow network the page waited for gets the bandwidth); then they go on.
+        let (title3, list3) = chapter(Some(&c), &dir, id, 3).unwrap();
+        let _ = title3;
+        let fetch3: Arc<dyn Fetch> = Arc::new(Images(Client::new(net_for(&f), None).unwrap()));
+        let pages3 = remote_pages(&dir, id, 3, &list3, fetch3);
+        let names3: Vec<String> = list3.iter().map(|(_, u)| u.rsplit('/').next().unwrap().to_string()).collect();
+        let hit3 = |f: &Fake| f.image_hits.lock().unwrap().iter().filter(|h| names3.contains(h)).count();
+        let waiting = book::reader_waits();
+        let (tx3, rx3) = std::sync::mpsc::channel();
+        background_then(&pages3, 0, 2, move |_| tx3.send(()).unwrap());
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        assert_eq!(hit3(&f), 0, "downloaded while the reader waited");
+        drop(waiting);
+        rx3.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        assert_eq!(hit3(&f), names3.len());
 
         // Once a chapter is in, `then` runs (once); the next chapter's first pages come ahead,
         // and nothing comes when stopped.

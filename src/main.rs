@@ -1389,6 +1389,8 @@ impl<'a> Reader<'a> {
             return Err(format!("没有第 {} 页（共 {} 页）", i + 1, self.o.pages.len()));
         }
         self.reap(i);
+        // A page to download first: background downloads give way until it is in.
+        let _waiting = self.needs_download(i).then(book::reader_waits);
         let make = |r: &Self| {
             let plan = r.cache.get(&i).and_then(|m| m.plan.clone());
             prepare_chunk(&r.o.pages[i], r.w, r.h, r.o, &mut Timings::default(), k, plan.as_ref()).map(Made::pack)
@@ -2472,6 +2474,48 @@ mod tests {
     /// looks whole) shows gray from there on. It is downloaded again once, kept or just
     /// downloaded; with no network it is shown as it is, and if the server's own copy is like
     /// that it is shown without being downloaded again on every view.
+    /// The reader turning to a page it has to download holds background downloads back while it
+    /// does (they start no new page; see book::give_way), and lets them go once it is in. A page
+    /// already downloaded needs no such wait.
+    #[test]
+    fn a_page_downloaded_to_be_shown_holds_background_downloads_back() {
+        use std::sync::{Arc, Mutex};
+        struct Net(Mutex<Vec<usize>>);
+        impl book::Fetch for Net {
+            fn fetch(&self, _: &str) -> Result<Vec<u8>, String> {
+                self.0.lock().unwrap().push(book::readers_waiting());
+                Ok(include_bytes!("../testdata/jpeg/huff.jpg").to_vec())
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("kpw6-give-way-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("p.jpg");
+        std::fs::write(&f, include_bytes!("../testdata/jpeg/huff.jpg")).unwrap();
+        let mut o = parse(&[f.to_str().unwrap().to_string()]).unwrap();
+        let net = Arc::new(Net(Mutex::new(Vec::new())));
+        o.pages = (0..2)
+            .map(|i| {
+                book::Page::Remote(Arc::new(book::Remote {
+                    name: format!("c/1/{i}.jpg"),
+                    url: format!("http://x/{i}.jpg"),
+                    cache: dir.join(format!("{i}.jpg")),
+                    fetch: net.clone(),
+                }))
+            })
+            .collect();
+        let mut r = Reader::new(&o, 1272, 1696);
+        assert!(r.needs_download(0));
+        assert_eq!(r.get(0, 0).unwrap(), "cold");
+        let seen = net.0.lock().unwrap().clone();
+        assert!(seen.len() == 1 && seen[0] >= 1, "downloaded with no hold on background downloads: {seen:?}");
+        // Downloaded already (on disk, not yet made): nothing to wait for.
+        let Some(book::Page::Remote(p1)) = o.pages.get(1) else { unreachable!() };
+        p1.ensure_cached().unwrap();
+        assert!(!r.needs_download(1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_kept_page_missing_a_piece_is_downloaded_again_once() {
         use std::sync::atomic::{AtomicUsize, Ordering};
