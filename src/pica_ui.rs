@@ -675,6 +675,27 @@ impl Drop for DecodeTurn {
     }
 }
 
+/// A local book's cover as kept on disk: "KPW6COV1", its width and height (u32 LE), then its
+/// pixels deflated.
+fn kept_cover_bytes(g: &Gray) -> Vec<u8> {
+    let mut out = b"KPW6COV1".to_vec();
+    out.extend_from_slice(&(g.w as u32).to_le_bytes());
+    out.extend_from_slice(&(g.h as u32).to_le_bytes());
+    out.extend_from_slice(&miniz_oxide::deflate::compress_to_vec(&g.px, 1));
+    out
+}
+
+/// A cover kept by `kept_cover_bytes`; None when there is none, or it is damaged.
+fn read_kept_cover(path: &Path) -> Option<Gray> {
+    let b = std::fs::read(path).ok()?;
+    let rest = b.strip_prefix(b"KPW6COV1")?;
+    let (w, h) =
+        (u32::from_le_bytes(rest.get(..4)?.try_into().ok()?), u32::from_le_bytes(rest.get(4..8)?.try_into().ok()?));
+    let n = (w as usize).checked_mul(h as usize).filter(|&n| n > 0 && n <= 4 << 20)?;
+    let px = miniz_oxide::inflate::decompress_to_vec_with_limit(rest.get(8..)?, n).ok().filter(|px| px.len() == n)?;
+    Some(Gray { w: w as usize, h: h as usize, px })
+}
+
 struct Covers {
     dir: PathBuf,
     fetch: Arc<dyn Fetch>,
@@ -695,6 +716,8 @@ struct Covers {
     stale: HashSet<String>,
     tx: mpsc::Sender<(String, Option<Gray>)>,
     rx: mpsc::Receiver<(String, Option<Gray>)>,
+    /// Local covers made from the book's own first page (not from the copy kept on disk).
+    local_decodes: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Covers {
@@ -724,6 +747,7 @@ impl Covers {
             stale: HashSet::new(),
             tx,
             rx,
+            local_decodes: Arc::default(),
         }
     }
 
@@ -773,6 +797,7 @@ impl Covers {
             let local = url.strip_prefix("local:").map(|p| p.to_string());
             let r = Remote { name: format!("cover {id}"), url, cache: self.dir.join(&id), fetch: self.fetch.clone() };
             let tx = self.tx.clone();
+            let (covers_dir, local_decodes) = (self.dir.clone(), self.local_decodes.clone());
             std::thread::spawn(move || {
                 // The cover at its size here, and whether its data ended early (gray from there).
                 let decode_noting = |b: Vec<u8>| {
@@ -795,9 +820,21 @@ impl Covers {
                 };
                 let decode = |b: Vec<u8>| decode_noting(b).map(|(g, _)| g);
                 let g = match &local {
-                    Some(p) => book::open(std::slice::from_ref(p))
-                        .and_then(|pages| pages.first().ok_or("没有图片".to_string())?.read())
-                        .and_then(decode),
+                    // Kept on disk, small, under what the book is made of: found again after a
+                    // new start or the book moved or renamed; a new version is a new book.
+                    Some(p) => book::open(std::slice::from_ref(p)).and_then(|pages| {
+                        let first = pages.first().ok_or("没有图片".to_string())?;
+                        let kept = covers_dir.join(format!("local-{}", book::identity(&pages)));
+                        if let Some(g) = read_kept_cover(&kept) {
+                            return Ok(g);
+                        }
+                        let g = decode(first.read()?)?;
+                        local_decodes.fetch_add(1, Ordering::Relaxed);
+                        if let Err(e) = crate::atomic::write(&kept, &kept_cover_bytes(&g)) {
+                            elog!("{}: {e}", kept.display());
+                        }
+                        Ok(g)
+                    }),
                     None => (|| {
                         let got = r.ensure_cached()?;
                         let downloaded = got.is_some();
@@ -6052,6 +6089,76 @@ mod tests {
         // A new version over it: the new first page, not the one kept in memory.
         std::fs::write(&book, crate::book::tests::zip(&[("1.png", &png(16), false)])).unwrap();
         assert_eq!(load(&mut c), Some(16));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A local book's cover is kept on disk, made small: the shelf opened again (after a new
+    /// start too) shows it without decoding the book's first page again. It goes with the book
+    /// when the book is moved or renamed, and a new version copied over gets its own.
+    #[test]
+    fn a_local_cover_is_kept_on_disk_and_follows_the_book() {
+        struct NoNet;
+        impl Fetch for NoNet {
+            fn fetch(&self, _: &str) -> Result<Vec<u8>, String> {
+                Err("no network".into())
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("kpw6-cover-kept-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Series")).unwrap();
+        let png = |w: usize, shade: u8| {
+            let f = dir.join("p.png");
+            ui::write_png(&Gray { w, h: w, px: vec![shade; w * w] }, f.to_str().unwrap()).unwrap();
+            std::fs::read(f).unwrap()
+        };
+        let book = |w: usize, shade: u8| {
+            crate::book::tests::zip(&[("1.png", &png(w, shade), false), ("2.png", &png(4, 9), false)])
+        };
+        let covers = dir.join("covers");
+        let load = |c: &mut Covers, path: &Path| {
+            let (id, url) = (format!("local:{}", path.display()), format!("local:{}", path.display()));
+            c.fresh(&id, &url);
+            c.want(&id, &url);
+            for _ in 0..500 {
+                c.poll();
+                if !c.busy() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            c.mem.get(&id).map(|g| (g.w, g.px[0]))
+        };
+        let kept = || {
+            std::fs::read_dir(&covers)
+                .map_or(0, |rd| rd.flatten().filter(|e| !e.file_name().to_string_lossy().starts_with('.')).count())
+        };
+        let a = dir.join("a.cbz");
+        std::fs::write(&a, book(8, 255)).unwrap();
+        let mut c = Covers::new(covers.clone(), Arc::new(NoNet));
+        assert_eq!(load(&mut c, &a), Some((8, 255)));
+        assert_eq!(c.local_decodes.load(Ordering::SeqCst), 1);
+        assert_eq!(kept(), 1, "not kept on disk");
+        // A new start: from the copy on disk.
+        let mut c = Covers::new(covers.clone(), Arc::new(NoNet));
+        assert_eq!(load(&mut c, &a), Some((8, 255)));
+        assert_eq!(c.local_decodes.load(Ordering::SeqCst), 0, "the first page decoded again");
+        // Moved into a folder and renamed: still the copy on disk, no second one.
+        let b = dir.join("Series").join("第1卷.cbz");
+        std::fs::rename(&a, &b).unwrap();
+        let mut c = Covers::new(covers.clone(), Arc::new(NoNet));
+        assert_eq!(load(&mut c, &b), Some((8, 255)));
+        assert_eq!((c.local_decodes.load(Ordering::SeqCst), kept()), (0, 1));
+        // A new version over it: its own cover, not the one kept.
+        std::fs::write(&b, book(16, 0)).unwrap();
+        assert_eq!(load(&mut c, &b), Some((16, 0)));
+        assert_eq!(c.local_decodes.load(Ordering::SeqCst), 1);
+        // A kept copy damaged on disk: made again from the book.
+        for e in std::fs::read_dir(&covers).unwrap().flatten() {
+            std::fs::write(e.path(), b"KPW6COV1 damaged").unwrap();
+        }
+        let mut c = Covers::new(covers.clone(), Arc::new(NoNet));
+        assert_eq!(load(&mut c, &b), Some((16, 0)));
+        assert_eq!(c.local_decodes.load(Ordering::SeqCst), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
