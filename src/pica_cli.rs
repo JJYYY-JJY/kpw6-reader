@@ -1801,6 +1801,8 @@ pub(crate) mod tests {
                             (200, "image/jpeg", tests::short_jpeg())
                         } else if img.starts_with("shortfirst") {
                             (200, "image/jpeg", include_bytes!("../testdata/jpeg/huff.jpg").to_vec())
+                        } else if img.starts_with("cover-") {
+                            (200, "image/png", tests::cover_png())
                         } else {
                             (200, "image/jpeg", format!("IMG:{img}").into_bytes())
                         }
@@ -1960,8 +1962,13 @@ pub(crate) mod tests {
                             )
                         } else if path == "comics/random" {
                             let k = batches.fetch_add(1, Ordering::SeqCst);
+                            // Each with a cover of its own (a picture the size of a real one).
                             let docs: Vec<serde_json::Value> = (0..20usize)
-                                .map(|i| serde_json::json!({ "_id": format!("7{k:03x}{i:020x}"), "title": format!("随机 {k}-{i}"), "epsCount": 1 }))
+                                .map(|i| {
+                                    let id = format!("7{k:03x}{i:020x}");
+                                    let thumb = serde_json::json!({ "fileServer": server, "path": format!("cover-{id}.png") });
+                                    serde_json::json!({ "_id": id, "title": format!("随机 {k}-{i}"), "epsCount": 1, "thumb": thumb })
+                                })
                                 .collect();
                             j(serde_json::json!({ "code": 200, "message": "success", "data": { "comics": docs } }))
                         } else if let Some(q) = path.strip_prefix("comics/advanced-search?page=") {
@@ -2352,7 +2359,6 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A logged-in cache dir for comic bbbb… against the fake server.
     /// testdata/jpeg/huff.jpg cut off at four fifths, its end marker put back: whole by its
     /// ends, but its data ends early.
     pub(crate) fn short_jpeg() -> Vec<u8> {
@@ -2360,6 +2366,23 @@ pub(crate) mod tests {
         let mut b = good[..good.len() * 4 / 5].to_vec();
         b.extend_from_slice(&[0xFF, 0xD9]);
         b
+    }
+
+    /// A cover as the server sends one: 600x800, bigger than a cover is shown, with detail in it
+    /// (made once).
+    pub(crate) fn cover_png() -> Vec<u8> {
+        static PNG: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+        PNG.get_or_init(|| {
+            let (w, h) = (600u32, 800u32);
+            let px: Vec<u8> = (0..w * h).map(|i| ((i % w) ^ (i / w)).wrapping_mul(37) as u8).collect();
+            let mut out = Vec::new();
+            let mut e = png::Encoder::new(&mut out, w, h);
+            e.set_color(png::ColorType::Grayscale);
+            e.set_depth(png::BitDepth::Eight);
+            e.write_header().and_then(|mut wr| wr.write_image_data(&px)).unwrap();
+            out
+        })
+        .clone()
     }
 
     /// Pages downloaded to keep (下载 in the app, `pica get`) whose JPEG data ends early are
@@ -2405,6 +2428,7 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A logged-in cache dir against the fake server.
     pub(crate) fn dl_dir(f: &Fake, name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("kpw6-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
