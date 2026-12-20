@@ -22,6 +22,9 @@ pub struct Progress {
     path: PathBuf,
     key: String,
     keep: usize,
+    /// What the book is made of (`book::identity`): its place is found by it when the book was
+    /// moved or renamed. Empty: by its path only.
+    id: String,
 }
 
 /// A saved position: (file index, page within the file, file's page name).
@@ -29,7 +32,13 @@ pub type Saved = (usize, usize, String);
 
 impl Progress {
     pub fn new(path: &Path, args: &[String]) -> Self {
-        Progress { path: path.to_path_buf(), key: key(args), keep: MAX_BOOKS }
+        Progress { path: path.to_path_buf(), key: key(args), keep: MAX_BOOKS, id: String::new() }
+    }
+
+    /// Know the book by what it is made of too (`book::identity`), so a place saved under another
+    /// path, gone since (the book was moved or renamed), is its place.
+    pub fn with_id(self, id: String) -> Self {
+        Progress { id: clean(&id), ..self }
     }
 
     /// Remember `n` of each kind in this file instead of `MAX_BOOKS`.
@@ -42,13 +51,25 @@ impl Progress {
     }
 
     pub fn load(&self) -> Option<Saved> {
-        self.lines().iter().find_map(|l| parse(l).filter(|(k, _)| *k == self.key).map(|(_, s)| s))
+        let lines = self.lines();
+        lines
+            .iter()
+            .find_map(|l| parse(l).filter(|(k, _)| *k == self.key).map(|(_, s)| s))
+            .or_else(|| moved(lines.iter().map(String::as_str), &self.id).map(|(_, s)| s))
     }
 
     pub fn save(&self, file: usize, page: usize, name: &str) -> Result<(), String> {
-        let mine = format!("{}\t{file}\t{page}\t{}", self.key, clean(name));
-        let others =
-            self.lines().into_iter().filter(|l| l.split('\t').next() != Some(&self.key) && l.split('\t').count() == 4);
+        let mut mine = format!("{}\t{file}\t{page}\t{}", self.key, clean(name));
+        if !self.id.is_empty() {
+            mine += &format!("\t{}", self.id);
+        }
+        // The place it had under a path gone since (moved or renamed) is this one now.
+        let lines = self.lines();
+        let was = moved(lines.iter().map(String::as_str), &self.id).map(|(k, _)| k.to_owned());
+        let others = lines.into_iter().filter(|l| {
+            let k = l.split('\t').next();
+            k != Some(&self.key) && k != was.as_deref() && matches!(l.split('\t').count(), 4 | 5)
+        });
         let mut kept = [0usize; 2];
         let body: Vec<String> = std::iter::once(mine)
             .chain(others)
@@ -73,6 +94,22 @@ fn key(args: &[String]) -> String {
     clean(&key)
 }
 
+/// The one place among `lines` saved for a book made as `id` under a path that is no longer
+/// there: (that path, the place). None for no id, none such, or more than one (two books alike
+/// moved at once: neither is guessed).
+fn moved<'a>(lines: impl Iterator<Item = &'a str>, id: &str) -> Option<(&'a str, Saved)> {
+    if id.is_empty() {
+        return None;
+    }
+    let mut found = lines
+        .filter(|l| l.split('\t').nth(4) == Some(id))
+        .filter_map(parse)
+        .filter(|(k, _)| !k.contains('|') && !online(k) && !Path::new(k).exists());
+    let first = found.next()?;
+    // (A book's own older lines under the same path are the same one.)
+    found.all(|(k, _)| k == first.0).then_some(first)
+}
+
 /// One line of the file: (key, saved position).
 fn parse(l: &str) -> Option<(&str, Saved)> {
     let mut f = l.split('\t');
@@ -82,23 +119,42 @@ fn parse(l: &str) -> Option<(&str, Saved)> {
 
 /// Every saved position, read from the file once: for a list of books (a shelf of hundreds
 /// would otherwise read the file once per book).
-pub struct Table(HashMap<String, Saved>);
+pub struct Table {
+    by_key: HashMap<String, Saved>,
+    /// The file's lines that carry a book's identity, for books moved or renamed since.
+    with_id: Vec<String>,
+}
 
 impl Table {
     pub fn read(path: &Path) -> Self {
-        let mut m = HashMap::new();
+        let mut by_key = HashMap::new();
+        let mut with_id = Vec::new();
         for l in crate::atomic::read_text(path).unwrap_or_default().lines() {
             if let Some((k, s)) = parse(l) {
                 // The file keeps the most recent first, and that is the one `load` finds.
-                m.entry(k.to_owned()).or_insert(s);
+                by_key.entry(k.to_owned()).or_insert(s);
+                if l.split('\t').nth(4).is_some() {
+                    with_id.push(l.to_owned());
+                }
             }
         }
-        Table(m)
+        Table { by_key, with_id }
     }
 
     /// What `Progress::new(path, args).load()` would give.
     pub fn get(&self, args: &[String]) -> Option<&Saved> {
-        self.0.get(&key(args))
+        self.by_key.get(&key(args))
+    }
+
+    /// Whether a place may have been saved for a book moved or renamed since: a line that
+    /// carries a book's identity under a path no longer there.
+    pub fn has_moved(&self) -> bool {
+        self.with_id.iter().filter_map(|l| parse(l)).any(|(k, _)| !k.contains('|') && !Path::new(k).exists())
+    }
+
+    /// What `Progress::new(path, args).with_id(id).load()` would give.
+    pub fn get_with_id(&self, args: &[String], id: &str) -> Option<Saved> {
+        self.get(args).cloned().or_else(|| moved(self.with_id.iter().map(String::as_str), &clean(id)).map(|(_, s)| s))
     }
 }
 
@@ -116,7 +172,21 @@ pub fn resolve(saved: &Saved, names: &[String]) -> Option<(usize, usize)> {
     if names.get(*file) == Some(name) {
         return Some((*file, *page));
     }
-    names.iter().position(|n| n == name).map(|i| (i, *page))
+    if let Some(i) = names.iter().position(|n| n == name) {
+        return Some((i, *page));
+    }
+    // A page in an archive is "archive:entry"; an archive renamed since keeps its entries. (Not
+    // while an archive of the saved name is still among the book's: its page is gone.)
+    let entry = |n: &str| n.split_once(':').map(|(_, e)| e.to_owned());
+    let want = entry(name)?;
+    let archive = &name[..name.len() - want.len()];
+    if names.iter().any(|n| n.starts_with(archive)) {
+        return None;
+    }
+    if names.get(*file).and_then(|n| entry(n)).as_ref() == Some(&want) {
+        return Some((*file, *page));
+    }
+    names.iter().position(|n| entry(n).as_ref() == Some(&want)).map(|i| (i, *page))
 }
 
 /// Tabs and newlines would break the line format.
@@ -193,6 +263,12 @@ mod tests {
         assert_eq!(resolve(&(1, 1, "p2".into()), &names), Some((1, 1)));
         assert_eq!(resolve(&(0, 0, "p3".into()), &names), Some((2, 0)));
         assert_eq!(resolve(&(9, 0, "gone".into()), &names), None);
+        // An archive renamed: its pages are found by their entries; not while an archive of the
+        // old name is still in the book (then the page itself is gone).
+        let renamed: Vec<String> = ["new.cbz:p1", "new.cbz:p2"].map(String::from).into();
+        assert_eq!(resolve(&(1, 2, "old.cbz:p2".into()), &renamed), Some((1, 2)));
+        let both: Vec<String> = ["old.cbz:p1", "new.cbz:p2"].map(String::from).into();
+        assert_eq!(resolve(&(1, 0, "old.cbz:p2".into()), &both), None);
     }
 
     /// A damaged byte in one line (flash or FAT error, a bad copy) costs that line only: saving
