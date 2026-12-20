@@ -476,6 +476,26 @@ impl<S: Bytes> Made<S> {
         self.screens.iter().map(Bytes::bytes).sum()
     }
 
+    /// Whether `merge` would keep the chunk holding screen `k` (a strip's chunks start at
+    /// multiples of STRIP_CHUNK), next to these, with the reader at screen `near`: asking for one
+    /// it would drop at once (the screens nearest the reader are kept) makes it again and again.
+    fn keeps_chunk(&self, k: usize, near: usize) -> bool {
+        let from = k / STRIP_CHUNK * STRIP_CHUNK;
+        let to = (from + STRIP_CHUNK).min(self.total);
+        let (mut first, mut end) = (self.first.min(from), (self.first + self.screens.len()).max(to));
+        let near = self.at(near);
+        // As `merge` trims.
+        while end - first > 2 * STRIP_CHUNK {
+            let n = (end - first - 2 * STRIP_CHUNK).min(STRIP_CHUNK);
+            if near.saturating_sub(first) >= (end - 1).saturating_sub(near) {
+                first += n;
+            } else {
+                end -= n;
+            }
+        }
+        first <= from && to <= end
+    }
+
     /// Take in `more`, another run of the same file's screens: joined with these where the two
     /// touch or overlap (else it replaces them), keeping at most two chunks' worth, the screens
     /// nearest screen `near`.
@@ -1373,14 +1393,20 @@ impl<'a> Reader<'a> {
             want[1] = None;
             want[2] = None;
         }
-        // A long strip made a chunk at a time: the next chunk the way the reader goes, first.
+        // A long strip made a chunk at a time: the next chunk the way the reader goes, first;
+        // once the reader is near enough for it to be kept with the screens around them.
         let mut asks: Vec<(usize, usize)> = Vec::new();
         if let Some(m) = self.cache.get(&cur) {
             let end = m.first + m.screens.len();
-            if fwd && end < m.total {
-                asks.push((cur, end));
+            let next = if fwd && end < m.total {
+                Some(end)
             } else if !fwd && m.first > 0 {
-                asks.push((cur, m.first - 1));
+                Some(m.first - 1)
+            } else {
+                None
+            };
+            if let Some(k) = next.filter(|&k| m.keeps_chunk(k, self.screen)) {
+                asks.push((cur, k));
             }
         }
         for p in want.into_iter().flatten() {
@@ -2497,6 +2523,62 @@ mod tests {
     /// way it is going and one behind. So a tap either way finds its page made, with no need to
     /// start on touch-down (which could not tell the way anyway), and turning round costs nothing.
     /// Pages outside that window are let go.
+    /// Left on a page, the reader goes quiet once the pages around it are made: tick says there
+    /// is nothing to wait for, again and again, so flip_loop sleeps until a tap. Checked on a
+    /// long strip (made a chunk at a time) at its start, in its middle and at its end either way,
+    /// and on the book's last page; a page next to it that cannot be made does not keep it busy
+    /// either.
+    #[test]
+    fn a_reader_left_on_a_page_goes_quiet() {
+        let dir = std::env::temp_dir().join(format!("kpw6-quiet-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let page = |name: &str, w: usize, h: usize| {
+            let p = dir.join(name);
+            let px = (0..w * h).map(|k| ((k * 7 + k / w) % 251) as u8).collect();
+            ui::write_png(&Gray { w, h, px }, p.to_str().unwrap()).unwrap();
+            p.to_string_lossy().into_owned()
+        };
+        let broken = dir.join("3.png");
+        std::fs::write(&broken, b"\x89PNG\r\n\x1a\n not a picture").unwrap();
+        let files = [
+            page("0.png", 300, 400),
+            page("1.png", 300, 6000),
+            page("2.png", 300, 400),
+            broken.to_string_lossy().into_owned(),
+        ];
+        let o = parse(&files).unwrap();
+        let mut r = Reader::new(&o, 1272, 1696);
+        let d = &mut NullScreen(Duration::ZERO);
+        let quiet = |r: &mut Reader, cur: usize, fwd: bool| {
+            let t0 = Instant::now();
+            while r.tick(cur, fwd) {
+                assert!(t0.elapsed() < Duration::from_secs(60), "still busy on file {cur}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            for _ in 0..30 {
+                assert!(!r.tick(cur, fwd) && r.jobs.is_empty(), "busy again on file {cur}");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        let mut at = r.show(d, (1, 0), true, false).unwrap();
+        quiet(&mut r, 1, true);
+        let screens = r.cache[&1].total;
+        assert!(screens > 4, "not a long strip: {screens} screens");
+        for k in [screens / 2, screens - 1] {
+            at = r.show(d, (1, k), true, false).unwrap();
+            quiet(&mut r, 1, true);
+        }
+        r.show(d, (1, at.1 - 1), false, false).unwrap();
+        quiet(&mut r, 1, false);
+        // The last page, the one before it not a picture.
+        r.show(d, (2, 0), true, false).unwrap();
+        quiet(&mut r, 2, true);
+        assert!(r.show(d, (3, 0), true, false).is_err());
+        quiet(&mut r, 2, true);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn the_pages_either_side_are_made_before_the_next_tap() {
         let dir = std::env::temp_dir().join(format!("kpw6-ahead-{}", std::process::id()));
