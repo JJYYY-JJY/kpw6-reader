@@ -479,8 +479,8 @@ struct ReaderDownloads {
     /// Those that ended meanwhile (App deals with them once the reader is closed).
     ended: RefCell<Vec<(String, pica_cli::DlStatus)>>,
     wifi: Wifi,
-    /// The queue waits for Wi-Fi (a download stopped for it).
-    wifi_wait: std::cell::Cell<bool>,
+    /// What the queue waits for (its download stopped for it), if anything.
+    held: std::cell::Cell<Option<Hold>>,
 }
 
 impl ReaderDownloads {
@@ -504,33 +504,57 @@ impl ReaderDownloads {
             let ended = dl.take();
             // Stopped for the login, for space or for Wi-Fi: the rest waits (kept in
             // downloads.tsv).
-            if st.logged_out || st.low_space || st.no_wifi {
+            if let Some(h) = Hold::of(&st) {
                 if let Some(d) = ended {
-                    requeue(&self.dir, &d, queue, waits_for(&st));
+                    requeue(&self.dir, &d, queue, h.what());
                 }
-                self.wifi_wait.set(st.no_wifi);
+                self.held.set(Some(h));
                 return false;
             }
         }
-        // Waiting for Wi-Fi: on again once it is back.
-        if self.wifi_wait.get() {
-            if !queue.is_empty() && (self.wifi.down)() {
-                return false;
-            }
-            self.wifi_wait.set(false);
+        // A queue waiting stays so on every tap: for a login or for space until the reader is
+        // left (neither comes while it is open), for Wi-Fi until it is back.
+        match self.held.get() {
+            Some(Hold::Wifi) if !(self.wifi.down)() => self.held.set(None),
+            Some(_) if !queue.is_empty() => return false,
+            _ => self.held.set(None),
         }
         start_next(&self.dir, dl, queue, &self.wifi)
     }
 }
 
-/// What a download that stopped (`st`) waits for, as the log says it.
-fn waits_for(st: &DlStatus) -> &'static str {
-    if st.logged_out {
-        "a login"
-    } else if st.low_space {
-        "free space"
-    } else {
-        "Wi-Fi"
+/// What a queue whose download stopped waits for before it goes on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Hold {
+    /// A new login (the server turned the login down).
+    Login,
+    /// Space freed (a delete in 已下载, or the next start).
+    Space,
+    /// Wi-Fi back.
+    Wifi,
+}
+
+impl Hold {
+    /// What a download that ended with `st` leaves its queue waiting for.
+    fn of(st: &DlStatus) -> Option<Hold> {
+        if st.logged_out {
+            Some(Hold::Login)
+        } else if st.low_space {
+            Some(Hold::Space)
+        } else if st.no_wifi {
+            Some(Hold::Wifi)
+        } else {
+            None
+        }
+    }
+
+    /// As the log says it.
+    fn what(self) -> &'static str {
+        match self {
+            Hold::Login => "a login",
+            Hold::Space => "free space",
+            Hold::Wifi => "Wi-Fi",
+        }
     }
 }
 
@@ -906,8 +930,9 @@ struct App {
     dl_queue: VecDeque<QueuedDownload>,
     /// How downloads see the Kindle's Wi-Fi (tests use their own).
     wifi: Wifi,
-    /// The queue waits for Wi-Fi (a download stopped for it): started again once it is back.
-    wifi_wait: bool,
+    /// What the queue waits for (its download stopped for it), if anything: on Wi-Fi back it
+    /// starts again by itself; a new login, a delete or a download asked for starts it.
+    held: Option<Hold>,
     /// Downloads of comics deleted while they were still writing (pages in flight past
     /// DELETE_WAIT): their folders go again once they end, so nothing they wrote late brings
     /// the comic back to 已下载.
@@ -998,7 +1023,7 @@ impl App {
             dl: None,
             dl_queue: VecDeque::new(),
             wifi: Wifi::default(),
-            wifi_wait: false,
+            held: None,
             deleting: Vec::new(),
             stopping: Vec::new(),
             dl_seen: None,
@@ -3794,7 +3819,7 @@ impl App {
 
     /// Start the first queued download that starts (none while one runs).
     fn start_queued(&mut self) {
-        self.wifi_wait = false;
+        self.held = None;
         if start_next(&self.dir, &mut self.dl, &mut self.dl_queue, &self.wifi) {
             (self.dl_seen, self.dl_at) = (None, Instant::now());
         }
@@ -3808,14 +3833,14 @@ impl App {
             cell: RefCell::new((self.dl.take(), std::mem::take(&mut self.dl_queue))),
             ended: RefCell::new(Vec::new()),
             wifi: self.wifi.clone(),
-            wifi_wait: std::cell::Cell::new(self.wifi_wait),
+            held: std::cell::Cell::new(self.held),
         }
     }
 
     /// The downloads back from the reader. One that ran out of space meanwhile says so (as
     /// update_download would have), on top of the screen the reader returns to.
     fn put_downloads(&mut self, r: ReaderDownloads) {
-        self.wifi_wait = r.wifi_wait.get();
+        self.held = r.held.get();
         let (dl, q) = r.cell.into_inner();
         (self.dl, self.dl_queue) = (dl, q);
         (self.dl_seen, self.dl_at) = (None, Instant::now());
@@ -3833,7 +3858,7 @@ impl App {
     /// seconds, the whole screen (chapter marks) when it ends. Downloads waiting for Wi-Fi go on
     /// once it is back.
     fn update_download(&mut self) -> Result<(), String> {
-        if self.dl.is_none() && self.wifi_wait && !self.dl_queue.is_empty() && !(self.wifi.down)() {
+        if self.dl.is_none() && self.held == Some(Hold::Wifi) && !self.dl_queue.is_empty() && !(self.wifi.down)() {
             outln!("Wi-Fi back: downloads go on");
             self.start_queued();
         }
@@ -3857,19 +3882,20 @@ impl App {
             if let Some(d) = self.dl.take() {
                 requeue(&self.dir, &d, &mut self.dl_queue, "a login");
             }
+            self.held = Some(Hold::Login);
             self.say_logged_out();
             self.render();
             return self.present(false);
         }
         if st.finished {
-            if st.low_space || st.no_wifi {
+            if let Some(h) = Hold::of(&st) {
                 // The ones waiting would stop at once too (or wait out the same Wi-Fi): they wait
                 // (with what this one did not get) for space freed or for Wi-Fi, kept in
                 // downloads.tsv.
                 if let Some(d) = self.dl.take() {
-                    requeue(&self.dir, &d, &mut self.dl_queue, waits_for(&st));
+                    requeue(&self.dir, &d, &mut self.dl_queue, h.what());
                 }
-                self.wifi_wait = st.no_wifi;
+                self.held = Some(h);
             } else {
                 self.dl = None;
                 self.start_queued();
@@ -4220,7 +4246,7 @@ impl App {
                 Duration::from_millis(100)
             } else if self.dl.is_some() || !self.deleting.is_empty() {
                 Duration::from_secs(1)
-            } else if self.wifi_wait {
+            } else if self.held == Some(Hold::Wifi) {
                 // Downloads waiting for Wi-Fi: looked at now and then (the idle timeout still
                 // counts; they go on at the next start).
                 Duration::from_secs(5).min(idle.saturating_sub(quiet))
@@ -4946,6 +4972,11 @@ mod tests {
         let q: Vec<_> = a.dl_queue.iter().cloned().collect();
         assert_eq!(q, [(first.to_string(), vec![1, 2, 3]), (next.to_string(), vec![1])]);
         assert!(matches!(a.stack.last(), Some(View::Message(m)) if m.ends_with(LOGIN_HINT)));
+        // Nor in the reader, on its taps (each would ask the server with the expired login).
+        let r = a.take_downloads();
+        assert!(!r.busy() && !r.busy(), "started in the reader with the login expired");
+        a.put_downloads(r);
+        assert!(a.dl.is_none());
         a.save_downloads();
         assert_eq!(std::fs::read_to_string(dir.join("downloads.tsv")).unwrap(), format!("{first}\t1,2,3\n{next}\t1\n"));
         let _ = std::fs::remove_dir_all(&dir);
@@ -5086,6 +5117,11 @@ mod tests {
         a.update_download().unwrap();
         assert!(a.dl.is_none(), "nothing starts while space is low");
         assert_eq!(a.dl_queue.iter().cloned().collect::<Vec<_>>(), want);
+        // Nor when the reader opens and its taps ask how the downloads are going.
+        let r = a.take_downloads();
+        assert!(!r.busy() && !r.busy(), "started in the reader while space is low");
+        a.put_downloads(r);
+        assert!(a.dl.is_none());
         assert!(matches!(a.stack.last(), Some(View::Message(m)) if m.contains("接着下")));
         a.save_downloads();
         assert_eq!(std::fs::read_to_string(dir.join("downloads.tsv")).unwrap(), format!("{first}\t1,2,3\n{next}\t1\n"));
@@ -5095,7 +5131,7 @@ mod tests {
         b.dl_queue.push_back((next.into(), vec![1]));
         b.dl_queue.push_back((first.into(), vec![3]));
         let r = b.take_downloads();
-        assert!(!r.busy(), "nothing starts while space is low");
+        assert!(!r.busy() && !r.busy(), "nothing starts while space is low");
         b.put_downloads(r);
         assert!(b.dl.is_none());
         assert_eq!(b.dl_queue.iter().cloned().collect::<Vec<_>>(), want);
@@ -7169,29 +7205,12 @@ mod tests {
                 .and_then(|s| s.lines().find(|l| l.starts_with("VmRSS"))?.split_whitespace().nth(1)?.parse().ok())
                 .unwrap_or(0)
         }
-        // On the Kindle build, what the allocator holds from the system (C's allocations
-        // included): the armv7 tests run under qemu-arm, which itself keeps about 28 KB for every
-        // thread ever started, so the process's resident size grows there with the covers'
-        // download threads whatever the program does.
+        // On the Kindle build, what Rust holds in the allocator (see crate::tests::Counting):
+        // the armv7 tests run under qemu-arm, where the resident size grows with every thread
+        // started (covers are downloaded on threads of their own) whatever the program does.
         #[cfg(target_env = "musl")]
         fn used_kb() -> usize {
-            unsafe extern "C" {
-                fn mi_process_info(
-                    elapsed: *mut usize,
-                    user: *mut usize,
-                    system: *mut usize,
-                    rss: *mut usize,
-                    peak_rss: *mut usize,
-                    commit: *mut usize,
-                    peak_commit: *mut usize,
-                    faults: *mut usize,
-                );
-            }
-            let mut v = [0usize; 8];
-            let [a, b, c, d, e, f, g, h] = v.each_mut();
-            // SAFETY: eight valid places for it to write to.
-            unsafe { mi_process_info(a, b, c, d, e, f, g, h) };
-            v[5] >> 10
+            crate::tests::LIVE.load(std::sync::atomic::Ordering::Relaxed) >> 10
         }
         #[cfg(not(target_env = "musl"))]
         fn used_kb() -> usize {
