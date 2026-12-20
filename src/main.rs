@@ -2353,12 +2353,14 @@ mod tests {
     /// buffers and hand back a big result with small things that live on, freed later on the
     /// reader's thread, a few kept at a time. Memory must level off. With musl's own allocator
     /// it grew without end (the Kindle build reached 160 MB over 3000 page turns and kept
-    /// climbing); with mimalloc, as with glibc, it levels off. Measured in a process of its own
-    /// (`memory_churn_child`), since other tests share this one.
+    /// climbing); with mimalloc, as with glibc, it levels off: past 3000 rounds, 1000 more add
+    /// less than 6 MB (under 1.2 MB in 24 runs on a machine busy with eleven others; a leak of 7
+    /// KB a round fails it). Measured in a process of its own (`memory_churn_child`), since other
+    /// tests share this one.
     #[test]
     fn memory_levels_off_under_the_readers_way_of_using_it() {
         let (grew, text) = memory_grew_in_child("tests::memory_churn_child");
-        assert!(grew < 8 << 10, "memory grew by {grew} KB over 2000 rounds\n{text}");
+        assert!(grew < 6 << 10, "memory grew by {grew} KB over 1000 rounds after 3000\n{text}");
     }
 
     /// Bytes Rust holds in the allocator now (counted on the Kindle build only).
@@ -2492,9 +2494,10 @@ mod tests {
             .collect();
         let mut cache = std::collections::VecDeque::new();
         let mut seed = 1u64;
-        // The lowest reading over the last rounds of a run.
+        // The middle reading over the second half of a run: a moment's dip or peak (seen under
+        // load, a MB or two either way) does not move it.
         let mut rounds = |n: usize| -> usize {
-            let mut low = usize::MAX;
+            let mut seen = Vec::with_capacity(n / 2 + 1);
             for i in 0..n {
                 for w in &workers {
                     seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
@@ -2506,15 +2509,21 @@ mod tests {
                 while cache.len() > 6 {
                     cache.pop_front();
                 }
-                if i + 200 >= n {
-                    low = low.min(rss_kb());
+                if 2 * i >= n {
+                    seen.push(rss_kb());
                 }
             }
-            low
+            seen.sort_unstable();
+            seen[seen.len() / 2]
         };
-        // Past the start, then twice as many rounds again.
+        // Past the start, then two stretches alike, compared. How long memory takes to settle
+        // depends on how the threads happen to run: on a machine busy with other tests it still
+        // crept up by a few MB, more slowly each time, until about the 2000th round (and once
+        // past 8 MB from round 1000 to 3000); musl's own allocator grew by some 12 MB every
+        // 1000 rounds for good.
+        rounds(2000);
         let before = rounds(1000);
-        let after = rounds(2000);
+        let after = rounds(1000);
         outln!("memory from KB {before}");
         outln!("memory grew KB {}", after.saturating_sub(before));
     }
