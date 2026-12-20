@@ -32,6 +32,11 @@ png = { version = "=0.18.1", default-features = false }   # PicACG also serves P
 ab_glyph = { version = "=0.2.33", default-features = false, features = ["std"] }
 miniz_oxide = { version = "=0.9.1", default-features = false, features = ["with-alloc"] }
 
+# The Kindle build's allocator (MIT, C, built with cc): musl's own (mallocng) does not reuse
+# what the reader frees, so a long reading session grew without end (see main.rs).
+[target.'cfg(target_env = "musl")'.dependencies]
+mimalloc = { version = "=0.1.52", default-features = false }
+
 [dev-dependencies]
 zune-jpeg = "=0.5.15"   # the previous JPEG decoder; reference output for the decode tests
 
