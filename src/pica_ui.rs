@@ -20,7 +20,7 @@ use crate::hal::input::{Phase, TouchDevice};
 use crate::img::decode::{decode_gray_noting, WebpDecoder};
 use crate::img::pipeline::{self, Filter, Gray};
 use crate::pica::{self, Client, Comic, Ep, Listing};
-use crate::pica_cli::{self, DlStatus, Download, Images};
+use crate::pica_cli::{self, DlStatus, Download, Images, Wifi};
 use crate::pinyin;
 use crate::settings::{self, Settings, ITEMS};
 use crate::shelf;
@@ -451,10 +451,10 @@ fn local_dir_key(book: &Path) -> String {
 
 /// Start the next queued comic while no download runs (one that cannot start is skipped).
 /// Whether one was started.
-fn start_next(dir: &Path, dl: &mut Option<Download>, queue: &mut VecDeque<QueuedDownload>) -> bool {
+fn start_next(dir: &Path, dl: &mut Option<Download>, queue: &mut VecDeque<QueuedDownload>, wifi: &Wifi) -> bool {
     while dl.is_none() {
         let Some((id, todo)) = queue.pop_front() else { return false };
-        match Download::start(dir, &id, todo.clone()) {
+        match Download::start_with(dir, &id, todo.clone(), wifi.clone()) {
             Ok(d) => {
                 outln!("download {id} started ({} chapters)", todo.len());
                 *dl = Some(d);
@@ -478,6 +478,9 @@ struct ReaderDownloads {
     cell: RefCell<(Option<Download>, VecDeque<QueuedDownload>)>,
     /// Those that ended meanwhile (App deals with them once the reader is closed).
     ended: RefCell<Vec<(String, pica_cli::DlStatus)>>,
+    wifi: Wifi,
+    /// The queue waits for Wi-Fi (a download stopped for it).
+    wifi_wait: std::cell::Cell<bool>,
 }
 
 impl ReaderDownloads {
@@ -499,22 +502,42 @@ impl ReaderDownloads {
             );
             self.ended.borrow_mut().push((d.id.clone(), st.clone()));
             let ended = dl.take();
-            // Stopped for the login or for space: the rest waits (kept in downloads.tsv).
-            if st.logged_out || st.low_space {
+            // Stopped for the login, for space or for Wi-Fi: the rest waits (kept in
+            // downloads.tsv).
+            if st.logged_out || st.low_space || st.no_wifi {
                 if let Some(d) = ended {
-                    requeue(&self.dir, &d, queue, if st.logged_out { "a login" } else { "free space" });
+                    requeue(&self.dir, &d, queue, waits_for(&st));
                 }
+                self.wifi_wait.set(st.no_wifi);
                 return false;
             }
         }
-        start_next(&self.dir, dl, queue)
+        // Waiting for Wi-Fi: on again once it is back.
+        if self.wifi_wait.get() {
+            if !queue.is_empty() && (self.wifi.down)() {
+                return false;
+            }
+            self.wifi_wait.set(false);
+        }
+        start_next(&self.dir, dl, queue, &self.wifi)
     }
 }
 
-/// A download stopped by the server's login turning it down, or by the Kindle running low on
-/// space: the chapters it did not get go back to the front of the queue (with any of the comic's
-/// waiting there), which waits for a new login or for space freed (a delete in 已下载, or the next
-/// start).
+/// What a download that stopped (`st`) waits for, as the log says it.
+fn waits_for(st: &DlStatus) -> &'static str {
+    if st.logged_out {
+        "a login"
+    } else if st.low_space {
+        "free space"
+    } else {
+        "Wi-Fi"
+    }
+}
+
+/// A download stopped by the server's login turning it down, by the Kindle running low on space
+/// or by Wi-Fi staying down: the chapters it did not get go back to the front of the queue (with
+/// any of the comic's waiting there), which waits for a new login, for space freed (a delete in
+/// 已下载, or the next start) or for Wi-Fi to come back.
 fn requeue(dir: &Path, d: &Download, queue: &mut VecDeque<QueuedDownload>, waits_for: &str) {
     let done = pica_cli::complete_eps(dir, &d.id);
     let mut todo: Vec<u64> = d.orders.iter().copied().filter(|o| !done.contains(o)).collect();
@@ -881,6 +904,10 @@ struct App {
     dl: Option<Download>,
     /// Whole-comic downloads asked for while another ran: started in turn (id, chapters).
     dl_queue: VecDeque<QueuedDownload>,
+    /// How downloads see the Kindle's Wi-Fi (tests use their own).
+    wifi: Wifi,
+    /// The queue waits for Wi-Fi (a download stopped for it): started again once it is back.
+    wifi_wait: bool,
     /// Downloads of comics deleted while they were still writing (pages in flight past
     /// DELETE_WAIT): their folders go again once they end, so nothing they wrote late brings
     /// the comic back to 已下载.
@@ -970,6 +997,8 @@ impl App {
             settings_unsaved_said: false,
             dl: None,
             dl_queue: VecDeque::new(),
+            wifi: Wifi::default(),
+            wifi_wait: false,
             deleting: Vec::new(),
             stopping: Vec::new(),
             dl_seen: None,
@@ -3708,9 +3737,6 @@ impl App {
         }
     }
 
-    /// Show how the background download is going: the comic screen's button in place every few
-    /// seconds, the whole screen (chapter marks) when it ends.
-    /// Start the first queued download that starts (none while one runs).
     /// downloads.tsv brought up to date (only written when the downloads changed).
     fn save_downloads(&mut self) {
         let running = self.dl.as_ref().map(|d| (d.id.as_str(), d.orders.as_slice()));
@@ -3766,8 +3792,10 @@ impl App {
         Ok(())
     }
 
+    /// Start the first queued download that starts (none while one runs).
     fn start_queued(&mut self) {
-        if start_next(&self.dir, &mut self.dl, &mut self.dl_queue) {
+        self.wifi_wait = false;
+        if start_next(&self.dir, &mut self.dl, &mut self.dl_queue, &self.wifi) {
             (self.dl_seen, self.dl_at) = (None, Instant::now());
         }
     }
@@ -3779,12 +3807,15 @@ impl App {
             dir: self.dir.clone(),
             cell: RefCell::new((self.dl.take(), std::mem::take(&mut self.dl_queue))),
             ended: RefCell::new(Vec::new()),
+            wifi: self.wifi.clone(),
+            wifi_wait: std::cell::Cell::new(self.wifi_wait),
         }
     }
 
     /// The downloads back from the reader. One that ran out of space meanwhile says so (as
     /// update_download would have), on top of the screen the reader returns to.
     fn put_downloads(&mut self, r: ReaderDownloads) {
+        self.wifi_wait = r.wifi_wait.get();
         let (dl, q) = r.cell.into_inner();
         (self.dl, self.dl_queue) = (dl, q);
         (self.dl_seen, self.dl_at) = (None, Instant::now());
@@ -3798,7 +3829,14 @@ impl App {
         }
     }
 
+    /// Show how the background download is going: the comic screen's button in place every few
+    /// seconds, the whole screen (chapter marks) when it ends. Downloads waiting for Wi-Fi go on
+    /// once it is back.
     fn update_download(&mut self) -> Result<(), String> {
+        if self.dl.is_none() && self.wifi_wait && !self.dl_queue.is_empty() && !(self.wifi.down)() {
+            outln!("Wi-Fi back: downloads go on");
+            self.start_queued();
+        }
         let Some(dl) = &self.dl else { return Ok(()) };
         let st = dl.status();
         if self.dl_seen.as_ref() == Some(&st) || (!st.finished && self.dl_at.elapsed() < Duration::from_secs(3)) {
@@ -3824,12 +3862,14 @@ impl App {
             return self.present(false);
         }
         if st.finished {
-            if st.low_space {
-                // The ones waiting would stop at once too: they wait (with what this one did not
-                // get) for space freed, kept in downloads.tsv.
+            if st.low_space || st.no_wifi {
+                // The ones waiting would stop at once too (or wait out the same Wi-Fi): they wait
+                // (with what this one did not get) for space freed or for Wi-Fi, kept in
+                // downloads.tsv.
                 if let Some(d) = self.dl.take() {
-                    requeue(&self.dir, &d, &mut self.dl_queue, "free space");
+                    requeue(&self.dir, &d, &mut self.dl_queue, waits_for(&st));
                 }
+                self.wifi_wait = st.no_wifi;
             } else {
                 self.dl = None;
                 self.start_queued();
@@ -4180,6 +4220,10 @@ impl App {
                 Duration::from_millis(100)
             } else if self.dl.is_some() || !self.deleting.is_empty() {
                 Duration::from_secs(1)
+            } else if self.wifi_wait {
+                // Downloads waiting for Wi-Fi: looked at now and then (the idle timeout still
+                // counts; they go on at the next start).
+                Duration::from_secs(5).min(idle.saturating_sub(quiet))
             } else {
                 idle.saturating_sub(quiet)
             };
@@ -4939,6 +4983,75 @@ mod tests {
         a.resume_downloads();
         assert!(a.dl.is_none() && a.dl_queue.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Wi-Fi gone for longer than a download waits for it: the comic and those queued behind it
+    /// wait for Wi-Fi (in downloads.tsv too), with the app open or the reader, rather than each
+    /// waiting out the same Wi-Fi and failing in turn; once it is back they go on by themselves.
+    #[test]
+    fn downloads_stopped_for_no_wifi_go_on_when_it_is_back() {
+        if Fonts::for_test().is_none() {
+            return;
+        }
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let f = pica_cli::tests::fake();
+        let down = Arc::new(AtomicBool::new(true));
+        let wifi = || {
+            let d = down.clone();
+            pica_cli::Wifi {
+                down: Arc::new(move || d.load(Ordering::SeqCst)),
+                wait: Duration::from_millis(50),
+                poll: Duration::from_millis(5),
+            }
+        };
+        let (first, next) = ("bbbbbbbbbbbbbbbbbbbbbbbb", "aaaaaaaaaaaaaaaaaaaaaaaa");
+        let want = [(first.to_string(), vec![1, 2]), (next.to_string(), vec![1])];
+        let dir = pica_cli::tests::dl_dir(&f, "pica-no-wifi");
+        let mut a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
+        a.no_covers = true;
+        a.wifi = wifi();
+        a.dl_queue.push_back((first.into(), vec![1, 2]));
+        a.dl_queue.push_back((next.into(), vec![1]));
+        a.start_queued();
+        let st = pica_cli::tests::finish(a.dl.as_ref().expect("started"), 20);
+        assert!(st.no_wifi && st.eps_failed == 0, "{st:?}");
+        a.update_download().unwrap();
+        assert!(a.dl.is_none(), "the next comic would only wait out the same Wi-Fi");
+        assert_eq!(a.dl_queue.iter().cloned().collect::<Vec<_>>(), want);
+        a.save_downloads();
+        assert_eq!(std::fs::read_to_string(dir.join("downloads.tsv")).unwrap(), format!("{first}\t1,2\n{next}\t1\n"));
+        a.update_download().unwrap();
+        assert!(a.dl.is_none(), "started with Wi-Fi still down");
+        down.store(false, Ordering::SeqCst);
+        a.update_download().unwrap();
+        let d = a.dl.as_ref().expect("on again once Wi-Fi is back");
+        assert_eq!((d.id.as_str(), d.orders.as_slice()), (first, &[1, 2][..]));
+        assert_eq!(pica_cli::tests::finish(d, 20).eps_done, 2);
+        a.update_download().unwrap();
+        assert_eq!(pica_cli::tests::finish(a.dl.as_ref().expect("the next one"), 20).eps_done, 1);
+        a.update_download().unwrap();
+        a.save_downloads();
+        assert!(a.dl.is_none() && a.dl_queue.is_empty() && !dir.join("downloads.tsv").exists());
+        // The same while the reader is open: nothing starts on a tap until Wi-Fi is back.
+        down.store(true, Ordering::SeqCst);
+        let dir2 = pica_cli::tests::dl_dir(&f, "pica-no-wifi-reader");
+        let mut b = App::new(&dir2, None, None, crate::parse(&[]).unwrap()).unwrap();
+        b.wifi = wifi();
+        b.dl_queue.push_back((first.into(), vec![1]));
+        b.dl_queue.push_back((next.into(), vec![1]));
+        b.start_queued();
+        pica_cli::tests::finish(b.dl.as_ref().expect("started"), 20);
+        let r = b.take_downloads();
+        assert!(!r.busy() && !r.busy(), "started with Wi-Fi still down");
+        down.store(false, Ordering::SeqCst);
+        assert!(r.busy(), "not on again once Wi-Fi is back");
+        b.put_downloads(r);
+        let d = b.dl.as_ref().expect("running");
+        assert_eq!((d.id.as_str(), d.orders.as_slice()), (first, &[1][..]));
+        assert_eq!(b.dl_queue.iter().cloned().collect::<Vec<_>>(), want[1..]);
+        pica_cli::tests::finish(d, 20);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
     }
 
     /// The Kindle running low on space stops a download: what it did not get and the comics
