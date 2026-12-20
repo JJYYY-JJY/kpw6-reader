@@ -1261,6 +1261,10 @@ struct Reader<'a> {
     /// `retry` later with the network up, they are downloaded and made again.
     partial: HashMap<usize, Instant>,
     retry: Duration,
+    /// Files that could not be made ahead, and when: not tried again ahead until `retry` later
+    /// (a broken picture fails every time; an online page may come once Wi-Fi is back). Turned
+    /// to, a file is always tried.
+    failed_ahead: HashMap<usize, Instant>,
 }
 
 impl<'a> Reader<'a> {
@@ -1286,6 +1290,7 @@ impl<'a> Reader<'a> {
             heading: true,
             partial: HashMap::new(),
             retry: PARTIAL_RETRY,
+            failed_ahead: HashMap::new(),
             screen: 0,
             shown: Gray { w: 0, h: 0, px: Vec::new() },
         }
@@ -1294,6 +1299,7 @@ impl<'a> Reader<'a> {
     /// File `i` made (or a chunk of it) and kept: remembered when it came from a cut-short online
     /// copy. A chunk joins those of the file already kept, as near screen `near` as two chunks go.
     fn keep(&mut self, i: usize, g: Made<pipeline::Packed>, near: usize) {
+        self.failed_ahead.remove(&i);
         match self.o.pages.get(i) {
             Some(book::Page::Remote(r)) if !book::cached_whole(&r.cache) => {
                 self.partial.insert(i, Instant::now());
@@ -1344,7 +1350,10 @@ impl<'a> Reader<'a> {
                     self.keep(p, g, near);
                 }
                 Ok(_) => {}
-                Err(e) => elog!("prefetch file {}: {e}", p + 1),
+                Err(e) => {
+                    elog!("prefetch file {}: {e}", p + 1);
+                    self.failed_ahead.insert(p, Instant::now());
+                }
             }
         }
     }
@@ -1380,7 +1389,8 @@ impl<'a> Reader<'a> {
         }
         for (p, screen) in asks {
             let held = self.cache.get(&p).is_some_and(|m| p != cur || m.get(screen).is_some());
-            if held || self.jobs.iter().any(|j| j.0 == p) {
+            let failed = self.failed_ahead.get(&p).is_some_and(|t| t.elapsed() < self.retry);
+            if held || failed || self.jobs.iter().any(|j| j.0 == p) {
                 continue;
             }
             if self.jobs.len() >= MAX_JOBS {
@@ -3090,6 +3100,50 @@ mod tests {
         assert!(m.total > 100, "{} screens", m.total);
         assert_eq!(m.first + m.screens.len(), m.total);
         assert!(m.screens.len() <= STRIP_CHUNK && m.screens.iter().all(|s| s.w == 1272 && s.h <= 1696));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A picture ahead that cannot be made (a damaged entry in a CBZ, a page that does not
+    /// decode) is tried once while the reader waits, not again and again: the wait goes back to
+    /// sleeping until a tap instead of reading and checking the picture every tenth of a second.
+    /// Turned to, it is still tried (and its error page shown).
+    #[test]
+    fn a_broken_picture_ahead_is_not_tried_over_and_over() {
+        let dir = std::env::temp_dir().join(format!("kpw6-broken-ahead-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = {
+            let p = dir.join("p.png");
+            ui::write_png(&Gray { w: 64, h: 96, px: vec![200; 64 * 96] }, p.to_str().unwrap()).unwrap();
+            std::fs::read(p).unwrap()
+        };
+        // Pictures in a folder, the middle one not a picture; and a CBZ whose middle entry is
+        // damaged (its checksum does not match).
+        let mut files = Vec::new();
+        for i in 0..3 {
+            let p = dir.join(format!("{i}.png"));
+            std::fs::write(&p, if i == 1 { &b"\x89PNG\r\n\x1a\n not a picture"[..] } else { &png }).unwrap();
+            files.push(p.to_str().unwrap().to_string());
+        }
+        let mut z = crate::book::tests::zip(&[("1.png", &png, false), ("2.png", &png, false), ("3.png", &png, false)]);
+        let second = z.windows(4).enumerate().filter(|(_, w)| *w == b"PK\x03\x04").nth(1).unwrap().0;
+        z[second + 30 + "2.png".len() + 40] ^= 0xFF;
+        let cbz = dir.join("b.cbz");
+        std::fs::write(&cbz, z).unwrap();
+        for book in [files, vec![cbz.to_str().unwrap().to_string()]] {
+            let o = parse(&book).unwrap();
+            let mut r = Reader::new(&o, 1272, 1696);
+            let d = &mut NullScreen(Duration::ZERO);
+            r.show(d, (0, 0), true, false).unwrap();
+            let t = Instant::now();
+            while r.tick(0, true) {
+                assert!(t.elapsed() < Duration::from_secs(5), "still trying the broken picture ahead: {book:?}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(!r.cache.contains_key(&1));
+            let e = r.show(d, (1, 0), true, false).expect_err("turned to, it is not tried");
+            assert!(!book[0].ends_with(".cbz") || e.contains("CRC"), "{e}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
