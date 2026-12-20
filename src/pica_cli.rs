@@ -1328,6 +1328,9 @@ pub(crate) struct DlStatus {
     /// Stopped because the server turned the login down (expired): every chapter left would
     /// fail the same way, so they wait for a new login instead.
     pub logged_out: bool,
+    /// Stopped because the Kindle's Wi-Fi stayed down for the whole wait (`Wifi::wait`): the
+    /// chapters left are not failed; they wait for Wi-Fi.
+    pub no_wifi: bool,
 }
 
 /// Download chapters `orders` of comic `id` in the background, 2 pages at a time, one chapter
@@ -1341,6 +1344,8 @@ pub(crate) struct Download {
 }
 
 impl Download {
+    /// As start_with, seeing the Kindle's own Wi-Fi (the app passes its own `Wifi`).
+    #[cfg(test)]
     pub fn start(dir: &Path, id: &str, orders: Vec<u64>) -> Result<Download, String> {
         Download::start_with(dir, id, orders, Wifi::default())
     }
@@ -1379,13 +1384,11 @@ impl Download {
                         break;
                     }
                     // Wi-Fi off (calls fail at once now, with no retries): wait for it to come
-                    // back rather than failing every chapter left; off for 10 minutes: they fail
-                    // and the download ends (a tap on 下载全部 goes on later).
+                    // back rather than failing every chapter left; off for 10 minutes: the
+                    // download ends, and what it did not get waits for Wi-Fi (in the app's queue).
                     if !wait_for_wifi(&sp, &wifi) {
                         elog!("download {idc}: no Wi-Fi for {} s, stopping", wifi.wait.as_secs());
-                        // (On the second try they are counted already.)
-                        let left = if again { 0 } else { todo.len() + 1 };
-                        bump(&|s| s.eps_failed += left);
+                        bump(&|s| s.no_wifi = true);
                         break;
                     }
                     if sp.load(Ordering::Relaxed) {
@@ -2557,13 +2560,14 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn no_wifi_for_the_whole_wait_fails_the_rest_and_fetches_nothing() {
+    fn no_wifi_for_the_whole_wait_stops_it_for_wifi_and_fetches_nothing() {
         let f = fake();
         let dir = dl_dir(&f, "wifi-gone");
         let id = "bbbbbbbbbbbbbbbbbbbbbbbb";
         let d = Download::start_with(&dir, id, vec![1, 2, 3], test_wifi(|_| true, 50)).unwrap();
         let st = finish(&d, 20);
-        assert_eq!((st.eps_done, st.eps_failed, st.eps_total, st.pages, st.low_space), (0, 3, 3, 0, false));
+        assert_eq!((st.eps_done, st.eps_failed, st.eps_total, st.pages, st.low_space), (0, 0, 3, 0, false));
+        assert!(st.no_wifi);
         assert!(f.image_hits.lock().unwrap().is_empty());
         assert!(complete_eps(&dir, id).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
