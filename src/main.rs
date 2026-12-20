@@ -114,6 +114,13 @@ use std::thread::JoinHandle;
 use hal::display::{wfm_by_name, Display};
 use hal::input::{now_monotonic, Phase, TouchDevice};
 use img::decode::WebpDecoder;
+
+/// musl's own allocator (mallocng) does not reuse the memory the reader frees, a few MB at a
+/// time from make-ahead threads: a long reading session on the Kindle grew without end (160 MB
+/// after 3000 page turns, still climbing). mimalloc levels off. glibc (host builds) is fine.
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 use img::pipeline::{self, Dither, Filter, Gray, Timings};
 
 /// Touchscreen, found by name (never by event number; never grab bd71828-pwrkey).
@@ -2299,6 +2306,101 @@ mod tests {
     /// way it is going and one behind. So a tap either way finds its page made, with no need to
     /// start on touch-down (which could not tell the way anyway), and turning round costs nothing.
     /// Pages outside that window are let go.
+    /// The reader's way of using memory, alone: worker threads that use mid-size scratch
+    /// buffers and hand back a big result with small things that live on, freed later on the
+    /// reader's thread, a few kept at a time. Memory must level off. With musl's own allocator
+    /// it grew without end (the Kindle build reached 160 MB over 3000 page turns and kept
+    /// climbing); with mimalloc, as with glibc, it levels off. Measured in a process of its own
+    /// (`memory_churn_child`), since other tests share this one.
+    #[test]
+    fn memory_levels_off_under_the_readers_way_of_using_it() {
+        let exe = std::env::current_exe().unwrap();
+        let args = ["--exact", "tests::memory_churn_child", "--ignored", "--nocapture", "--test-threads=1"];
+        let out = match std::process::Command::new(&exe).args(args).output() {
+            Ok(o) => o,
+            // An armv7 test binary run under qemu-arm with no binfmt handler: its child is
+            // started the same way.
+            Err(e) if e.raw_os_error() == Some(libc::ENOEXEC) => {
+                std::process::Command::new("qemu-arm").arg(&exe).args(args).output().unwrap()
+            }
+            Err(e) => panic!("{}: {e}", exe.display()),
+        };
+        let text = String::from_utf8_lossy(&out.stdout);
+        let grew: usize = text
+            .lines()
+            .find_map(|l| l.strip_prefix("memory grew KB "))
+            .unwrap_or_else(|| panic!("no reading from the child: {text}{}", String::from_utf8_lossy(&out.stderr)))
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(grew < 8 << 10, "memory grew by {grew} KB over 2000 rounds\n{text}");
+    }
+
+    /// The measurement for the test above, run alone in its own process.
+    #[test]
+    #[ignore = "run by memory_levels_off_under_the_readers_way_of_using_it, in a process of its own"]
+    fn memory_churn_child() {
+        use std::sync::mpsc;
+        fn rss_kb() -> usize {
+            std::fs::read_to_string("/proc/self/status")
+                .ok()
+                .and_then(|s| s.lines().find(|l| l.starts_with("VmRSS"))?.split_whitespace().nth(1)?.parse().ok())
+                .unwrap_or(0)
+        }
+        fn work(s: u64) -> (Vec<u8>, Vec<u32>, String) {
+            let mut tmp = Vec::new();
+            for k in 0..20 {
+                tmp.push(vec![k as u8; 1024 + ((s >> (k % 40)) as usize % 30_000)]);
+                if k % 3 == 0 {
+                    tmp.remove(0);
+                }
+            }
+            (vec![1u8; 250_000 + (s as usize % 50_000)], vec![7u32; 4 + (s as usize % 3000)], format!("page {s}"))
+        }
+        let (done_tx, done) = mpsc::channel();
+        let workers: Vec<mpsc::Sender<u64>> = (0..2)
+            .map(|_| {
+                let (tx, rx) = mpsc::channel::<u64>();
+                let done_tx = done_tx.clone();
+                std::thread::spawn(move || {
+                    for s in rx {
+                        if done_tx.send(work(s)).is_err() {
+                            return;
+                        }
+                    }
+                });
+                tx
+            })
+            .collect();
+        let mut cache = std::collections::VecDeque::new();
+        let mut seed = 1u64;
+        // The lowest reading over the last rounds of a run.
+        let mut rounds = |n: usize| -> usize {
+            let mut low = usize::MAX;
+            for i in 0..n {
+                for w in &workers {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    w.send(seed).unwrap();
+                }
+                for _ in 0..workers.len() {
+                    cache.push_back(done.recv().unwrap());
+                }
+                while cache.len() > 6 {
+                    cache.pop_front();
+                }
+                if i + 200 >= n {
+                    low = low.min(rss_kb());
+                }
+            }
+            low
+        };
+        // Past the start, then twice as many rounds again.
+        let before = rounds(1000);
+        let after = rounds(2000);
+        outln!("memory from KB {before}");
+        outln!("memory grew KB {}", after.saturating_sub(before));
+    }
+
     #[test]
     fn the_pages_either_side_are_made_before_the_next_tap() {
         let dir = std::env::temp_dir().join(format!("kpw6-ahead-{}", std::process::id()));
