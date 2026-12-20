@@ -118,6 +118,8 @@ use img::decode::WebpDecoder;
 /// musl's own allocator (mallocng) does not reuse the memory the reader frees, a few MB at a
 /// time from make-ahead threads: a long reading session on the Kindle grew without end (160 MB
 /// after 3000 page turns, still climbing). mimalloc levels off. glibc (host builds) is fine.
+/// Built with mimalloc's "override", C's malloc (the decoders, FBInk) goes to it as well: with
+/// only Rust's allocations there, memory still crept up (69 to 93 MB over 6240 turns).
 #[cfg(target_env = "musl")]
 #[global_allocator]
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -2334,6 +2336,25 @@ mod tests {
             .parse()
             .unwrap();
         assert!(grew < 8 << 10, "memory grew by {grew} KB over 2000 rounds\n{text}");
+    }
+
+    /// On the Kindle build C's malloc (libjpeg-turbo, libwebp, FBInk) goes to mimalloc too, not
+    /// to musl's allocator, under which memory crept up over a long session.
+    #[cfg(target_env = "musl")]
+    #[test]
+    fn c_allocations_go_to_mimalloc() {
+        unsafe extern "C" {
+            fn mi_is_in_heap_region(p: *const libc::c_void) -> bool;
+        }
+        for n in [16usize, 4096, 100_000, 3 << 20] {
+            // SAFETY: allocated, asked about and freed once; never read or written.
+            unsafe {
+                let p = libc::malloc(n);
+                assert!(!p.is_null());
+                assert!(mi_is_in_heap_region(p), "malloc({n}) is not mimalloc's");
+                libc::free(p);
+            }
+        }
     }
 
     /// The measurement for the test above, run alone in its own process.
