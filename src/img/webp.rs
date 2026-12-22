@@ -165,9 +165,18 @@ impl Drop for Decoder<'_> {
     }
 }
 
-/// Decode `data` into the external planes described by `colorspace` + `buf`. Ok means libwebp
-/// finished and reports all `info.h` rows of `info.w` pixels written, so with rows packed at
-/// their minimum stride every byte of each plane in `buf` (except U/V) is initialized.
+/// Rows `top..top + rows` of an image, all its width (`None`: the whole image).
+pub type Rows = Option<(usize, usize)>;
+
+/// The rows `crop` gives of `info`'s image.
+fn height(info: &Info, crop: Rows) -> usize {
+    crop.map_or(info.h, |(_, rows)| rows)
+}
+
+/// Decode `data` into the external planes described by `colorspace` + `buf`, only rows `crop`
+/// of it when given (libwebp then stops after the last of them). Ok means libwebp finished and
+/// reports all those rows of `info.w` pixels written, so with rows packed at their minimum
+/// stride every byte of each plane in `buf` (except U/V) is initialized.
 ///
 /// SAFETY: every pointer in `buf` must point to a live, writable allocation of at least the
 /// size stated next to it, not otherwise accessed until this returns.
@@ -176,9 +185,20 @@ unsafe fn decode_into(
     info: &Info,
     colorspace: WEBP_CSP_MODE,
     buf: ffi::WebPDecBuffer__bindgen_ty_1,
+    crop: Rows,
 ) -> Result<(), String> {
     let mut cfg = ffi::WebPDecoderConfig::new().map_err(|()| "libwebp: decoder ABI mismatch".to_string())?;
     cfg.options.use_threads = USE_THREADS as c_int;
+    if let Some((top, rows)) = crop {
+        if rows == 0 || top + rows > info.h {
+            return Err(format!("libwebp: rows {top}..{} of {}", top + rows, info.h));
+        }
+        cfg.options.use_cropping = 1;
+        cfg.options.crop_left = 0;
+        cfg.options.crop_top = int(top)?;
+        cfg.options.crop_width = int(info.w)?;
+        cfg.options.crop_height = int(rows)?;
+    }
     cfg.output.colorspace = colorspace;
     cfg.output.is_external_memory = 1;
     cfg.output.u = buf;
@@ -189,9 +209,10 @@ unsafe fn decode_into(
         VP8StatusCode::VP8_STATUS_SUSPENDED => return Err("libwebp: truncated file".into()),
         st => return Err(format!("libwebp: {st:?}")),
     }
+    let want = height(info, crop);
     match dec.written() {
-        Some((w, rows)) if (w as usize, rows as usize) == (info.w, info.h) => Ok(()),
-        Some((w, rows)) => Err(format!("libwebp: wrote {rows} rows of {w}, header said {}x{}", info.h, info.w)),
+        Some((w, rows)) if (w as usize, rows as usize) == (info.w, want) => Ok(()),
+        Some((w, rows)) => Err(format!("libwebp: wrote {rows} rows of {w}, asked for {want} of {}", info.w)),
         None => Err("libwebp: no output".into()),
     }
 }
@@ -202,12 +223,21 @@ unsafe fn decode_into(
 pub type YuvPlanes = (Vec<u8>, Option<(Vec<u8>, Vec<u8>)>);
 
 pub fn decode_yuv(data: &[u8], info: &Info, want_uv: bool) -> Result<YuvPlanes, String> {
-    let n = info.w.checked_mul(info.h).ok_or("libwebp: image too large")?;
+    decode_yuv_rows(data, info, want_uv, None)
+}
+
+/// `decode_yuv` of rows `crop` only (an even first row, so the U and V planes start with it).
+pub fn decode_yuv_rows(data: &[u8], info: &Info, want_uv: bool, crop: Rows) -> Result<YuvPlanes, String> {
+    if crop.is_some_and(|(top, _)| top % 2 == 1) {
+        return Err("libwebp: rows from an odd row".into());
+    }
+    let h = height(info, crop);
+    let n = info.w.checked_mul(h).ok_or("libwebp: image too large")?;
     let mut y = spare(n)?;
     // libwebp always emits U and V. Unwanted, both go to one scratch plane that stays
     // uninitialized as far as Rust is concerned (the MODE_YUV writer only ever stores into the
     // output planes, row by row from one thread).
-    let (uv_w, uv_h) = (info.w.div_ceil(2), info.h.div_ceil(2));
+    let (uv_w, uv_h) = (info.w.div_ceil(2), h.div_ceil(2));
     let mut u = spare(uv_w * uv_h)?;
     let mut v = if want_uv { spare(uv_w * uv_h)? } else { Vec::new() };
     let v_ptr = if want_uv { v.as_mut_ptr() } else { u.as_mut_ptr() };
@@ -227,7 +257,7 @@ pub fn decode_yuv(data: &[u8], info: &Info, want_uv: bool) -> Result<YuvPlanes, 
     };
     // SAFETY: y, u and v (or u twice) own at least the stated sizes and are not touched until
     // decode_into returns; writing U and V through the same pointer is harmless.
-    unsafe { decode_into(data, info, WEBP_CSP_MODE::MODE_YUV, ffi::WebPDecBuffer__bindgen_ty_1 { YUVA: yuva })? };
+    unsafe { decode_into(data, info, WEBP_CSP_MODE::MODE_YUV, ffi::WebPDecBuffer__bindgen_ty_1 { YUVA: yuva }, crop)? };
     // SAFETY: decode_into confirmed all h rows of w bytes written at stride w, i.e. y[..n], and
     // with them all ceil(h/2) rows of the U and V planes at stride uv_w.
     unsafe { y.set_len(n) };
@@ -243,13 +273,19 @@ pub fn decode_yuv(data: &[u8], info: &Info, want_uv: bool) -> Result<YuvPlanes, 
 
 /// Any still image → tightly packed RGB (alpha = false) or non-premultiplied RGBA.
 pub fn decode_rgb(data: &[u8], info: &Info, alpha: bool) -> Result<Vec<u8>, String> {
+    decode_rgb_rows(data, info, alpha, None)
+}
+
+/// `decode_rgb` of rows `crop` only.
+pub fn decode_rgb_rows(data: &[u8], info: &Info, alpha: bool, crop: Rows) -> Result<Vec<u8>, String> {
     let bpp = if alpha { 4 } else { 3 };
-    let n = info.w.checked_mul(info.h).and_then(|n| n.checked_mul(bpp)).ok_or("libwebp: image too large")?;
+    let h = height(info, crop);
+    let n = info.w.checked_mul(h).and_then(|n| n.checked_mul(bpp)).ok_or("libwebp: image too large")?;
     let mut px = spare(n)?;
     let rgba = ffi::WebPRGBABuffer { rgba: px.as_mut_ptr(), stride: int(info.w * bpp)?, size: n };
     let mode = if alpha { WEBP_CSP_MODE::MODE_RGBA } else { WEBP_CSP_MODE::MODE_RGB };
     // SAFETY: px owns at least n bytes and is not touched until decode_into returns.
-    unsafe { decode_into(data, info, mode, ffi::WebPDecBuffer__bindgen_ty_1 { RGBA: rgba })? };
+    unsafe { decode_into(data, info, mode, ffi::WebPDecBuffer__bindgen_ty_1 { RGBA: rgba }, crop)? };
     // SAFETY: decode_into confirmed all h rows of w*bpp bytes written at that stride.
     unsafe { px.set_len(n) };
     Ok(px)

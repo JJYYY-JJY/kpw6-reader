@@ -598,7 +598,8 @@ fn chunk_from_rows(
     let (ya, yb) = (cuts.iter().map(|c| c.0).min().unwrap_or(0), cuts.iter().map(|c| c.1).max().unwrap_or(0));
     let data = page.read()?;
     t.lap("read", &mut lap);
-    let rows = img::decode::decode_rows(&data, o.color, ya, yb, p.size).map_err(|e| format!("{}: {e}", page.name()))?;
+    let rows = img::decode::decode_rows(&data, o.webp, o.color, ya, yb, p.size)
+        .map_err(|e| format!("{}: {e}", page.name()))?;
     drop(data);
     let Some((mut d, top)) = rows.filter(|(d, _)| !d.short && d.gray.w == p.size.0) else { return Ok(None) };
     t.lap("decode", &mut lap);
@@ -715,7 +716,7 @@ impl Zoom {
         if let Some(p) = plan {
             let &(y0, y1) = p.cuts.get(part).ok_or("no such part")?;
             let data = o.pages[file].read()?;
-            let rows = img::decode::decode_rows(&data, o.color, y0, y1, p.size)
+            let rows = img::decode::decode_rows(&data, o.webp, o.color, y0, y1, p.size)
                 .map_err(|e| format!("{}: {e}", o.pages[file].name()))?;
             if let Some((mut d, top)) = rows.filter(|(d, _)| d.gray.w == p.size.0) {
                 if let (Some((a, b)), false) = (p.weights, d.chroma.is_empty()) {
@@ -3052,7 +3053,7 @@ mod tests {
         let fixture = |n: &str| format!("{}/testdata/jpeg/{n}", env!("CARGO_MANIFEST_DIR"));
         let (w, h) = (1272, 1696);
         let pngs = png_strips("png-strips-zoom");
-        let colours = [true, true, false, true];
+        let colours = [true, true, false, true, true, true, true];
         let all = [(fixture("strip420.jpg"), true), (fixture("strip_gray.jpg"), false)]
             .into_iter()
             .chain(pngs.iter().cloned().zip(colours));
@@ -3082,7 +3083,8 @@ mod tests {
     }
 
     /// Long PNG strips, written once per test into a folder named `tag`: RGB, RGBA (part see
-    /// through), gray, and 16-bit RGB with colour in only part of it; each of an odd height.
+    /// through), gray, and 16-bit RGB with colour in only part of it; then WebP strips, lossy,
+    /// lossy with alpha and lossless; each of an odd height.
     fn png_strips(tag: &str) -> Vec<String> {
         let dir = std::env::temp_dir().join(format!("kpw6-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -3122,6 +3124,15 @@ mod tests {
             e.set_color(ct);
             e.set_depth(depth);
             e.write_header().unwrap().write_image_data(&px).unwrap();
+            out.push(f.to_string_lossy().into_owned());
+        }
+        // And WebP: lossy, lossy with alpha, lossless.
+        for (name, alpha, quality) in
+            [("lossy.webp", false, Some(80.0)), ("alpha.webp", true, Some(80.0)), ("lossless.webp", false, None)]
+        {
+            use crate::img::decode::webp_tests::{encode, synth};
+            let f = dir.join(name);
+            std::fs::write(&f, encode(&synth(w, h, alpha, 3), w, h, alpha, quality)).unwrap();
             out.push(f.to_string_lossy().into_owned());
         }
         out
