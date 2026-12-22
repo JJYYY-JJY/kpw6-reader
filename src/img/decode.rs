@@ -827,11 +827,13 @@ pub fn decode_png_rows(data: &[u8], color: bool, y0: usize, y1: usize) -> Result
     Ok(Some((Decoded { gray: Gray { w, h: rows, px }, chroma, short: false }, top)))
 }
 
-/// Rows `y0..y1` of a JPEG or a PNG of `size` (width, height): `decode_jpeg_rows` or
-/// `decode_png_rows`. None for a picture of another size (rows planned on the page turned, or
-/// on another version of the file).
+/// Rows `y0..y1` of a JPEG, a PNG or a still WebP of `size` (width, height):
+/// `decode_jpeg_rows`, `decode_png_rows` or `decode_webp_rows` (`webp` is the decoder the
+/// whole page is decoded with; with image-webp, None). None for a picture of another size
+/// (rows planned on the page turned, or on another version of the file).
 pub fn decode_rows(
     data: &[u8],
+    webp: WebpDecoder,
     color: bool,
     y0: usize,
     y1: usize,
@@ -842,14 +844,66 @@ pub fn decode_rows(
     }
     if data.starts_with(b"\x89PNG") {
         decode_png_rows(data, color, y0, y1)
+    } else if is_webp(data) {
+        if webp != WebpDecoder::Libwebp {
+            return Ok(None);
+        }
+        Ok(decode_webp_rows(data, color, y0, y1))
     } else {
         decode_jpeg_rows(data, color, y0, y1)
     }
 }
 
+fn is_webp(data: &[u8]) -> bool {
+    data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP"
+}
+
+/// Rows `y0..y1` of a still WebP as `decode_page_noting` gives them through libwebp (the same
+/// routes as `decode_webp_libwebp`; with `color` the chroma, given whether or not these rows
+/// have colour, as for PNG), with libwebp asked for only those rows: it stops after the last of
+/// them and holds no more. The rows given start at the even row `top` <= `y0` (chroma pairs
+/// rows) and end at `y1`, or one row after it to finish a pair. None for an animation, a file
+/// libwebp cannot read part-way, or one that fails (`decode_page` says how).
+fn decode_webp_rows(data: &[u8], color: bool, y0: usize, y1: usize) -> Option<(Decoded, usize)> {
+    let info = webp::probe(data).filter(|i| i.format != webp::Format::Other)?;
+    if y0 >= y1 || y1 > info.h || check_size("webp", info.w as u64, info.h as u64).is_err() {
+        return None;
+    }
+    let top = y0 / 2 * 2;
+    let end = (y1 + (y1 - top) % 2).min(info.h);
+    let (rows, crop) = (end - top, Some((top, end - top)));
+    let (px, chroma) = if info.format == webp::Format::Lossy && find_plain_vp8_chunk(data).is_some() {
+        let (mut y, uv) = webp::decode_yuv_rows(data, &info, color, crop).ok()?;
+        y_plane_to_gray(&mut y);
+        (y, uv.map_or_else(Vec::new, |(u, v)| uv_to_chroma(&u, &v)))
+    } else {
+        let alpha = vp8x_alpha_flag(data).unwrap_or(info.has_alpha);
+        let bpp = if alpha { 4 } else { 3 };
+        let n = (info.w * rows) as u64;
+        check_bytes("webp", info.w, rows, n * bpp as u64 + n + if color { n / 2 } else { 0 }).ok()?;
+        // Lossy to RGB(A): libwebp upsamples the chroma from the rows either side, which the
+        // edge of a crop does not have; asked for two more rows each way, its rows are the
+        // whole decode's.
+        let rgb = if info.format == webp::Format::Lossy {
+            let (a, b) = (top.saturating_sub(2), (end + 2).min(info.h));
+            let line = info.w * bpp;
+            let more = webp::decode_rgb_rows(data, &info, alpha, Some((a, b - a))).ok()?;
+            more[(top - a) * line..(end - a) * line].to_vec()
+        } else {
+            webp::decode_rgb_rows(data, &info, alpha, crop).ok()?
+        };
+        let chroma = if color { rgb_chroma_of(&rgb, info.w * bpp, info.w, rows, bpp) } else { Vec::new() };
+        (rgb_to_gray(&rgb, bpp), chroma)
+    };
+    Some((Decoded { gray: Gray { w: info.w, h: rows, px }, chroma, short: false }, top))
+}
+
 /// A JPEG's or PNG's width and height from its header, as decoded (a JPEG turned by its Exif
 /// orientation is not; `decode_jpeg_rows` declines it anyway).
 fn image_size(data: &[u8]) -> Option<(usize, usize)> {
+    if is_webp(data) {
+        return webp::probe(data).map(|i| (i.w, i.h));
+    }
     if data.starts_with(b"\x89PNG\r\n\x1a\n") {
         let w = u32::from_be_bytes(data.get(16..20)?.try_into().ok()?);
         let h = u32::from_be_bytes(data.get(20..24)?.try_into().ok()?);
@@ -1686,13 +1740,13 @@ mod tests {
 }
 
 #[cfg(test)]
-mod webp_tests {
+pub(crate) mod webp_tests {
     use super::*;
     use core::ffi::c_int;
     use libwebp_sys as ffi;
 
     /// Encode with libwebp's own encoder (test builds only): `quality` None = lossless.
-    fn encode(px: &[u8], w: usize, h: usize, alpha: bool, quality: Option<f32>) -> Vec<u8> {
+    pub(crate) fn encode(px: &[u8], w: usize, h: usize, alpha: bool, quality: Option<f32>) -> Vec<u8> {
         let bpp = if alpha { 4 } else { 3 };
         assert_eq!(px.len(), w * h * bpp);
         let (wi, hi, stride) = (w as c_int, h as c_int, (w * bpp) as c_int);
@@ -1714,10 +1768,33 @@ mod webp_tests {
         v
     }
 
+    /// Rows of a still WebP through libwebp's cropping are the same rows of the whole decode,
+    /// gray and chroma, lossy (plain, with alpha) and lossless (with and without alpha), from
+    /// odd and even rows, at the top, in the middle and at the end.
+    #[test]
+    fn webp_rows_are_the_whole_decodes_rows() {
+        let (w, h) = (300, 4001);
+        for (alpha, quality) in [(false, Some(80.0)), (true, Some(80.0)), (false, None), (true, None)] {
+            let data = encode(&synth(w, h, alpha, 7), w, h, alpha, quality);
+            let whole = decode_page_noting(&data, WebpDecoder::Libwebp, true).unwrap();
+            let cw = w.div_ceil(2) * 2;
+            for (y0, y1) in [(0, 900), (1, 5), (1777, 2333), (3000, h), (h - 1, h)] {
+                let what = format!("alpha {alpha} quality {quality:?} rows {y0}..{y1}");
+                let (d, top) = decode_webp_rows(&data, true, y0, y1).unwrap_or_else(|| panic!("{what}: none"));
+                assert!(top <= y0 && top % 2 == 0 && top + d.gray.h >= y1, "{what}: {top} + {}", d.gray.h);
+                assert!(d.gray.px == whole.gray.px[top * w..(top + d.gray.h) * w], "{what}: gray");
+                if !whole.chroma.is_empty() {
+                    let c = &whole.chroma[top / 2 * cw..(top + d.gray.h).div_ceil(2) * cw];
+                    assert!(d.chroma == c, "{what}: chroma");
+                }
+            }
+        }
+    }
+
     /// Page-like test content: flat paper, hard-edged ink, gradients, colour, and noise
     /// (deterministic LCG), so the encoder exercises every block type. With `alpha`, the alpha
     /// channel has opaque, fully transparent and partially transparent regions.
-    fn synth(w: usize, h: usize, alpha: bool, seed: u32) -> Vec<u8> {
+    pub(crate) fn synth(w: usize, h: usize, alpha: bool, seed: u32) -> Vec<u8> {
         let mut st = seed.wrapping_mul(2_654_435_761).wrapping_add(1);
         let mut px = Vec::with_capacity(w * h * 4);
         for y in 0..h {
