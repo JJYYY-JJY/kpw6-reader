@@ -205,17 +205,76 @@ pub fn sort_recent(items: &mut [Item], state: &Path) {
 /// read before it, so 继续阅读 does not jump to an old comic while other books wait half read.
 pub fn last_read(state: &Path, root: &Path) -> Option<PathBuf> {
     let root = std::fs::canonicalize(root).ok()?;
-    for k in crate::progress::keys(state) {
+    for (k, id) in crate::progress::keys_with_ids(state) {
         if crate::progress::online(&k) {
             return None;
         }
         // Several files read as one book (from the command line) is not a book of the shelf.
         let p = PathBuf::from(&k);
-        if !k.contains('|') && p.starts_with(&root) && p.exists() {
+        if k.contains('|') || !p.starts_with(&root) {
+            continue;
+        }
+        if p.exists() {
+            return Some(p);
+        }
+        // Gone from where it was: moved or renamed on the shelf (over USB), found by what it is
+        // made of, else deleted, and the one read before it goes on.
+        if let Some(p) = find_moved(&root, &id) {
             return Some(p);
         }
     }
     None
+}
+
+/// Where a book made as `id` (`book::identity`) now is on the shelf under `root`: the only one
+/// so made. Looked for once a run for each book (it is opened to know it): books are moved and
+/// renamed over USB, with the reader not running.
+fn find_moved(root: &Path, id: &str) -> Option<PathBuf> {
+    if id.is_empty() {
+        return None;
+    }
+    let mut seen = MOVED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(found) = seen.get(id) {
+        return found.clone().filter(|p| p.exists());
+    }
+    let mut hits = Vec::new();
+    look_for(root, id, 0, &mut hits);
+    let found = match hits.as_slice() {
+        [one] => std::fs::canonicalize(one).ok(),
+        _ => None,
+    };
+    seen.insert(id.to_string(), found.clone());
+    found
+}
+
+/// What `find_moved` found (or did not) this run, by book.
+static MOVED: std::sync::Mutex<std::collections::BTreeMap<String, Option<PathBuf>>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Forget what `find_moved` found: the shelf changed under a running reader (tests).
+#[cfg(test)]
+pub fn forget_moved() {
+    MOVED.lock().unwrap().clear();
+}
+
+/// The books in `dir` and its folders (as `scan` sees them, three folders down) made as `id`,
+/// into `hits`; stops looking once there are two.
+fn look_for(dir: &Path, id: &str, depth: usize, hits: &mut Vec<PathBuf>) {
+    let Ok(entries) = list(dir) else { return };
+    for e in entries {
+        if hits.len() > 1 {
+            return;
+        }
+        let is_book = e.file || matches!(dir_kind(&e.path, 0), Some(Kind::Book(_)));
+        if is_book {
+            let made = book::open(&[e.path.to_string_lossy().into_owned()]).map(|p| book::identity(&p));
+            if made.is_ok_and(|m| m == id) {
+                hits.push(e.path);
+            }
+        } else if depth < 3 {
+            look_for(&e.path, id, depth + 1, hits);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -417,6 +476,43 @@ mod tests {
         read(&root.join("a2.cbz"));
         std::fs::remove_file(root.join("a2.cbz")).unwrap();
         assert_eq!(last_read(&state, &root), None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The book read last, moved into a folder and renamed since (over USB), is still the one to
+    /// go on with, found by what it is made of; not one alike in size and page names, and not
+    /// when two copies of it could be meant.
+    #[test]
+    fn the_last_book_read_is_found_after_a_move() {
+        let d = std::env::temp_dir().join(format!("kpw6-shelf-last-moved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let root = d.join("comics");
+        std::fs::create_dir_all(root.join("Series/Vols")).unwrap();
+        let zip = |tag: u8| {
+            let pages: Vec<(String, Vec<u8>)> = (1..=3).map(|i| (format!("p{i}.jpg"), vec![tag, i])).collect();
+            let entries: Vec<(&str, &[u8], bool)> =
+                pages.iter().map(|(n, b)| (n.as_str(), b.as_slice(), false)).collect();
+            crate::book::tests::zip(&entries)
+        };
+        std::fs::write(root.join("a.cbz"), zip(1)).unwrap();
+        std::fs::write(root.join("b.cbz"), zip(2)).unwrap();
+        let state = d.join("progress.txt");
+        let read = |p: &Path| {
+            let arg = p.to_string_lossy().into_owned();
+            let pages = book::open(std::slice::from_ref(&arg)).unwrap();
+            Progress::new(&state, &[arg]).with_id(book::identity(&pages)).save(1, 0, &pages[1].name()).unwrap();
+        };
+        read(&root.join("a.cbz"));
+        read(&root.join("b.cbz"));
+        let moved = root.join("Series/Vols/第2卷.cbz");
+        std::fs::rename(root.join("b.cbz"), &moved).unwrap();
+        // A look-alike (same size, same page names, other pictures) on the shelf too.
+        std::fs::write(root.join("c.cbz"), zip(3)).unwrap();
+        assert_eq!(last_read(&state, &root), Some(std::fs::canonicalize(&moved).unwrap()));
+        // Two copies of it: neither is guessed; the one read before it goes on.
+        std::fs::copy(&moved, root.join("copy.cbz")).unwrap();
+        forget_moved();
+        assert_eq!(last_read(&state, &root), Some(std::fs::canonicalize(root.join("a.cbz")).unwrap()));
         let _ = std::fs::remove_dir_all(&d);
     }
 }
