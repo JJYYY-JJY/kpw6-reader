@@ -1368,6 +1368,9 @@ pub(crate) struct DlStatus {
     /// Stopped because the Kindle's Wi-Fi stayed down for the whole wait (`Wifi::wait`): the
     /// chapters left are not failed; they wait for Wi-Fi.
     pub no_wifi: bool,
+    /// Stopped because pages could not be written (`cannot_write`: the storage full, gone
+    /// read-only or failing): the chapters left are not failed; they wait, as for low space.
+    pub no_write: bool,
 }
 
 /// Download chapters `orders` of comic `id` in the background, 2 pages at a time, one chapter
@@ -1443,6 +1446,11 @@ impl Download {
                             bump(&|s| s.logged_out = true);
                             break;
                         }
+                        Err(e) if cannot_write(&e) => {
+                            elog!("download {idc} chapter {order}: {e}; stopping, the storage takes no writes");
+                            bump(&|s| s.no_write = true);
+                            break;
+                        }
                         Err(e) => {
                             elog!("download {idc} chapter {order}: {e}");
                             // Wi-Fi went while asking: once more when it is back.
@@ -1462,12 +1470,12 @@ impl Download {
                     // A chapter tried before (put back for Wi-Fi, or the end-of-download pass): the
                     // pages that came then are counted already.
                     let tried = again || retried == Some(order);
-                    let (next, errs) = (AtomicUsize::new(0), AtomicUsize::new(0));
+                    let (next, errs, no_write) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicBool::new(false));
                     std::thread::scope(|s| {
                         for _ in 0..2 {
                             s.spawn(|| loop {
                                 book::give_way(&sp);
-                                if sp.load(Ordering::Relaxed) {
+                                if sp.load(Ordering::Relaxed) || no_write.load(Ordering::Relaxed) {
                                     return;
                                 }
                                 let Some(Page::Remote(r)) = pages.get(next.fetch_add(1, Ordering::Relaxed)) else {
@@ -1478,6 +1486,9 @@ impl Download {
                                     Ok(_) => {}
                                     Err(e) => {
                                         elog!("download: {e}");
+                                        if cannot_write(&e) {
+                                            no_write.store(true, Ordering::Relaxed);
+                                        }
                                         errs.fetch_add(1, Ordering::Relaxed);
                                     }
                                 }
@@ -1485,6 +1496,11 @@ impl Download {
                         }
                     });
                     if sp.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if no_write.into_inner() {
+                        elog!("download {idc} chapter {order}: stopping, the storage takes no writes");
+                        bump(&|s| s.no_write = true);
                         break;
                     }
                     // A chapter listed short (an image the server could not give a place for)
@@ -1588,6 +1604,13 @@ fn get(dir: &Path, rest: &[String]) -> Result<(), String> {
 /// Whether a page's error is the disk being full (ENOSPC: "No space left on device").
 fn disk_full(e: &str) -> bool {
     e.contains("(os error 28)")
+}
+
+/// A write error that every page after it would meet too: the storage is full (28), read-only
+/// (30: after a filesystem error, or lent to a computer over USB), failing (5) or over quota
+/// (122). Not a network error, so asking again does not help.
+pub(crate) fn cannot_write(e: &str) -> bool {
+    ["(os error 28)", "(os error 30)", "(os error 5)", "(os error 122)"].iter().any(|c| e.contains(c))
 }
 
 /// What to do when the Kindle fills up: running again alone would fail the same way.
@@ -2659,6 +2682,26 @@ pub(crate) mod tests {
         let (_, whole) = chapter(Some(&c), &dir, &id, 1).unwrap();
         assert_eq!(whole.len(), 3);
         assert!(!edir.join(PART).exists() && edir.join("pages.tsv").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The Kindle's storage stops taking writes during a download (read-only after an error, or
+    /// lent to a computer): the download stops at once and says why, with the chapters left not
+    /// failed (they wait, as for low space), instead of failing every page of every chapter.
+    #[test]
+    fn a_download_stops_when_the_storage_cannot_be_written() {
+        let f = fake();
+        let dir = dl_dir(&f, "dl-read-only");
+        let id = "a".repeat(24);
+        crate::atomic::READ_ONLY.lock().unwrap().push(dir.join("cache"));
+        let d = Download::start(&dir, &id, vec![1, 2]).unwrap();
+        let st = finish(&d, 20);
+        crate::atomic::READ_ONLY.lock().unwrap().retain(|p| !p.starts_with(&dir));
+        assert!(st.no_write, "{st:?}");
+        assert_eq!((st.eps_done, st.eps_failed), (0, 0));
+        assert!(f.image_hits.lock().unwrap().len() <= 3, "went on downloading: {:?}", f.image_hits.lock().unwrap());
+        assert!(cannot_write("x: Read-only file system (os error 30)") && cannot_write("x: (os error 28)"));
+        assert!(!cannot_write("图片下载失败：network is unreachable"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
