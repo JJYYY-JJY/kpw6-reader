@@ -1048,7 +1048,8 @@ pub(crate) fn trim_reading_cache(dir: &Path, max: u64) -> (usize, u64) {
 const LOOKED_AT_KEPT: std::time::Duration = std::time::Duration::from_secs(3600);
 
 /// Comics only opened to their details online (comic.json and eps.tsv saved, no chapter read,
-/// not downloaded, not waiting in downloads.tsv), unchanged for `LOOKED_AT_KEPT`: their folders
+/// not downloaded, not waiting in downloads.tsv), unchanged for `LOOKED_AT_KEPT` (or since before
+/// the clock went back, `used_at`): their folders
 /// go, or every comic ever looked at would stay on the Kindle for good (and show in 已下载). One
 /// that cannot be looked at surely stays. How many went.
 fn sweep_looked_at(dir: &Path, comics: &[(String, PathBuf)]) -> usize {
@@ -1075,7 +1076,10 @@ fn sweep_looked_at(dir: &Path, comics: &[(String, PathBuf)]) -> usize {
             }
             times.push(e.metadata().and_then(|m| m.modified()).ok());
         }
-        if only_details && times.iter().all(|t| t.is_some_and(|t| t < old)) && std::fs::remove_dir_all(cdir).is_ok() {
+        if only_details
+            && times.iter().all(|t| t.is_some_and(|t| used_at(t) < old))
+            && std::fs::remove_dir_all(cdir).is_ok()
+        {
             n += 1;
         }
     }
@@ -2887,6 +2891,21 @@ pub(crate) mod tests {
         assert_eq!(trim_reading_cache(&dir, 2999), (1, 1000));
         assert!(!dir.join("cache/aaa/1").exists(), "a chapter read before the clock went back stayed");
         assert!(dir.join("cache/aaa/2").exists() && dir.join("cache/aaa/3").exists());
+
+        // A comic only looked at before the clock went back is cleaned away too; one looked at
+        // since still waits its hour.
+        for (id, at) in [("b".repeat(24), ahead(30 * 86400)), ("c".repeat(24), now)] {
+            let cdir = dir.join("cache").join(&id);
+            std::fs::create_dir_all(&cdir).unwrap();
+            for f in ["comic.json", "eps.tsv"] {
+                std::fs::write(cdir.join(f), "{}").unwrap();
+                std::fs::File::open(cdir.join(f)).unwrap().set_modified(at).unwrap();
+            }
+            std::fs::File::open(&cdir).unwrap().set_modified(at).unwrap();
+        }
+        trim_reading_cache(&dir, 0);
+        assert!(!dir.join("cache").join("b".repeat(24)).exists(), "looked at before the clock went back, kept");
+        assert!(dir.join("cache").join("c".repeat(24)).exists(), "looked at just now, cleaned");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
