@@ -22,7 +22,8 @@ Anything about the screen, touch, refresh timing, memory pressure next to the Ki
 ## Workflow
 
 - Every change goes through a pull request to `main`. Direct pushes and force-pushes to `main` are refused by the ruleset.
-- Required checks: `fmt`, `test`, `clippy`, `kindle-build` (.github/workflows/ci.yml); `kindle-build` also runs the test suite on armv7 under qemu. PRs merge by squash with auto-merge once they pass. CI runs on pull requests only (Actions minutes are a monthly allowance on a private repo), so keep pushes to a PR few: run the host checks before pushing.
+- Required checks: `fmt`, `test`, `clippy`, `kindle-build` (.github/workflows/ci.yml); `kindle-build` also runs the test suite on armv7 under qemu. PRs merge by squash with auto-merge once they pass. CI runs on pull requests and on each push to `main` (so main's caches serve the pull requests); keep pushes to a PR few anyway and run the host checks before pushing.
+- `audit` (.github/workflows/audit.yml) runs `cargo audit` weekly, on demand and when `Cargo.lock` changes. It is not a required check: when it fails, upgrade the crate it names in a PR of its own.
 - The backlog is the open issues labeled `claude`. A scheduled routine works them one at a time, lowest number first unless an issue says otherwise; one issue per PR, with `Fixes #N` in the description.
 - For a bug fix, add a test that fails before the fix and passes after it.
 - Never skip, disable or weaken a test or a check to get CI green.
