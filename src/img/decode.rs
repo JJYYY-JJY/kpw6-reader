@@ -694,7 +694,7 @@ fn rgb_chroma_of(px: &[u8], stride: usize, w: usize, h: usize, bpp: usize) -> Ve
     for (cy, o) in out.chunks_exact_mut(cw * 2).enumerate() {
         let r0 = &px[2 * cy * stride..];
         let r1 = if 2 * cy + 1 < h { &px[(2 * cy + 1) * stride..] } else { r0 };
-        for (cx, o) in o.chunks_exact_mut(2).enumerate() {
+        for (cx, o) in o.as_chunks_mut::<2>().0.iter_mut().enumerate() {
             let x0 = 2 * cx * bpp;
             let x1 = if 2 * cx + 1 < w { x0 + bpp } else { x0 };
             let (mut r, mut g, mut b) = (0i32, 0i32, 0i32);
@@ -771,7 +771,9 @@ fn png_gray(buf: &[u8], stride: usize, w: usize, h: usize, bpp: usize) -> Vec<u8
         match bpp {
             1 => px.extend_from_slice(row),
             2 => px.extend(
-                row.chunks_exact(2)
+                row.as_chunks::<2>()
+                    .0
+                    .iter()
                     .map(|p| ((p[0] as u32 * p[1] as u32 + 255 * (255 - p[1] as u32) + 127) / 255) as u8),
             ),
             _ => px.extend(rgb_to_gray(row, bpp)),
@@ -946,11 +948,11 @@ fn y_to_gray(y: u8) -> u8 {
 /// which measured ~3 ms faster than one core.
 fn y_plane_to_gray(px: &mut [u8]) {
     fn run(px: &mut [u8]) {
-        let mut chunks = px.chunks_exact_mut(16);
-        for c in &mut chunks {
+        let (chunks, rest) = px.as_chunks_mut::<16>();
+        for c in chunks {
             c.iter_mut().for_each(|v| *v = y_to_gray(*v));
         }
-        chunks.into_remainder().iter_mut().for_each(|v| *v = y_to_gray(*v));
+        rest.iter_mut().for_each(|v| *v = y_to_gray(*v));
     }
     if px.len() < 1 << 20 {
         return run(px);
@@ -1099,7 +1101,7 @@ mod tests {
         let data = fixture("strip420.jpg");
         let planes = |c: &[u8], w: usize, h: usize| -> [Gray; 2] {
             let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
-            [0, 1].map(|k| Gray { w: cw, h: ch, px: c.chunks_exact(2).map(|p| p[k]).collect() })
+            [0, 1].map(|k| Gray { w: cw, h: ch, px: c.as_chunks::<2>().0.iter().map(|p| p[k]).collect() })
         };
         let (g, c) = decode_page(&data, WebpDecoder::Libwebp, true).unwrap();
         assert!(g.w % 2 == 0 && g.h % 2 == 0 && !c.is_empty());
@@ -1167,7 +1169,9 @@ mod tests {
 
     /// The same fixed-point Rec.601 luma as csrc/jpeg_gray.c (and libjpeg's rgb_gray_convert).
     fn luma(rgb: &[u8]) -> Vec<u8> {
-        rgb.chunks_exact(3)
+        rgb.as_chunks::<3>()
+            .0
+            .iter()
             .map(|p| ((19595 * p[0] as u32 + 38470 * p[1] as u32 + 7471 * p[2] as u32 + 32768) >> 16) as u8)
             .collect()
     }

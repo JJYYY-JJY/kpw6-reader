@@ -275,7 +275,7 @@ impl TouchDevice {
                 Ok(0) => break,
                 Ok(n) => {
                     let fd = self.file.as_raw_fd();
-                    for rec in buf[..n].chunks_exact(EV_SIZE) {
+                    for rec in buf[..n].as_chunks::<EV_SIZE>().0 {
                         let (ty, code, value, ts) = parse_event(rec);
                         self.contacts.feed(ty, code, value, ts, &mut out, |c| c.resync_from(fd))?;
                     }

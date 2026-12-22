@@ -436,14 +436,14 @@ fn resample_generic(img: &Gray, r: Rect, tx: &Taps, ty: &Taps, dw: usize, dh: us
 pub fn histogram(img: &Gray) -> [u32; 256] {
     let mut t = [[0u32; 256]; 4];
     for row in img.px.chunks_exact(img.w.max(1)).step_by(2) {
-        let mut q = row.chunks_exact(4);
-        for c in &mut q {
+        let (q, rest) = row.as_chunks::<4>();
+        for c in q {
             t[0][c[0] as usize] += 1;
             t[1][c[1] as usize] += 1;
             t[2][c[2] as usize] += 1;
             t[3][c[3] as usize] += 1;
         }
-        q.remainder().iter().for_each(|&v| t[0][v as usize] += 1);
+        rest.iter().for_each(|&v| t[0][v as usize] += 1);
     }
     let mut h = [0u32; 256];
     for (i, v) in h.iter_mut().enumerate() {
@@ -769,11 +769,11 @@ impl Packed {
             t
         };
         let mut px = Vec::with_capacity(g.px.len().div_ceil(2));
-        let mut pairs = g.px.chunks_exact(2);
-        for p in &mut pairs {
+        let (pairs, rest) = g.px.as_chunks::<2>();
+        for p in pairs {
             px.push(LEVEL[p[0] as usize] | LEVEL[p[1] as usize] << 4);
         }
-        if let [last] = pairs.remainder() {
+        if let [last] = rest {
             px.push(LEVEL[*last as usize]);
         }
         Packed { w: g.w, h: g.h, px, dark: dark_permille(g) }
@@ -794,7 +794,7 @@ impl Packed {
         let n = self.w * self.h;
         (out.w, out.h) = (self.w, self.h);
         out.px.resize(self.px.len() * 2, 0);
-        for (o, &b) in out.px.chunks_exact_mut(2).zip(&self.px) {
+        for (o, &b) in out.px.as_chunks_mut::<2>().0.iter_mut().zip(&self.px) {
             o.copy_from_slice(&PAIR[b as usize]);
         }
         out.px.truncate(n);

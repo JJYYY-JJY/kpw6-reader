@@ -61,7 +61,7 @@ pub fn decode(data: &[u8], check: impl Fn(usize, usize, u64) -> Result<(), Strin
     let (w, h) = (sw.max(left + fw), sh.max(top + fh));
     check(w, h, w as u64 * h as u64 + fw as u64 * fh as u64)?;
     let mut gray = [255u8; 256];
-    for (g, c) in gray.iter_mut().zip(table.chunks_exact(3)) {
+    for (g, c) in gray.iter_mut().zip(table.as_chunks::<3>().0) {
         *g = ((77 * c[0] as u32 + 150 * c[1] as u32 + 29 * c[2] as u32 + 128) >> 8) as u8;
     }
     if let Some(t) = transparent {
@@ -220,7 +220,9 @@ mod tests {
             let g = decode(&std::fs::read(dir().join(format!("{f}.gif"))).unwrap(), ok).unwrap();
             let rgb = std::fs::read(dir().join(format!("{f}.rgb"))).unwrap();
             let want: Vec<u8> = rgb
-                .chunks_exact(3)
+                .as_chunks::<3>()
+                .0
+                .iter()
                 .map(|c| ((77 * c[0] as u32 + 150 * c[1] as u32 + 29 * c[2] as u32 + 128) >> 8) as u8)
                 .collect();
             assert_eq!(g.w * g.h, want.len(), "{f}");

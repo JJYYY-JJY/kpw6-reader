@@ -33,7 +33,7 @@ use sevenz_rust2::{Archive, BlockDecoder, EncoderMethod, Error, Password};
 const HEADER_LIMIT_KB: usize = 16 << 10;
 /// Largest decoder dictionary (LZMA, LZMA2) a book may need: 7-Zip's level 7 (Maximum) uses
 /// 32 MiB, its default 16 MiB. The decoder's window grows by doubling, so decoding takes about
-/// twice this at its peak (armv7, `kpw6 bench`: +31 MB for 16 MiB, +66 MB for 32 MiB, +134 MB
+/// twice this at its peak (armv7, `kpw6 bench`: +34 MB for 16 MiB, +66 MB for 32 MiB, +134 MB
 /// for 64 MiB over the same pages in a CBZ); 64 MiB (level 9, Ultra) would leave too little of
 /// the ~370 MB free next to the page decodes.
 pub(crate) const MAX_DICT: u64 = 32 << 20;
