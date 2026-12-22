@@ -382,7 +382,14 @@ fn find_updates(c: &pica::Client, recent: &[Comic]) -> Result<Vec<Comic>, String
             hs.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(pica::other("线程崩了")))).collect()
         });
         for r in got {
-            all.extend(r.map_err(err)?.comics);
+            // A page after the first that does not come (asked again already): the updates the
+            // others show are still found; only its 20 are not looked at this time. A lost login
+            // is said.
+            match r {
+                Ok(l) => all.extend(l.comics),
+                Err(e @ pica::Error::Auth(_)) => return Err(err(e)),
+                Err(e) => elog!("updates: a page of favourites not had: {e}"),
+            }
         }
     }
     let mut ids = HashSet::new();
@@ -5336,6 +5343,57 @@ mod tests {
         assert_eq!(orders(&a), (false, (1..=45).collect::<Vec<_>>()));
         assert_eq!(std::fs::read_to_string(&eps_file).unwrap(), pica_cli::eps_text(&all));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 追更 pages through 我的收藏, one request for 20 favourites (it cannot know which have new
+    /// chapters without them all). A page of them that does not come costs only its 20: what the
+    /// others show is still found.
+    #[test]
+    fn updates_found_though_a_page_of_favourites_fails() {
+        use std::io::{Read, Write};
+        use std::sync::atomic::AtomicUsize;
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let api = format!("http://{}/", l.local_addr().unwrap());
+        let asked = Arc::new(AtomicUsize::new(0));
+        let n = asked.clone();
+        let id = |i: usize| format!("{i:024x}");
+        std::thread::spawn(move || {
+            for mut s in l.incoming().flatten() {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match s.read(&mut tmp) {
+                        Ok(0) | Err(_) => break,
+                        Ok(k) => buf.extend_from_slice(&tmp[..k]),
+                    }
+                }
+                n.fetch_add(1, Ordering::SeqCst);
+                let head = String::from_utf8_lossy(&buf);
+                let page: usize =
+                    head.split("page=").nth(1).and_then(|t| t.split(' ').next()?.parse().ok()).unwrap_or(1);
+                // 60 favourites, each now at 5 chapters; page 2 never comes.
+                let (status, body) = if page == 2 {
+                    (500, r#"{"code":500,"message":"oops"}"#.to_string())
+                } else {
+                    let docs: Vec<serde_json::Value> = ((page - 1) * 20..page * 20)
+                        .map(|i| serde_json::json!({ "_id": format!("{i:024x}"), "title": format!("收藏 {i}"), "epsCount": 5 }))
+                        .collect();
+                    let data = serde_json::json!({ "comics": { "docs": docs, "page": page, "pages": 3, "total": 60 } });
+                    (200, serde_json::json!({ "code": 200, "message": "success", "data": data }).to_string())
+                };
+                let resp =
+                    format!("HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+        let c = pica::Client::new(pica::Net { api, ..pica::Net::default() }, Some("t".into())).unwrap();
+        // Read at 3 chapters: one on each page.
+        let recent: Vec<Comic> = [5, 25, 45].iter().map(|&i| Comic { id: id(i), eps: 3, ..Comic::default() }).collect();
+        let up = find_updates(&c, &recent).unwrap();
+        let mut got: Vec<String> = up.into_iter().map(|c| c.id).collect();
+        got.sort();
+        assert_eq!(got, [id(5), id(45)]);
+        assert_eq!(asked.load(Ordering::SeqCst), 3, "one request a page of 20");
     }
 
     /// A comic only opened to its details online (no chapter read or downloaded): not in 已下载,
