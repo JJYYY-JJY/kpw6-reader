@@ -808,9 +808,20 @@ impl Client {
     /// All chapters, oldest first. The first page says how many pages there are; the rest
     /// (40 chapters each) are fetched EPS_THREADS at a time.
     pub fn eps(&self, id: &str) -> Result<Vec<Ep>> {
+        match self.eps_part(id)? {
+            (all, None) => Ok(all),
+            (_, Some(e)) => Err(e),
+        }
+    }
+
+    /// All chapters, oldest first, as far as they came: when a page after the first fails, the
+    /// chapters of the others, and that page's error. (Each page lists its chapters by their own
+    /// numbers, so those that came are right; only the missing page's are not there.)
+    pub fn eps_part(&self, id: &str) -> Result<(Vec<Ep>, Option<Error>)> {
         check_id(id)?;
         let get = |page: u64| eps_from(&self.call("GET", &format!("comics/{id}/eps?page={page}"), None)?);
         let (mut all, pages) = get(1)?;
+        let mut failed = None;
         let rest: Vec<u64> = (2..=pages.min(200)).collect();
         for batch in rest.chunks(EPS_THREADS) {
             let got: Vec<Result<(Vec<Ep>, u64)>> = std::thread::scope(|s| {
@@ -818,12 +829,15 @@ impl Client {
                 hs.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(other("线程崩了")))).collect()
             });
             for r in got {
-                all.extend(r?.0);
+                match r {
+                    Ok((eps, _)) => all.extend(eps),
+                    Err(e) => failed = failed.or(Some(e)),
+                }
             }
         }
         all.sort_by_key(|e| e.order);
         all.dedup_by_key(|e| e.order);
-        Ok(all)
+        Ok((all, failed))
     }
 
     /// All images of chapter `order` (1 = oldest), the chapter's title, and whether some are

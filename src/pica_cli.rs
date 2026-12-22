@@ -2006,6 +2006,23 @@ pub(crate) mod tests {
                             j(
                                 serde_json::json!({ "code": 200, "message": "success", "data": { "comics": { "docs": docs, "total": 40, "limit": 20, "page": page, "pages": 2 } } }),
                             )
+                        } else if path == format!("comics/{}", "e".repeat(24)) {
+                            j(
+                                serde_json::json!({ "code": 200, "message": "success", "data": { "comic": { "_id": "e".repeat(24), "title": "Comic E", "epsCount": 45 } } }),
+                            )
+                        } else if let Some(q) = path.strip_prefix(&format!("comics/{}/eps?page=", "e".repeat(24))) {
+                            // 45 chapters, 40 a page, newest first; the second page always fails.
+                            if q == "1" {
+                                let docs: Vec<serde_json::Value> = (6..=45)
+                                    .rev()
+                                    .map(|o| serde_json::json!({ "title": format!("第{o}话"), "order": 1 }))
+                                    .collect();
+                                j(
+                                    serde_json::json!({ "code": 200, "message": "success", "data": { "eps": { "docs": docs, "total": 45, "limit": 40, "page": 1, "pages": 2 } } }),
+                                )
+                            } else {
+                                (500, "application/json", br#"{"code":500,"message":"oops"}"#.to_vec())
+                            }
                         } else if path == "comics/aaaaaaaaaaaaaaaaaaaaaaaa" {
                             j(
                                 serde_json::json!({ "code": 200, "message": "success", "data": { "comic": { "_id": "aaaaaaaaaaaaaaaaaaaaaaaa", "title": "Comic A", "epsCount": 2 } } }),
