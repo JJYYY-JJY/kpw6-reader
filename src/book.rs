@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 
 /// Largest page we will read or inflate (a 40 Mpx JPEG is far below this).
-const MAX_PAGE_BYTES: u64 = 64 << 20;
+pub(crate) const MAX_PAGE_BYTES: u64 = 64 << 20;
 /// Size of an archive's list of files (its central directory) that is read at all.
 const MAX_CENTRAL_DIRECTORY: u64 = 16 << 20;
 /// Bytes of an EPUB's documents (container, package, spine pages) read to find its pages in order.
@@ -60,6 +60,11 @@ pub fn identity(pages: &[Page]) -> String {
                 eat(&e.crc.to_le_bytes());
                 eat(&e.usize.to_le_bytes());
             }
+            Page::SevenZ(_, e) => {
+                eat(e.name.as_bytes());
+                eat(&e.crc.to_le_bytes());
+                eat(&e.size.to_le_bytes());
+            }
             Page::Remote(_) => return String::new(),
         }
         eat(b"\0");
@@ -72,6 +77,8 @@ pub fn identity(pages: &[Page]) -> String {
 pub enum Page {
     File(PathBuf),
     Zip(Arc<PathBuf>, Arc<Entry>),
+    /// A page of a 7z book (src/sevenz.rs).
+    SevenZ(Arc<crate::sevenz::Book>, Arc<crate::sevenz::Entry>),
     Remote(Arc<Remote>),
 }
 
@@ -339,6 +346,7 @@ impl Page {
         match self {
             Page::File(p) => p.to_string_lossy().into_owned(),
             Page::Zip(z, e) => format!("{}:{}", z.to_string_lossy(), e.name),
+            Page::SevenZ(b, e) => format!("{}:{}", b.path().to_string_lossy(), e.name),
             Page::Remote(r) => r.name.clone(),
         }
     }
@@ -348,6 +356,10 @@ impl Page {
         match self {
             Page::File(p) => p.file_name().unwrap_or(p.as_os_str()).to_string_lossy().into_owned(),
             Page::Zip(z, e) => format!("{}:{}", z.file_name().unwrap_or(z.as_os_str()).to_string_lossy(), e.name),
+            Page::SevenZ(b, e) => {
+                let z = b.path();
+                format!("{}:{}", z.file_name().unwrap_or(z.as_os_str()).to_string_lossy(), e.name)
+            }
             Page::Remote(r) => r.name.clone(),
         }
     }
@@ -357,6 +369,7 @@ impl Page {
         match self {
             Page::File(p) => read_file(p),
             Page::Zip(z, e) => read_entry(z, e).map_err(|m| format!("{}: {m}", self.name())),
+            Page::SevenZ(b, e) => b.read(e).map_err(|m| format!("{}: {m}", self.name())),
             Page::Remote(r) => r.read(),
         }
     }
@@ -378,6 +391,14 @@ pub fn open(args: &[String]) -> Result<Vec<Page>, String> {
             files.sort_by(|x, y| natural_cmp(&x.to_string_lossy(), &y.to_string_lossy()));
             pages.extend(files.into_iter().map(Page::File));
         } else if has_ext(a, &ARCHIVE_EXT) || has_ext(a, &OTHER_ARCHIVE_EXT) {
+            if is_7z_file(p) {
+                let (book, entries) = crate::sevenz::open(p).map_err(|e| format!("{a}: {e}"))?;
+                pages.extend(entries.into_iter().map(|e| Page::SevenZ(book.clone(), Arc::new(e))));
+                if pages.len() == n0 {
+                    return Err(format!("{a}: no JPEG, WebP, PNG or GIF pages"));
+                }
+                continue;
+            }
             let z = Arc::new(p.to_path_buf());
             // A RAR or 7z (a CBR as it says, or one named .cbz): said so, rather than as a ZIP
             // that is broken.
@@ -437,13 +458,23 @@ pub fn unreadable(path: &Path) -> Option<String> {
     if !has_ext(&name, &ARCHIVE_EXT) && !has_ext(&name, &OTHER_ARCHIVE_EXT) {
         return None;
     }
+    if is_7z_file(path) {
+        return crate::sevenz::open(path).err();
+    }
     match read_central_directory(path) {
         Ok(all) => unreadable_why(&all),
         Err(_) => other_format(path).map(format_note),
     }
 }
 
-const LOCKED_NOTE: &str = "图片加了密码，这里读不了：在电脑上解压后重新打包，不要设密码";
+/// The file at `path` is a 7z (by its first bytes, whatever its name).
+fn is_7z_file(path: &Path) -> bool {
+    use std::io::Read;
+    let mut head = [0u8; 6];
+    std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut head)).is_ok() && crate::sevenz::is_7z(&head)
+}
+
+pub(crate) const LOCKED_NOTE: &str = "图片加了密码，这里读不了：在电脑上解压后重新打包，不要设密码";
 
 /// A page packed with compression method `m` (not stored or deflate), and what to do.
 fn method_note(m: u16) -> String {
@@ -500,7 +531,8 @@ pub fn give_way(stop: &std::sync::atomic::AtomicBool) {
 pub const ARCHIVE_EXT: [&str; 3] = ["cbz", "zip", "epub"];
 
 /// Archives named as RAR, 7-Zip or TAR (CBR, CB7, CBT). Listed on the shelf all the same: one
-/// that is a ZIP inside (often the case) opens as one; the others say why they do not.
+/// that is a ZIP inside (often the case) opens as one, and so does a 7z (src/sevenz.rs); the
+/// others say why they do not.
 pub const OTHER_ARCHIVE_EXT: [&str; 6] = ["cbr", "rar", "cb7", "7z", "cbt", "tar"];
 
 /// The format of an archive read nowhere here (RAR, 7z or TAR), by its first bytes; for one too
@@ -1251,7 +1283,7 @@ unsafe extern "C" {
 }
 
 /// CRC-32 (IEEE, as used by ZIP); hardware crc32 instructions on the A53 (src/img/simd.c).
-fn crc32(data: &[u8]) -> u32 {
+pub(crate) fn crc32(data: &[u8]) -> u32 {
     // SAFETY: reads exactly data.len() bytes from data.
     unsafe { kpw6_crc32(0, data.as_ptr(), data.len()) }
 }

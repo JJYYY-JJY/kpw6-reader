@@ -2853,6 +2853,8 @@ impl App {
                             "图片"
                         } else if book::has_ext(&it.path.to_string_lossy(), &["epub"]) {
                             "EPUB"
+                        } else if book::other_format(&it.path) == Some("7z") {
+                            "CB7"
                         } else {
                             "CBZ"
                         };
@@ -4758,7 +4760,7 @@ mod tests {
             author: "作者".into(),
             eps: 3,
             pages: 60,
-            finished: i % 2 == 0,
+            finished: i.is_multiple_of(2),
             likes: 10 * i as u64,
             categories: vec!["長篇".into(), "全彩".into()],
             tags: vec!["标签一".into(), "標籤二".into()],
@@ -6804,11 +6806,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Books copied over as RAR or 7-Zip archives (CBR, CB7), or a CBZ that is really a RAR
-    /// inside: listed on the shelf, said there not to open and why, and tapped, what to do. A
-    /// CBR that is a ZIP inside (common) opens as one.
+    /// Books copied over as RAR archives (CBR), a CBZ that is really a RAR inside, or a CB7 cut
+    /// short: listed on the shelf, said there not to open and why, and tapped, what to do. A
+    /// CBR that is a ZIP inside (common) opens as one, and a whole CB7 as a 7z.
     #[test]
-    fn rar_and_7z_books_on_the_shelf_say_they_cannot_be_read() {
+    fn rar_and_broken_7z_books_on_the_shelf_say_they_cannot_be_read() {
         if Fonts::for_test().is_none() {
             return;
         }
@@ -6821,6 +6823,7 @@ mod tests {
         std::fs::write(shelf.join("c.cb7"), b"7z\xbc\xaf\x27\x1c the rest of a 7-Zip archive").unwrap();
         std::fs::write(shelf.join("d.cbr"), crate::book::tests::zip(&[("1.png", b"png", false)])).unwrap();
         std::fs::write(shelf.join("e.cbz"), rar).unwrap();
+        std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/7z/book.cb7"), shelf.join("f.cb7")).unwrap();
         // A folder holding only RAR books is still a folder on the shelf.
         std::fs::write(shelf.join("Series").join("v1.rar"), rar).unwrap();
         let mut a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
@@ -6829,7 +6832,7 @@ mod tests {
         let Some(View::List(l)) = a.stack.last() else { panic!("no shelf") };
         let rows: Vec<(String, String)> = l.items.iter().map(|c| (c.title.clone(), c.author.clone())).collect();
         let names: Vec<&str> = rows.iter().map(|r| r.0.as_str()).collect();
-        assert_eq!(names, ["Series", "b", "c", "d", "e"], "{rows:?}");
+        assert_eq!(names, ["Series", "b", "c", "d", "e", "f"], "{rows:?}");
         for (k, f) in [(1, "RAR"), (2, "7z"), (4, "RAR")] {
             assert!(rows[k].1.contains(&format!("{f} 格式")), "{rows:?}");
             let e = a.act(Act::Open(k)).err().unwrap();
@@ -6837,6 +6840,9 @@ mod tests {
         }
         assert!(rows[3].1.contains("1 页"), "{rows:?}");
         let e = a.act(Act::Open(3)).err().unwrap();
+        assert!(e.contains("没有屏幕"), "{e}");
+        assert!(rows[5].1.starts_with("CB7 · 3 页"), "{rows:?}");
+        let e = a.act(Act::Open(5)).err().unwrap();
         assert!(e.contains("没有屏幕"), "{e}");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -7798,7 +7804,7 @@ mod tests {
                 a.act(Act::Next).unwrap();
             }
             a.act(Act::Sort).unwrap();
-            let id = if k % 2 == 0 { "8".repeat(24) } else { "9".repeat(24) };
+            let id = if k.is_multiple_of(2) { "8".repeat(24) } else { "9".repeat(24) };
             a.open_comic(&id).unwrap();
             a.render();
             a.act(Act::Back).unwrap();

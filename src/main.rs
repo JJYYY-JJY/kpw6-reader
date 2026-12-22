@@ -100,6 +100,7 @@ mod pica_ui;
 mod pinyin;
 mod progress;
 mod settings;
+mod sevenz;
 mod shelf;
 mod ui;
 

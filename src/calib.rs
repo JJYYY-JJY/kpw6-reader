@@ -37,7 +37,7 @@ pub fn stripes(w: usize, h: usize, period: usize, vertical: bool) -> Gray {
     let px = (0..w * h)
         .map(|i| {
             let c = if vertical { i % w } else { i / w };
-            if (c / half) % 2 == 0 {
+            if (c / half).is_multiple_of(2) {
                 0
             } else {
                 255
@@ -49,7 +49,7 @@ pub fn stripes(w: usize, h: usize, period: usize, vertical: bool) -> Gray {
 
 /// One-pixel checkerboard.
 pub fn checker(w: usize, h: usize) -> Gray {
-    let px = (0..w * h).map(|i| if (i % w + i / w) % 2 == 0 { 0 } else { 255 }).collect();
+    let px = (0..w * h).map(|i| if (i % w + i / w).is_multiple_of(2) { 0 } else { 255 }).collect();
     Gray { w, h, px }
 }
 

@@ -138,17 +138,17 @@ pub fn apply(img: &mut Gray, chroma: &[u8], a: i32, b: i32) {
     let w = img.w;
     let mut off = vec![0i16; cw];
     for cy in 0..ch {
-        for (o, c) in off.iter_mut().zip(chroma[cy * cw * 2..(cy + 1) * cw * 2].chunks_exact(2)) {
+        for (o, c) in off.iter_mut().zip(chroma[cy * cw * 2..(cy + 1) * cw * 2].as_chunks::<2>().0) {
             *o = ((a * (c[0] as i32 - 128) + b * (c[1] as i32 - 128) + 8) >> 4) as i16;
         }
         for y in 2 * cy..(2 * cy + 2).min(img.h) {
             let row = &mut img.px[y * w..(y + 1) * w];
-            let mut pairs = row.chunks_exact_mut(2);
-            for (p, &o) in (&mut pairs).zip(&off) {
+            let (pairs, rest) = row.as_chunks_mut::<2>();
+            for (p, &o) in pairs.iter_mut().zip(&off) {
                 p[0] = (p[0] as i16 + o).clamp(0, 255) as u8;
                 p[1] = (p[1] as i16 + o).clamp(0, 255) as u8;
             }
-            if let Some(last) = pairs.into_remainder().first_mut() {
+            if let Some(last) = rest.first_mut() {
                 *last = (*last as i16 + off[cw - 1]).clamp(0, 255) as u8;
             }
         }
