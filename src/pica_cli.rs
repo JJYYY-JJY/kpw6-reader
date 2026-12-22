@@ -857,6 +857,24 @@ pub(crate) fn complete_eps(dir: &Path, id: &str) -> HashSet<u64> {
         .collect()
 }
 
+/// Chapters of comic `id` listed short (a `PART` list, no pages.tsv) with at least one of their
+/// images here: they read offline, but are not complete.
+pub(crate) fn part_eps(dir: &Path, id: &str) -> HashSet<u64> {
+    let cdir = dir.join("cache").join(id);
+    let Ok(rd) = std::fs::read_dir(&cdir) else { return HashSet::new() };
+    rd.flatten()
+        .filter_map(|e| e.file_name().to_str().and_then(|n| n.parse::<u64>().ok()))
+        .filter(|order| {
+            let edir = cdir.join(order.to_string());
+            if edir.join("pages.tsv").exists() {
+                return false;
+            }
+            let Ok(text) = crate::atomic::read_text(&edir.join(PART)) else { return false };
+            text.lines().skip(1).filter_map(page_entry).any(|(f, _)| book::cached_whole(&edir.join(f)))
+        })
+        .collect()
+}
+
 /// Bytes an ordinary writer may still use on the filesystem holding `path`.
 pub(crate) fn free_bytes(path: &Path) -> Option<u64> {
     use std::os::unix::ffi::OsStrExt;

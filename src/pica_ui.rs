@@ -220,6 +220,9 @@ struct ComicView {
     liked: Option<bool>,
     /// Chapters fully in the cache.
     done: HashSet<u64>,
+    /// Chapters listed short with some of their images here (`pica_cli::part_eps`): they read
+    /// offline, but are not complete.
+    part: HashSet<u64>,
     /// How many comments it has (as the details say).
     comments: u64,
     /// The chapters newest first (倒序).
@@ -2343,6 +2346,11 @@ impl App {
             let mark = Rect::new(r.x + r.w - 26, r.y + 10, 16, 16);
             if v.done.contains(&e.order) {
                 ui::fill(&mut self.canvas, mark, if dark { WHITE } else { BLACK });
+            } else if v.part.contains(&e.order) && !pending.contains(&e.order) {
+                // Part of it here (listed short): the square half filled.
+                let ink = if dark { WHITE } else { BLACK };
+                ui::frame(&mut self.canvas, mark, 3, ink);
+                ui::fill(&mut self.canvas, Rect { w: mark.w / 2, ..mark }, ink);
             } else if pending.contains(&e.order) {
                 ui::frame(&mut self.canvas, mark, 3, if dark { WHITE } else { BLACK });
             }
@@ -3154,12 +3162,20 @@ impl App {
                     .unwrap_or_default();
                 let mut eps = saved_eps();
                 if eps.is_empty() {
-                    let mut here: Vec<u64> = pica_cli::complete_eps(&self.dir, id).into_iter().collect();
+                    // The complete chapters, and those listed short with something come of them
+                    // (they read offline too, marked as not complete).
+                    let mut here: Vec<u64> = pica_cli::complete_eps(&self.dir, id)
+                        .into_iter()
+                        .chain(pica_cli::part_eps(&self.dir, id))
+                        .collect();
                     here.sort_unstable();
+                    here.dedup();
                     eps = here
                         .into_iter()
                         .map(|order| {
-                            let title = crate::atomic::read_text(&cdir.join(order.to_string()).join("pages.tsv"))
+                            let edir = cdir.join(order.to_string());
+                            let title = crate::atomic::read_text(&edir.join("pages.tsv"))
+                                .or_else(|_| crate::atomic::read_text(&edir.join(pica_cli::PART)))
                                 .ok()
                                 .and_then(|t| t.lines().next()?.strip_prefix("title\t").map(|s| s.trim().to_string()))
                                 .filter(|t| !t.is_empty())
@@ -3188,7 +3204,9 @@ impl App {
             .and_then(pica::iso_secs)
             .map(|s| updated_label(crate::menu::local_ymd(Some(s)), crate::menu::local_ymd(None)))
             .unwrap_or_default();
-        let mut v = ComicView { comic, desc, eps, screen: 0, offline, fav, liked, done, comments, rev: false, updated };
+        let part = pica_cli::part_eps(&self.dir, id);
+        let mut v =
+            ComicView { comic, desc, eps, screen: 0, offline, fav, liked, done, part, comments, rev: false, updated };
         self.focus_last(&mut v);
         self.stack.push(View::Comic(v));
         Ok(())
@@ -4045,9 +4063,9 @@ impl App {
             return Ok(());
         }
         if st.finished {
-            let done = pica_cli::complete_eps(&self.dir, &id);
+            let (done, part) = (pica_cli::complete_eps(&self.dir, &id), pica_cli::part_eps(&self.dir, &id));
             if let Some(View::Comic(v)) = self.stack.last_mut() {
-                v.done = done;
+                (v.done, v.part) = (done, part);
             }
             self.render();
             return self.present(false);
@@ -4184,6 +4202,7 @@ impl App {
             self.focus_last(&mut v);
             // Chapters read in full (or downloaded meanwhile) are here now.
             v.done = pica_cli::complete_eps(&self.dir, &v.comic.id);
+            v.part = pica_cli::part_eps(&self.dir, &v.comic.id);
             self.stack.push(View::Comic(v));
         }
         self.say_low_space();
@@ -5526,6 +5545,7 @@ mod tests {
                 fav: Some(true),
                 liked: None,
                 done: HashSet::new(),
+                part: HashSet::new(),
                 comments: 0,
                 rev: false,
                 updated: String::new(),
@@ -5587,6 +5607,7 @@ mod tests {
                 fav: None,
                 liked: None,
                 done: HashSet::new(),
+                part: HashSet::new(),
                 comments: 0,
                 rev: false,
                 updated: String::new(),
@@ -5984,6 +6005,7 @@ mod tests {
             fav: Some(true),
             liked: None,
             done: HashSet::new(),
+            part: HashSet::new(),
             comments: 0,
             rev: false,
             updated: String::new(),
@@ -6072,6 +6094,7 @@ mod tests {
                 fav: None,
                 liked: None,
                 done: HashSet::new(),
+                part: HashSet::new(),
                 comments: 0,
                 rev: false,
                 updated: String::new(),
@@ -6165,6 +6188,7 @@ mod tests {
             fav: None,
             liked: None,
             done: HashSet::new(),
+            part: HashSet::new(),
             comments: 40,
             rev: false,
             updated: String::new(),
@@ -6879,6 +6903,7 @@ mod tests {
             fav: None,
             liked: None,
             done: HashSet::new(),
+            part: HashSet::new(),
             comments: 0,
             rev: false,
             updated: String::new(),
@@ -6928,6 +6953,7 @@ mod tests {
             fav: None,
             liked: None,
             done: HashSet::new(),
+            part: HashSet::new(),
             comments: 0,
             rev: false,
             updated: String::new(),
@@ -7096,12 +7122,25 @@ mod tests {
         std::fs::create_dir_all(cdir.join("2")).unwrap();
         std::fs::write(cdir.join("2").join("pages.tsv"), "title\tB\n0001.jpg\thttp://x/2\n").unwrap();
         std::fs::write(cdir.join("comic.json"), "{damaged").unwrap();
+        // Listed short (an image the server gave without media): what came reads, so it is
+        // offered, marked as not complete; one listed short with nothing come is not.
+        for (order, have) in [(4, true), (5, false)] {
+            let edir = cdir.join(order.to_string());
+            std::fs::create_dir_all(&edir).unwrap();
+            if have {
+                std::fs::write(edir.join("0001.jpg"), [0u8; 3000]).unwrap();
+            }
+            std::fs::write(edir.join(pica_cli::PART), "title\t缺页\n0001.jpg\thttp://x/4\n").unwrap();
+        }
         let mut a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
         a.open_comic(id).unwrap();
         let Some(View::Comic(v)) = a.stack.last() else { panic!("no comic view") };
         assert!(v.offline && v.comic.title == id);
         let eps: Vec<(u64, &str)> = v.eps.iter().map(|e| (e.order, e.title.as_str())).collect();
-        assert_eq!(eps, [(1, "序章"), (3, "第 3 话")]);
+        assert_eq!(eps, [(1, "序章"), (3, "第 3 话"), (4, "缺页")]);
+        assert_eq!((v.done.contains(&4), v.part.iter().copied().collect::<Vec<_>>()), (false, vec![4]));
+        a.render();
+        check_hits(&a);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -7282,6 +7321,7 @@ mod tests {
             fav: Some(true),
             liked: None,
             done: done.clone(),
+            part: HashSet::new(),
             comments: 12,
             rev: false,
             updated: String::new(),
@@ -7302,6 +7342,7 @@ mod tests {
             fav: Some(true),
             liked: Some(false),
             done,
+            part: HashSet::new(),
             comments: 12,
             rev: false,
             updated: "12-01 更新".into(),
