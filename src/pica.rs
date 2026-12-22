@@ -203,6 +203,9 @@ pub struct Ep {
 pub struct Media {
     pub url: String,
     pub name: String,
+    /// Its place in the chapter, from 0, those left out counted: a page keeps its file name
+    /// (0001.jpg, …) when one before it could not be used this time.
+    pub at: usize,
 }
 
 fn s(v: &Value, k: &str) -> String {
@@ -463,7 +466,7 @@ pub fn pages_from(data: &Value) -> Result<(Vec<Media>, u64, String, u64, u64, u6
     let p = data.get("pages").ok_or_else(|| other("响应里没有 pages"))?;
     let docs = p.get("docs").and_then(Value::as_array).ok_or_else(|| other("响应里没有 pages.docs"))?;
     let (mut out, mut left) = (Vec::new(), 0);
-    for d in docs {
+    for (at, d) in docs.iter().enumerate() {
         let m = d.get("media").unwrap_or(&Value::Null);
         let (server, path) = (s(m, "fileServer"), s(m, "path"));
         if server.is_empty() || path.is_empty() {
@@ -482,7 +485,7 @@ pub fn pages_from(data: &Value) -> Result<(Vec<Media>, u64, String, u64, u64, u6
             eprintln!("pica: page with control characters in its URL left out");
             continue;
         }
-        out.push(Media { url, name });
+        out.push(Media { url, name, at });
     }
     let ep_title = data.get("ep").map(|e| s(e, "title")).unwrap_or_default();
     Ok((out, n(p, "pages").max(1), ep_title, n(p, "total"), docs.len() as u64, left))
@@ -864,7 +867,7 @@ impl Client {
             if title.is_empty() {
                 title = t;
             }
-            all.extend(media);
+            all.extend(media.into_iter().map(|m| Media { at: m.at + listed as usize, ..m }));
             count = count.max(total);
             listed += docs;
             left += bad;
