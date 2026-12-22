@@ -841,15 +841,26 @@ impl Client {
     }
 
     /// All images of chapter `order` (1 = oldest), the chapter's title, and whether some are
-    /// missing: the replies listed fewer images than they count (a page came back empty), or
-    /// listed some that could not be used.
+    /// missing: the replies listed fewer images than they count (a page came back empty), listed
+    /// some that could not be used, or a reply after the first did not come.
     pub fn pages(&self, id: &str, order: u64) -> Result<(String, Vec<Media>, bool)> {
         check_id(id)?;
         let (mut all, mut title, mut count, mut listed, mut left) = (Vec::new(), String::new(), 0, 0, 0);
         let mut page = 1;
         loop {
-            let (media, pages, t, total, docs, bad) =
-                pages_from(&self.call("GET", &format!("comics/{id}/order/{order}/pages?page={page}"), None)?)?;
+            let got = self
+                .call("GET", &format!("comics/{id}/order/{order}/pages?page={page}"), None)
+                .and_then(|d| pages_from(&d));
+            // A reply after the first that does not come (asked again already): the images so
+            // far, as a chapter listed short. (Not when the login is gone: that is said.)
+            let (media, pages, t, total, docs, bad) = match got {
+                Ok(g) => g,
+                Err(e @ Error::Other(_)) if page > 1 && !all.is_empty() => {
+                    eprintln!("pica: chapter {order} of {id}: image list in part: {e}");
+                    return Ok((title, all, true));
+                }
+                Err(e) => return Err(e),
+            };
             if title.is_empty() {
                 title = t;
             }
@@ -1220,6 +1231,14 @@ mod tests {
                 let head = String::from_utf8_lossy(&buf);
                 let page: usize =
                     head.split("page=").nth(1).and_then(|t| t.split(' ').next()?.parse().ok()).unwrap_or(1);
+                // A page of usize::MAX images: that reply fails, every time.
+                if per_page.get(page - 1) == Some(&usize::MAX) {
+                    let body = r#"{"code":500,"message":"oops"}"#;
+                    let resp =
+                        format!("HTTP/1.1 500 X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    let _ = s.write_all(resp.as_bytes());
+                    continue;
+                }
                 let before: usize = per_page.iter().take(page - 1).sum();
                 let docs: Vec<Value> = (0..per_page.get(page - 1).copied().unwrap_or(0))
                     .map(|i| json!({ "media": { "fileServer": "https://s3.picacomic.com", "path": format!("p{}.jpg", before + i) } }))
@@ -1300,6 +1319,28 @@ mod tests {
         let (_, pages) = crate::pica_cli::chapter(Some(&c), &dir, id, 1).unwrap();
         assert_eq!(pages.len(), 7);
         assert!(manifest.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A chapter whose image list fails after its first reply (the second never comes, also
+    /// asked again): the images that came are read, as a chapter listed short, so its list is
+    /// not kept and is asked for again next time. One whose first reply fails still fails.
+    #[test]
+    fn a_chapter_list_that_fails_part_way_reads_what_came() {
+        let id = "5822a6e3ad7ede654696e482";
+        let dir = std::env::temp_dir().join(format!("kpw6-part-chapter-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let manifest = dir.join("cache").join(id).join("1").join("pages.tsv");
+        let (api, _) = chapter_server(vec![5, usize::MAX, 5], 15, 3);
+        let c = Client::new(Net { api, ..Net::default() }, Some("t".into())).unwrap();
+        let (_, got, short) = c.pages(id, 1).unwrap();
+        assert_eq!((got.len(), short), (5, true));
+        let (_, pages) = crate::pica_cli::chapter(Some(&c), &dir, id, 1).unwrap();
+        assert_eq!(pages.len(), 5);
+        assert!(!manifest.exists(), "part of the list kept as the chapter");
+        let (api, _) = chapter_server(vec![usize::MAX], 5, 1);
+        let c = Client::new(Net { api, ..Net::default() }, Some("t".into())).unwrap();
+        assert!(c.pages(id, 1).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
