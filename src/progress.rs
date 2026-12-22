@@ -158,6 +158,22 @@ impl Table {
     }
 }
 
+/// Every book's key with what the book is made of (`book::identity`; empty when the line has
+/// none), the one read last first.
+pub fn keys_with_ids(path: &Path) -> Vec<(String, String)> {
+    crate::atomic::read_text(path)
+        .map(|s| {
+            s.lines()
+                .filter_map(|l| {
+                    let mut f = l.split('\t');
+                    let k = f.next().filter(|k| !k.is_empty())?;
+                    Some((k.to_owned(), f.nth(3).unwrap_or_default().to_owned()))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Every book's key, the one read last first.
 pub fn keys(path: &Path) -> Vec<String> {
     crate::atomic::read_text(path)
