@@ -17,10 +17,13 @@
 //! A book that breaks one of these opens nowhere and says why, with what to do instead (repack it
 //! as a CBZ), as every 7z did before.
 //!
-//! The extracted pages are trimmed like the reading cache: past `KEEP_BYTES` in all, the folders
-//! of the books opened longest ago go first (never the one being read). A page found there is
-//! checked against the size and CRC the archive lists, so a file cut short by a power cut is
-//! decoded again rather than shown.
+//! The extracted pages count as read pages: past the reading-cache limit chosen in 设置 (by
+//! itself, beside the chapters read online), the folders of the books read longest ago go first,
+//! never the one being read; at start (`sweep`) and before a block is decoded. Each folder notes
+//! the file it came from (`SOURCE`): at start, one whose book is gone, moved without being read
+//! since, or replaced by another version (its size or time changed) is deleted. A page found
+//! there is checked against the size and CRC the archive lists, so a file cut short by a power
+//! cut is decoded again rather than shown.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -41,8 +44,16 @@ pub(crate) const MAX_DICT: u64 = 32 << 20;
 const MAX_ENTRIES: usize = 100_000;
 /// Most bytes of other files a block may make us decode before its last page.
 const MAX_SKIPPED: u64 = 256 << 20;
-/// What the extracted pages of books not being read may take in all.
-const KEEP_BYTES: u64 = 1 << 30;
+/// In a book's folder: the file it came from (process id, size, modification time in
+/// nanoseconds and path, tab-separated), written each time a block is decoded.
+const SOURCE: &str = "source";
+
+/// What the extracted pages of books not being read may take in all (0: no limit): the
+/// reading-cache limit chosen in 设置.
+fn keep_bytes() -> u64 {
+    let dir = crate::pica_cli::data_dir();
+    crate::pica_cli::CACHE_LIMITS[crate::pica_cli::cache_limit(&dir)].2
+}
 
 /// One page of a 7z book.
 #[derive(Debug)]
@@ -63,6 +74,8 @@ pub struct Book {
     archive: Archive,
     state: Mutex<State>,
     cond: Condvar,
+    /// Its folder's time was set to now (once, at the first page read).
+    touched: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for Book {
@@ -214,7 +227,14 @@ fn open_in(path: &Path, root: &Path) -> Result<(Arc<Book>, Vec<Entry>), String> 
         }
     }
     let dir = root.join(id(&pages));
-    let book = Arc::new(Book { path: path.to_path_buf(), dir, archive, state: Mutex::default(), cond: Condvar::new() });
+    let book = Arc::new(Book {
+        path: path.to_path_buf(),
+        dir,
+        archive,
+        state: Mutex::default(),
+        cond: Condvar::new(),
+        touched: Default::default(),
+    });
     Ok((book, pages))
 }
 
@@ -250,6 +270,10 @@ impl Book {
     pub fn read(self: &Arc<Self>, e: &Entry) -> Result<Vec<u8>, String> {
         if e.size > crate::book::MAX_PAGE_BYTES {
             return Err(format!("{} bytes is too large", e.size));
+        }
+        if !self.touched.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            // Read now: the trims keep the books read last.
+            let _ = File::open(&self.dir).and_then(|d| d.set_modified(std::time::SystemTime::now()));
         }
         let mut started = false;
         let mut st = self.state.lock().unwrap();
@@ -342,8 +366,11 @@ impl Book {
         }
         let needed: u64 = todo.iter().map(|&i| a.files[i].size).sum();
         std::fs::create_dir_all(&self.dir).map_err(|e| format!("{}: {e}", self.dir.display()))?;
+        if let Some(line) = source_line(&self.path) {
+            write_page(&self.dir.join(SOURCE), line.as_bytes()).map_err(|e| format!("{}: {e}", self.dir.display()))?;
+        }
         let _ = File::open(&self.dir).and_then(|d| d.set_modified(std::time::SystemTime::now()));
-        trim(self.dir.parent().unwrap_or(Path::new(".")), &self.dir, needed);
+        trim(self.dir.parent().unwrap_or(Path::new(".")), Some(&self.dir), needed, keep_bytes());
         if let Some(free) = crate::pica_cli::free_bytes(&self.dir) {
             if free < needed + crate::pica_cli::MIN_FREE {
                 return Err(format!(
@@ -427,13 +454,66 @@ fn write_page(path: &Path, b: &[u8]) -> std::io::Result<()> {
     std::fs::rename(&tmp, path)
 }
 
-/// Keep the extracted books under `root` other than `ours` within KEEP_BYTES once `needed` more
-/// is written: the books opened longest ago go first.
-fn trim(root: &Path, ours: &Path, needed: u64) {
-    let Ok(rd) = std::fs::read_dir(root) else { return };
+/// `SOURCE` for the book at `path` now (this process's id, its size and time, the path).
+fn source_line(path: &Path) -> Option<String> {
+    let m = std::fs::metadata(path).ok()?;
+    let at = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+    Some(format!("{}\t{}\t{at}\t{}", std::process::id(), m.len(), path.to_string_lossy()))
+}
+
+/// The folder (a book's, under `root`) was written by this process, or its book is still where
+/// it notes, as it was: same size and time.
+fn source_holds(dir: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(dir.join(SOURCE)) else { return false };
+    let mut f = text.splitn(4, '\t');
+    let (Some(pid), Some(len), Some(at), Some(path)) = (f.next(), f.next(), f.next(), f.next()) else { return false };
+    if pid.parse() == Ok(std::process::id()) {
+        return true;
+    }
+    source_line(Path::new(path))
+        .is_some_and(|now| now.split_once('\t').map(|n| n.1) == Some(&format!("{len}\t{at}\t{path}")[..]))
+}
+
+/// At start: delete the folders under `root` whose book is gone or changed (or that note none),
+/// clean what an interrupted write left in the others, and keep them within `max` (0: no
+/// limit). Folders deleted and bytes freed.
+pub fn sweep(root: &Path, max: u64) -> (usize, u64) {
+    let Ok(rd) = std::fs::read_dir(root) else { return (0, 0) };
+    let (mut n, mut freed) = (0, 0);
+    for e in rd.flatten() {
+        let dir = e.path();
+        if !e.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        if source_holds(&dir) {
+            crate::pica_cli::clean_stale_tmp(&dir);
+        } else {
+            let size = crate::pica_cli::dir_bytes(&dir);
+            if std::fs::remove_dir_all(&dir).is_ok() {
+                (n, freed) = (n + 1, freed + size);
+            }
+        }
+    }
+    let (m, f) = trim(root, None, 0, max);
+    (n + m, freed + f)
+}
+
+/// The folder extracted books go in.
+pub fn root_dir() -> PathBuf {
+    root()
+}
+
+/// Keep the extracted books under `root` other than `ours` within `max` (0: no limit) once
+/// `needed` more is written: the books read longest ago go first. Folders deleted and bytes
+/// freed.
+fn trim(root: &Path, ours: Option<&Path>, needed: u64, max: u64) -> (usize, u64) {
+    if max == 0 {
+        return (0, 0);
+    }
+    let Ok(rd) = std::fs::read_dir(root) else { return (0, 0) };
     let mut books: Vec<(std::time::SystemTime, u64, PathBuf)> = rd
         .flatten()
-        .filter(|e| e.path() != ours && e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter(|e| Some(e.path().as_path()) != ours && e.file_type().is_ok_and(|t| t.is_dir()))
         .filter_map(|e| {
             let at = e.metadata().ok()?.modified().ok()?;
             Some((crate::pica_cli::used_at(at), crate::pica_cli::dir_bytes(&e.path()), e.path()))
@@ -441,14 +521,16 @@ fn trim(root: &Path, ours: &Path, needed: u64) {
         .collect();
     let mut total: u64 = books.iter().map(|b| b.1).sum::<u64>() + needed;
     books.sort();
+    let (mut n, mut freed) = (0, 0);
     for (_, size, path) in books {
-        if total <= KEEP_BYTES {
+        if total <= max {
             break;
         }
         if std::fs::remove_dir_all(&path).is_ok() {
-            total -= size;
+            (total, n, freed) = (total - size, n + 1, freed + size);
         }
     }
+    (n, freed)
 }
 
 #[cfg(test)]
@@ -596,6 +678,78 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// Pages from `fixture` copied to `book` (in `root`), all read: its folder, as it is now.
+    fn extracted(root: &Path, fixture_name: &str, book: &Path) -> PathBuf {
+        std::fs::create_dir_all(book.parent().unwrap()).unwrap();
+        std::fs::copy(fixture(fixture_name), book).unwrap();
+        let (b, pages) = open_in(book, root).unwrap();
+        for p in &pages {
+            b.read(p).unwrap();
+        }
+        b.decodes();
+        assert!(b.dir.join(SOURCE).exists());
+        b.dir.clone()
+    }
+
+    /// `SOURCE` in `dir` as another process (one gone) wrote it.
+    fn as_if_written_before(dir: &Path) {
+        let text = std::fs::read_to_string(dir.join(SOURCE)).unwrap();
+        let rest = text.split_once('\t').unwrap().1.to_string();
+        std::fs::write(dir.join(SOURCE), format!("{}\t{rest}", u32::MAX)).unwrap();
+    }
+
+    #[test]
+    fn at_start_folders_of_books_gone_or_replaced_are_deleted() {
+        let root = scratch("sweep");
+        let shelf = scratch("sweep-shelf");
+        let kept = extracted(&root, "book.cb7", &shelf.join("kept.cb7"));
+        let gone = extracted(&root, "other1.cb7", &shelf.join("gone.cb7"));
+        let replaced = extracted(&root, "other2.cb7", &shelf.join("replaced.cb7"));
+        for d in [&kept, &gone, &replaced] {
+            as_if_written_before(d);
+        }
+        // Read before this folder noted its book (or a crash before it did).
+        let old = root.join("3-0123456789abcdef");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("1"), b"page").unwrap();
+        // Left by an interrupted write, in a folder kept.
+        let tmp = kept.join(format!(".1.0.{}.tmp", u32::MAX));
+        std::fs::write(&tmp, b"half").unwrap();
+        std::fs::remove_file(shelf.join("gone.cb7")).unwrap();
+        // A new version under the same name: its size differs.
+        let mut b = std::fs::read(fixture("other2.cb7")).unwrap();
+        b.extend_from_slice(b"\0");
+        std::fs::write(shelf.join("replaced.cb7"), b).unwrap();
+        let (n, _) = sweep(&root, 0);
+        assert_eq!(n, 3);
+        assert!(kept.exists() && !gone.exists() && !replaced.exists() && !old.exists());
+        assert!(!tmp.exists(), "an interrupted write cleaned");
+        // The book kept still reads from its folder.
+        let (again, pages) = open_in(&shelf.join("kept.cb7"), &root).unwrap();
+        again.read(&pages[0]).unwrap();
+        assert_eq!(again.decodes(), 0);
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&shelf);
+    }
+
+    #[test]
+    fn at_start_what_is_left_is_kept_within_the_limit() {
+        let root = scratch("sweep-limit");
+        let shelf = scratch("sweep-limit-shelf");
+        let a = extracted(&root, "book.cb7", &shelf.join("a.cb7"));
+        let b = extracted(&root, "other1.cb7", &shelf.join("b.cb7"));
+        for (d, age) in [(&a, 100), (&b, 50)] {
+            as_if_written_before(d);
+            let t = std::time::SystemTime::now() - std::time::Duration::from_secs(age);
+            File::open(d).unwrap().set_modified(t).unwrap();
+        }
+        let size = crate::pica_cli::dir_bytes(&b);
+        assert_eq!(sweep(&root, size).0, 1, "the one read longer ago goes");
+        assert!(!a.exists() && b.exists());
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&shelf);
+    }
+
     #[test]
     fn old_books_folders_are_trimmed_to_the_budget_never_the_one_read() {
         let root = scratch("trim");
@@ -610,11 +764,14 @@ mod tests {
         let old = mk("old", 300, 10);
         let mid = mk("mid", 200, 10);
         let ours = mk("ours", 400, 10);
+        const MAX: u64 = 1000;
         // Room for both: nothing goes.
-        trim(&root, &ours, KEEP_BYTES - 20);
+        assert_eq!(trim(&root, Some(&ours), MAX - 20, MAX), (0, 0));
         assert!(old.exists() && mid.exists());
+        // No limit (不限): nothing goes either.
+        assert_eq!(trim(&root, Some(&ours), MAX, 0), (0, 0));
         // One too many: the older goes, ours stays though it is oldest.
-        trim(&root, &ours, KEEP_BYTES - 15);
+        assert_eq!(trim(&root, Some(&ours), MAX - 15, MAX), (1, 10));
         assert!(!old.exists() && mid.exists() && ours.exists());
         let _ = std::fs::remove_dir_all(&root);
     }
