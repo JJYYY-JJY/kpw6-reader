@@ -75,8 +75,16 @@ pub fn book_dir(dir: &Path, key: &str) -> Option<bool> {
     }
 }
 
+/// How many page directions book-dirs.tsv keeps, the ones picked last.
+const MAX_BOOK_DIRS: usize = 1000;
+
+/// Save `ltr` as the page direction for `key`, as its newest pick: the file keeps the last
+/// `MAX_BOOK_DIRS` picked, and is not written when `key` already reads that way.
 pub fn set_book_dir(dir: &Path, key: &str, ltr: bool) -> Result<(), String> {
     let key = key.replace(['\t', '\n'], " ");
+    if book_dir(dir, &key) == Some(ltr) {
+        return Ok(());
+    }
     let path = dir.join("book-dirs.tsv");
     let mut lines: Vec<String> = crate::atomic::read_text(&path)
         .unwrap_or_default()
@@ -85,6 +93,8 @@ pub fn set_book_dir(dir: &Path, key: &str, ltr: bool) -> Result<(), String> {
         .map(String::from)
         .collect();
     lines.push(format!("{key}\t{}", if ltr { "ltr" } else { "rtl" }));
+    let over = lines.len().saturating_sub(MAX_BOOK_DIRS);
+    lines.drain(..over);
     let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
     crate::atomic::write(&path, text.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))
 }
@@ -189,6 +199,29 @@ mod tests {
             (Some(false), Some(false), None)
         );
         assert_eq!(std::fs::read_to_string(dir.join("book-dirs.tsv")).unwrap().lines().count(), 2, "one line per key");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_directions_kept_stay_bounded() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = std::env::temp_dir().join(format!("kpw6-bookdirs-many-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("book-dirs.tsv");
+        for i in 0..MAX_BOOK_DIRS + 5 {
+            set_book_dir(&dir, &format!("pica:{i}"), i % 2 == 0).unwrap();
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), MAX_BOOK_DIRS);
+        // The oldest picks go; the newest stay.
+        assert_eq!((book_dir(&dir, "pica:4"), book_dir(&dir, "pica:5")), (None, Some(false)));
+        assert_eq!(book_dir(&dir, &format!("pica:{}", MAX_BOOK_DIRS + 4)), Some(true));
+        // Picked again the way it already is: the file is left as it is.
+        let ino = std::fs::metadata(&path).unwrap().ino();
+        set_book_dir(&dir, "pica:5", false).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().ino(), ino, "not written again");
+        set_book_dir(&dir, "pica:5", true).unwrap();
+        assert_eq!(book_dir(&dir, "pica:5"), Some(true));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
