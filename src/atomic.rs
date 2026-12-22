@@ -19,11 +19,20 @@ pub fn read_text(path: &Path) -> std::io::Result<String> {
     Ok(String::from_utf8(raw).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
 }
 
+/// Tests: writes under these folders fail as on a filesystem gone read-only (EROFS), as the
+/// Kindle's user storage does when it turns read-only after an error, or is lent to a computer.
+#[cfg(test)]
+pub static READ_ONLY: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+
 /// Replace `path` with `data` (its directory is made if missing).
 ///
 /// The temporary file is `.NAME.N.PID.tmp`: the process id comes last, which is what
 /// `pica_cli::clean_stale_tmp` reads to tell one left by a process that is gone.
 pub fn write(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    #[cfg(test)]
+    if READ_ONLY.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|d| path.starts_with(d)) {
+        return Err(std::io::Error::from_raw_os_error(30));
+    }
     let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
     fs::create_dir_all(dir)?;
     let base = path.file_name().unwrap_or_default().to_string_lossy();

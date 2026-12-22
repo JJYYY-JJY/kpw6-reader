@@ -576,7 +576,7 @@ impl Hold {
     fn of(st: &DlStatus) -> Option<Hold> {
         if st.logged_out {
             Some(Hold::Login)
-        } else if st.low_space {
+        } else if st.low_space || st.no_write {
             Some(Hold::Space)
         } else if st.no_wifi {
             Some(Hold::Wifi)
@@ -1010,6 +1010,9 @@ struct App {
     /// A download ran out of space while the reader was open (chapters it got): said once
     /// the reader is closed.
     low_space: Option<usize>,
+    /// The download in `low_space` stopped because pages could not be written at all, not for
+    /// want of space (its message says so).
+    no_write: bool,
     /// A download stopped for an expired login while the reader was open: said once the
     /// reader is closed (on top of the comic screen it returns to).
     logged_out: bool,
@@ -1108,6 +1111,7 @@ impl App {
             shown: None,
             prev_dark: 0,
             low_space: None,
+            no_write: false,
             logged_out: false,
             dl_saved: None,
             updates: RefCell::new(None),
@@ -3958,8 +3962,9 @@ impl App {
         (self.dl, self.dl_queue) = (dl, q);
         (self.dl_seen, self.dl_at) = (None, Instant::now());
         for (_, st) in r.ended.into_inner() {
-            if st.low_space {
+            if st.low_space || st.no_write {
                 self.low_space = Some(st.eps_done);
+                self.no_write = st.no_write;
             }
             if st.logged_out {
                 self.logged_out = true;
@@ -4021,11 +4026,12 @@ impl App {
             outln!("cached list refreshed");
         }
         // Out of space: said whatever is on screen (the download stopped for it).
-        if st.finished && st.low_space {
+        if st.finished && (st.low_space || st.no_write) {
             self.low_space = Some(st.eps_done);
+            self.no_write = st.no_write;
             self.say_low_space();
         }
-        if cached || (st.finished && st.low_space) {
+        if cached || (st.finished && (st.low_space || st.no_write)) {
             self.render();
             return self.present(false);
         }
@@ -4197,6 +4203,11 @@ impl App {
     /// while the reader was open.
     fn say_low_space(&mut self) {
         if let Some(n) = self.low_space.take() {
+            if std::mem::take(&mut self.no_write) {
+                let msg = format!("Kindle 的存储现在写不进去（可能接着电脑，或者出了错），下载停了（已下完 {n} 话）。\n\n没下完的会在下次打开时接着下。");
+                self.stack.push(View::Message(msg));
+                return;
+            }
             let msg = format!("Kindle 剩余空间不到 {}，下载停了（已下完 {n} 话）。\n\n可以在主页“已下载”里删掉不看的漫画，没下完的会接着下（下次打开时也会）。", pica_cli::human_bytes(pica_cli::MIN_FREE));
             self.stack.push(View::Message(msg));
         }
@@ -5394,6 +5405,40 @@ mod tests {
         got.sort();
         assert_eq!(got, [id(5), id(45)]);
         assert_eq!(asked.load(Ordering::SeqCst), 3, "one request a page of 20");
+    }
+
+    /// A download stopped because the storage takes no writes: the queue waits (as for low
+    /// space, until the next start), and the message says what happened, not that space is low.
+    #[test]
+    fn a_download_stopped_by_storage_that_takes_no_writes_holds_the_queue() {
+        if Fonts::for_test().is_none() {
+            return;
+        }
+        let f = pica_cli::tests::fake();
+        let dir = pica_cli::tests::dl_dir(&f, "pica-no-write");
+        let (first, next) = ("bbbbbbbbbbbbbbbbbbbbbbbb", "aaaaaaaaaaaaaaaaaaaaaaaa");
+        let mut a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
+        a.no_covers = true;
+        a.dl = Some(Download {
+            id: first.into(),
+            orders: vec![1, 2],
+            status: Arc::new(std::sync::Mutex::new(pica_cli::DlStatus {
+                eps_total: 2,
+                finished: true,
+                no_write: true,
+                ..Default::default()
+            })),
+            stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        });
+        a.dl_queue.push_back((next.into(), vec![1]));
+        a.update_download().unwrap();
+        assert!(a.dl.is_none(), "the next download started");
+        assert_eq!(
+            a.dl_queue.iter().cloned().collect::<Vec<_>>(),
+            [(first.to_string(), vec![1, 2]), (next.to_string(), vec![1])]
+        );
+        assert!(matches!(a.stack.last(), Some(View::Message(m)) if m.contains("写不进去") && !m.contains("剩余空间")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A comic only opened to its details online (no chapter read or downloaded): not in 已下载,
