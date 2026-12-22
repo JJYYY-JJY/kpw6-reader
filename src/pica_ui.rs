@@ -4360,7 +4360,8 @@ impl App {
     /// The event loop (the first screen is up).
     fn run(&mut self) -> Result<(), String> {
         // The cover thumbnails on disk kept within bounds, and the pages read online (not
-        // downloaded) within the limit chosen in 设置; in the background (it reads them all),
+        // downloaded) and the CB7 pages extracted within the limit chosen in 设置; in the
+        // background (it reads them all),
         // and only here: not for `pica shot` or the tests.
         let dir = self.dir.clone();
         std::thread::spawn(move || {
@@ -4372,6 +4373,12 @@ impl App {
             let (n, freed) = pica_cli::trim_reading_cache(&dir, pica_cli::CACHE_LIMITS[pica_cli::cache_limit(&dir)].2);
             if n > 0 {
                 outln!("reading cache trimmed: {n} chapters, {}", pica_cli::human_bytes(freed));
+            }
+            // CB7 pages extracted (src/sevenz.rs): books gone or replaced, and past the same limit.
+            let max = pica_cli::CACHE_LIMITS[pica_cli::cache_limit(&dir)].2;
+            let (n, freed) = crate::sevenz::sweep(&crate::sevenz::root_dir(), max);
+            if n > 0 {
+                outln!("7z pages cleaned: {n} books, {}", pica_cli::human_bytes(freed));
             }
         });
         self.resume_downloads();
