@@ -58,6 +58,16 @@ impl Progress {
             .or_else(|| moved(lines.iter().map(String::as_str), &self.id).map(|(_, s)| s))
     }
 
+    /// The path this book's place was saved under before it was moved or renamed (`with_id`):
+    /// None when it has a place under its own path, or no such place was found.
+    pub fn moved_from(&self) -> Option<String> {
+        let lines = self.lines();
+        if lines.iter().any(|l| parse(l).is_some_and(|(k, _)| k == self.key)) {
+            return None;
+        }
+        moved(lines.iter().map(String::as_str), &self.id).map(|(k, _)| k.to_owned())
+    }
+
     pub fn save(&self, file: usize, page: usize, name: &str) -> Result<(), String> {
         let mut mine = format!("{}\t{file}\t{page}\t{}", self.key, clean(name));
         if !self.id.is_empty() {
