@@ -1133,7 +1133,8 @@ pub(crate) fn cached(dir: &Path) -> Vec<Cached> {
                 return None;
             }
             let listed = crate::atomic::read_text(&cdir.join("eps.tsv")).map(|t| t.lines().count()).unwrap_or(0);
-            let mtime = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+            // (A time from before the clock went back counts as long ago: `used_at`.)
+            let mtime = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok().map(used_at);
             let at = chapters.iter().filter_map(|p| mtime(p)).chain(mtime(&cdir)).max()?;
             Some(Cached {
                 comic: Comic { id: id.clone(), ..comic },
@@ -2906,6 +2907,20 @@ pub(crate) mod tests {
         trim_reading_cache(&dir, 0);
         assert!(!dir.join("cache").join("b".repeat(24)).exists(), "looked at before the clock went back, kept");
         assert!(dir.join("cache").join("c".repeat(24)).exists(), "looked at just now, cleaned");
+
+        // 已下载, the newest first: one downloaded today comes before one from before the clock
+        // went back.
+        let _ = std::fs::remove_dir_all(dir.join("cache"));
+        for (id, at) in [("before", ahead(30 * 86400)), ("today", now - day / 24)] {
+            let ch = dir.join("cache").join(id).join("1");
+            std::fs::create_dir_all(&ch).unwrap();
+            std::fs::write(ch.join("0001.jpg"), b"x").unwrap();
+            mark_kept(&dir, id);
+            std::fs::File::open(&ch).unwrap().set_modified(at).unwrap();
+            std::fs::File::open(ch.parent().unwrap()).unwrap().set_modified(at).unwrap();
+        }
+        let order: Vec<String> = cached(&dir).into_iter().map(|c| c.comic.id).collect();
+        assert_eq!(order, ["today", "before"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
