@@ -873,15 +873,27 @@ pub(crate) fn dir_bytes(p: &Path) -> u64 {
         .sum()
 }
 
+/// A file's time as the trims order it, oldest first. A time over a day ahead of the clock
+/// was set before the clock went back (a flat battery resets the Kindle's to an old date), and
+/// the file has not been used since (using it sets its time to now): it counts as oldest.
+pub(crate) fn used_at(t: std::time::SystemTime) -> std::time::SystemTime {
+    let ahead = t.duration_since(std::time::SystemTime::now()).unwrap_or_default();
+    if ahead > std::time::Duration::from_secs(86400) {
+        std::time::SystemTime::UNIX_EPOCH
+    } else {
+        t
+    }
+}
+
 /// Keep the files directly in `dir` under `max` bytes: past it, delete the oldest (by
-/// modification time) until `to` bytes are left. Files deleted and bytes freed.
+/// modification time, `used_at`) until `to` bytes are left. Files deleted and bytes freed.
 pub(crate) fn trim_dir(dir: &Path, max: u64, to: u64) -> (usize, u64) {
     let Ok(rd) = std::fs::read_dir(dir) else { return (0, 0) };
     let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = rd
         .flatten()
         .filter_map(|e| {
             let m = e.metadata().ok().filter(|m| m.is_file())?;
-            Some((m.modified().ok()?, m.len(), e.path()))
+            Some((used_at(m.modified().ok()?), m.len(), e.path()))
         })
         .collect();
     let mut total: u64 = files.iter().map(|f| f.1).sum();
@@ -990,7 +1002,8 @@ pub(crate) fn trim_reading_cache(dir: &Path, max: u64) -> (usize, u64) {
         return (0, 0);
     }
     let left_at = last_eps(dir);
-    let mut chapters: Vec<(std::time::SystemTime, u64, PathBuf)> = Vec::new();
+    // (When it was opened as the trim orders it, its size, its folder, its time as read.)
+    let mut chapters: Vec<(std::time::SystemTime, u64, PathBuf, std::time::SystemTime)> = Vec::new();
     for (id, cdir) in &comics {
         // Only read online, surely: a marker that cannot be looked at counts as kept.
         if !matches!((cdir.join(ONLINE).try_exists(), cdir.join(KEEP).try_exists()), (Ok(true), Ok(false))) {
@@ -1003,7 +1016,7 @@ pub(crate) fn trim_reading_cache(dir: &Path, max: u64) -> (usize, u64) {
                 continue;
             }
             let Some(at) = e.metadata().ok().filter(|m| m.is_dir()).and_then(|m| m.modified().ok()) else { continue };
-            chapters.push((at, dir_bytes(&e.path()), e.path()));
+            chapters.push((used_at(at), dir_bytes(&e.path()), e.path(), at));
         }
     }
     let mut total: u64 = chapters.iter().map(|c| c.1).sum();
@@ -1012,7 +1025,7 @@ pub(crate) fn trim_reading_cache(dir: &Path, max: u64) -> (usize, u64) {
     }
     chapters.sort();
     let (mut n, mut freed) = (0, 0);
-    for (at, len, path) in chapters {
+    for (_, len, path, at) in chapters {
         if total <= max / 4 * 3 {
             break;
         }
@@ -2836,6 +2849,44 @@ pub(crate) mod tests {
         if std::env::var_os("KPW6_PICA_API").is_none() {
             assert_eq!((load_net(&dir).api.as_str(), load_net(&dir).quality.as_str()), (pica::API, "low"));
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The Kindle's clock set back (a flat battery resets it to an old date): what was made
+    /// before has times in the future. The trims take those first, as not used since, and keep
+    /// what was shown or read after the clock went back; a few seconds ahead is just now.
+    #[test]
+    fn trims_after_the_clock_went_back() {
+        let dir = std::env::temp_dir().join(format!("kpw6-clock-back-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let now = std::time::SystemTime::now();
+        let (day, ahead) = (std::time::Duration::from_secs(86400), |d: u64| now + std::time::Duration::from_secs(d));
+        let covers = dir.join("covers");
+        std::fs::create_dir_all(&covers).unwrap();
+        for (name, at) in [("before", ahead(30 * 86400)), ("today", now - day / 24), ("just-now", ahead(2))] {
+            let f = std::fs::File::create(covers.join(name)).unwrap();
+            f.set_len(1000).unwrap();
+            f.set_modified(at).unwrap();
+        }
+        assert_eq!(trim_dir(&covers, 2999, 2000), (1, 1000));
+        assert!(!covers.join("before").exists(), "a cover from before the clock went back stayed");
+        assert!(covers.join("today").exists() && covers.join("just-now").exists());
+
+        let chapter = |order: u64, at: std::time::SystemTime| {
+            let e = dir.join("cache").join("aaa").join(order.to_string());
+            std::fs::create_dir_all(&e).unwrap();
+            std::fs::write(e.join("0001.jpg"), vec![0u8; 1000]).unwrap();
+            std::fs::File::open(&e).unwrap().set_modified(at).unwrap();
+        };
+        std::fs::create_dir_all(dir.join("cache")).unwrap();
+        std::fs::write(dir.join("cache/.kept-v1"), b"").unwrap();
+        chapter(1, ahead(30 * 86400));
+        chapter(2, now - day / 24);
+        chapter(3, now - day / 12);
+        std::fs::write(dir.join("cache/aaa").join(ONLINE), b"").unwrap();
+        assert_eq!(trim_reading_cache(&dir, 2999), (1, 1000));
+        assert!(!dir.join("cache/aaa/1").exists(), "a chapter read before the clock went back stayed");
+        assert!(dir.join("cache/aaa/2").exists() && dir.join("cache/aaa/3").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

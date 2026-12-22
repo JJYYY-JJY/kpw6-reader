@@ -718,10 +718,14 @@ fn kept_cover_bytes(g: &Gray) -> Vec<u8> {
 /// A cover kept by `kept_cover_bytes`; None when there is none, or it is damaged.
 /// A cover kept on disk was just shown from there: its time made now, so the trim of the covers
 /// (oldest first, `pica_cli::trim_dir`) takes those not shown for longest. Left alone within a
-/// day of the last time, to spare the flash a write per cover shown.
+/// day of the last time, to spare the flash a write per cover shown; a time over a day ahead
+/// (the clock went back since) is made now too.
 fn cover_shown(path: &Path) {
     let day = Duration::from_secs(86400);
-    let stale = std::fs::metadata(path).and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|e| e > day));
+    let stale = std::fs::metadata(path).and_then(|m| m.modified()).is_ok_and(|t| match t.elapsed() {
+        Ok(e) => e > day,
+        Err(ahead) => ahead.duration() > day,
+    });
     if stale {
         if let Err(e) = std::fs::File::open(path).and_then(|f| f.set_modified(std::time::SystemTime::now())) {
             elog!("{}: {e}", path.display());
@@ -6254,6 +6258,18 @@ mod tests {
         assert_eq!(pica_cli::trim_dir(&covers, total - 1, total - size(&unused)).0, 1);
         assert!(!unused.exists(), "the cover not shown since was kept");
         assert!(files.iter().all(|f| f.exists()), "a cover still shown was trimmed");
+        // Made before the clock went back (its time a month ahead): shown, it is now again.
+        let later = std::time::SystemTime::now() + Duration::from_secs(30 * 86400);
+        for f in &files {
+            std::fs::File::open(f).unwrap().set_modified(later).unwrap();
+        }
+        let mut c = Covers::new(covers.clone(), fetch.clone());
+        load(&mut c, &local, &local);
+        load(&mut c, &online.0, &online.1);
+        for f in &files {
+            let t = std::fs::metadata(f).unwrap().modified().unwrap();
+            assert!(t < std::time::SystemTime::now() + Duration::from_secs(60), "{} left ahead", f.display());
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
