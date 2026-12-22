@@ -2,7 +2,7 @@
 name = "kpw6-reader"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.93"
 publish = false
 # FBInk (GPL-3.0-or-later) is linked statically, so the binary is GPLv3 if distributed.
 # libwebp (BSD-3-Clause, GPL-compatible) is linked statically too: a binary distribution must
@@ -31,6 +31,9 @@ png = { version = "=0.18.1", default-features = false }   # PicACG also serves P
 # Text for the on-screen menus, drawn with the Kindle's own fonts (STHeiti etc., loaded at run time)
 ab_glyph = { version = "=0.2.33", default-features = false, features = ["std"] }
 miniz_oxide = { version = "=0.9.1", default-features = false, features = ["with-alloc"] }
+# 7-Zip books (CB7), pure Rust (Apache-2.0; LZMA/LZMA2 from lzma-rust2, Apache-2.0). No default
+# features: no AES, BZip2, PPMd or encoder; those books say why they do not open (src/sevenz.rs).
+sevenz-rust2 = { version = "=0.29.0", default-features = false }
 
 # The Kindle build's allocator (MIT, C, built with cc): musl's own (mallocng) does not reuse
 # what the reader frees, so a long reading session grew without end (see main.rs). "override":

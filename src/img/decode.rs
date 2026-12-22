@@ -1896,7 +1896,8 @@ pub(crate) mod webp_tests {
         let squares = |w: usize, h: usize, alpha: bool| -> Vec<u8> {
             (0..w * h)
                 .flat_map(|i| {
-                    let [r, g, b] = if (i % w / 8 + i / w / 8) % 2 == 0 { [230, 40, 40] } else { [0, 150, 60] };
+                    let [r, g, b] =
+                        if (i % w / 8 + i / w / 8).is_multiple_of(2) { [230, 40, 40] } else { [0, 150, 60] };
                     if alpha {
                         vec![r, g, b, 255]
                     } else {
