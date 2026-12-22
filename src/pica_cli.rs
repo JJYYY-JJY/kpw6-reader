@@ -641,7 +641,18 @@ pub(crate) fn chapter(
             None => eprintln!("pica: {} has a bad line, fetching the page list again", manifest.display()),
         }
     }
-    let c = c.ok_or("没有缓存的页面列表，需要联网")?;
+    // What came of a chapter listed short (kept apart: it is not complete), for reading it
+    // offline or when the server cannot be reached.
+    let part = || -> Option<(String, Vec<(String, String)>)> {
+        let text = crate::atomic::read_text(&cdir.join(PART)).ok()?;
+        let mut lines = text.lines();
+        let title = lines.next()?.strip_prefix("title\t")?.to_string();
+        let pages: Vec<(String, String)> = lines.map(page_entry).collect::<Option<_>>()?;
+        (!pages.is_empty()).then_some((title, pages))
+    };
+    let Some(c) = c else {
+        return part().ok_or_else(|| "没有缓存的页面列表，需要联网".to_string());
+    };
     // The stale list's pages, to tell which cached files are of the old upload.
     let before: Vec<(String, String)> = saved.as_ref().map(|s| s.1.clone()).unwrap_or_default();
     let (title, media, short) = match (c.pages(id, order), saved) {
@@ -650,7 +661,7 @@ pub(crate) fn chapter(
             eprintln!("pica: {id}/{order}: page list not fetched again ({e}), using the saved one");
             return Ok(saved);
         }
-        (Err(e), None) => return Err(e.to_string()),
+        (Err(e), None) => return part().ok_or_else(|| e.to_string()),
     };
     let pages: Vec<(String, String)> =
         media.iter().map(|m| (format!("{:04}.{}", m.at + 1, ext_of(&m.name)), m.url.clone())).collect();
@@ -673,9 +684,13 @@ pub(crate) fn chapter(
     // not keep the list, or the chapter would count as downloaded whole and never be listed again.
     if short {
         eprintln!("pica: {id}/{order}: fewer images listed than counted, not keeping the list");
+        if let Err(e) = save(&cdir.join(PART), &text) {
+            eprintln!("pica: {e}");
+        }
     } else {
         save(&manifest, &text)?;
         let _ = std::fs::remove_file(&stale);
+        let _ = std::fs::remove_file(cdir.join(PART));
     }
     Ok((title, pages))
 }
@@ -693,6 +708,10 @@ fn clean_stale_tmp(cdir: &Path) {
         }
     }
 }
+
+/// In a chapter's folder: the images of a chapter listed short (`Client::pages`), in place of a
+/// pages.tsv, which only a whole list gets (a chapter with this alone is not complete).
+pub(crate) const PART: &str = "pages.part.tsv";
 
 /// Beside a chapter's pages.tsv: an image server said one of its images is gone (HTTP 404 or
 /// 410), so the list is asked for again the next time the chapter opens online.
@@ -2612,6 +2631,34 @@ pub(crate) mod tests {
         let e = get_with(&dir, &[id.clone(), "1".into()], 0).unwrap_err();
         assert!(e.contains("1 话没有下载完整"), "{e}");
         assert!(!complete_eps(&dir, &id).contains(&1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A chapter listed short (an image without media) is not complete, but what came of it
+    /// reads offline, from a list kept apart; the whole list, once it comes, takes its place.
+    #[test]
+    fn a_short_chapter_reads_offline_from_what_came() {
+        let f = fake();
+        let dir = dl_dir(&f, "short-offline");
+        let c = Client::new(net_for(&f), Some("TOKEN123".into())).unwrap();
+        let id = "3".repeat(24);
+        let (_, online) = chapter(Some(&c), &dir, &id, 1).unwrap();
+        assert_eq!(online.iter().map(|p| p.0.as_str()).collect::<Vec<_>>(), ["0001.jpg", "0003.jpg"]);
+        let (title, offline) = chapter(None, &dir, &id, 1).unwrap();
+        assert_eq!((title.as_str(), offline), ("Get", online.clone()));
+        assert!(!complete_eps(&dir, &id).contains(&1), "a short chapter counted complete");
+        // Online with the server failing: what came before, too.
+        f.down.store(true, Ordering::SeqCst);
+        assert_eq!(chapter(Some(&c), &dir, &id, 1).unwrap().1, online);
+        f.down.store(false, Ordering::SeqCst);
+        // A whole list: the part kept apart goes.
+        let id = "a".repeat(24);
+        let edir = dir.join("cache").join(&id).join("1");
+        std::fs::create_dir_all(&edir).unwrap();
+        std::fs::write(edir.join(PART), "title\tOld\n0001.jpg\thttps://x/0.jpg\n").unwrap();
+        let (_, whole) = chapter(Some(&c), &dir, &id, 1).unwrap();
+        assert_eq!(whole.len(), 3);
+        assert!(!edir.join(PART).exists() && edir.join("pages.tsv").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
