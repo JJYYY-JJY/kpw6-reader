@@ -1595,22 +1595,33 @@ fn get_with(dir: &Path, rest: &[String], min_free: u64) -> Result<(), String> {
     let fetch: Arc<dyn Fetch> = Arc::new(Images(Client::new(net, token)?));
     // Downloaded on purpose, like 下载全部: the reading-cache limit leaves it.
     mark_kept(dir, &id);
-    let mut failed = 0;
     let mut full = false;
-    for (k, &order) in orders.iter().enumerate() {
+    // Chapters that failed or came short (an image listed without media): once more at the end,
+    // as the app's downloads do.
+    let (mut todo, mut retry, mut again): (std::collections::VecDeque<u64>, Vec<u64>, bool) =
+        (orders.iter().copied().collect(), Vec::new(), false);
+    loop {
+        let order = match todo.pop_front() {
+            Some(o) => o,
+            None if !again && !retry.is_empty() && !full => {
+                outln!("{} 话没有下载完整，再试一次", retry.len());
+                again = true;
+                todo.extend(retry.drain(..));
+                continue;
+            }
+            None => break,
+        };
         // Full (before the chapter, or a page found it full): the chapters left would only
         // fail page by page, each a download for nothing.
         if full || free_bytes(dir).is_some_and(|f| f < min_free) {
-            outln!("{}", full_hint(dir));
             full = true;
-            failed += orders.len() - k;
             break;
         }
         let (title, list) = match chapter(Some(&c), dir, &id, order) {
             Ok(x) => x,
             Err(e) => {
                 outln!("第 {order} 话：{e}");
-                failed += 1;
+                retry.push(order);
                 continue;
             }
         };
@@ -1637,17 +1648,24 @@ fn get_with(dir: &Path, rest: &[String], min_free: u64) -> Result<(), String> {
         });
         let (d, e) = (done.into_inner(), errs.into_inner());
         full = no_room.into_inner();
-        failed += (e > 0) as usize;
+        // Listed short: its list was not kept, so it is not complete.
+        let short = !dir.join("cache").join(&id).join(order.to_string()).join("pages.tsv").exists();
+        if e > 0 || short {
+            retry.push(order);
+        }
         let again = if full { "" } else { "（再运行一次会补下）" };
         outln!(
-            "第 {order} 话 {title}：{d}/{} 页{}",
+            "第 {order} 话 {title}：{d}/{} 页{}{}",
             list.len(),
-            if e > 0 { format!("，{e} 页失败{again}") } else { String::new() }
+            if e > 0 { format!("，{e} 页失败{again}") } else { String::new() },
+            if short { "，服务器少给了图片" } else { "" }
         );
-        if full && k + 1 == orders.len() {
-            outln!("{}", full_hint(dir));
-        }
     }
+    if full {
+        outln!("{}", full_hint(dir));
+    }
+    let complete = complete_eps(dir, &id);
+    let failed = orders.iter().filter(|o| !complete.contains(o)).count();
     outln!("缓存目录：{}", dir.join("cache").join(&id).display());
     if full {
         Err(format!("空间不足，{failed} 话没有下载完整"))
@@ -1895,6 +1913,22 @@ pub(crate) mod tests {
                                 .collect();
                             j(
                                 serde_json::json!({ "code": 200, "message": "success", "data": { "pages": { "docs": docs, "total": 3, "limit": 40, "page": 1, "pages": 1 }, "ep": { "title": "Six" } } }),
+                            )
+                        } else if let Some(c) = ['4', '3']
+                            .into_iter()
+                            .find(|c| path.starts_with(&format!("comics/{}/order/", c.to_string().repeat(24))))
+                        {
+                            // As "6…" (for `get`): "4…" lists its second image without media the
+                            // first time, "3…" every time.
+                            static ASKED: AtomicUsize = AtomicUsize::new(0);
+                            let short = c == '3' || ASKED.fetch_add(1, Ordering::SeqCst) == 0;
+                            let docs: Vec<serde_json::Value> = (0..3u64)
+                                .map(|i| if short && i == 1 { serde_json::json!({ "media": null }) } else {
+                                    serde_json::json!({ "media": { "originalName": format!("g{i}.jpg"), "path": format!("g{c}{i}.jpg"), "fileServer": server } })
+                                })
+                                .collect();
+                            j(
+                                serde_json::json!({ "code": 200, "message": "success", "data": { "pages": { "docs": docs, "total": 3, "limit": 40, "page": 1, "pages": 1 }, "ep": { "title": "Get" } } }),
                             )
                         } else if path.starts_with("comics/eeeeeeeeeeeeeeeeeeeeeeee/order/") {
                             // A chapter the server lists with no pages at all.
@@ -2558,6 +2592,26 @@ pub(crate) mod tests {
         save_downloads(&dir, "");
         cache_cmd(&dir, &["rm".into(), id.into()]).unwrap();
         assert!(!dir.join("cache").join(id).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `kpw6 pica get` with a chapter listed short (an image without media): as the app's
+    /// downloads, it is not taken as complete; it is asked for once more at the end and made
+    /// whole, and one that stays short fails the command.
+    #[test]
+    fn get_makes_a_short_chapter_whole_or_fails() {
+        let f = fake();
+        let dir = dl_dir(&f, "get-short");
+        let id = "4".repeat(24);
+        get_with(&dir, &[id.clone(), "1".into()], 0).unwrap();
+        assert!(complete_eps(&dir, &id).contains(&1), "left short");
+        let edir = dir.join("cache").join(&id).join("1");
+        assert_eq!(std::fs::read(edir.join("0002.jpg")).unwrap(), b"IMG:g41.jpg");
+        assert_eq!(std::fs::read(edir.join("0003.jpg")).unwrap(), b"IMG:g42.jpg");
+        let id = "3".repeat(24);
+        let e = get_with(&dir, &[id.clone(), "1".into()], 0).unwrap_err();
+        assert!(e.contains("1 话没有下载完整"), "{e}");
+        assert!(!complete_eps(&dir, &id).contains(&1));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
