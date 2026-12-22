@@ -128,6 +128,20 @@ struct Glyph {
     advance: f32,
 }
 
+/// A character that is not drawn on its own (Unicode's default-ignorable ones): it only picks a
+/// form of the one before it (variation selectors, as after an emoji or in a Japanese name's
+/// 葛), joins or splits neighbours (zero-width joiner, non-joiner, space, word joiner, BOM),
+/// marks where a word may break (soft hyphen), or sets direction. A font without it would draw
+/// its missing-glyph box, and some draw a hyphen for the soft one.
+fn invisible(c: char) -> bool {
+    matches!(c,
+        '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
+        | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{fff0}'..='\u{fff8}' | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
+        | '\u{e0000}'..='\u{e0fff}')
+}
+
 pub struct Fonts {
     faces: Vec<FontRef<'static>>,
     cache: RefCell<HashMap<(usize, u16, u32), Rc<Glyph>>>,
@@ -193,7 +207,7 @@ impl Fonts {
     fn glyph(&self, c: char, size: f32) -> Rc<Glyph> {
         // A control character (the \r of a \r\n line end in a server's text, a stray \0 or
         // escape) has no glyph: the font would draw its "missing" box in its place.
-        if c.is_control() {
+        if c.is_control() || invisible(c) {
             return Rc::new(Glyph { left: 0, top: 0, w: 0, h: 0, cov: Vec::new(), advance: 0.0 });
         }
         let (fi, id) = self.face_for(c);
@@ -378,6 +392,34 @@ mod tests {
         // Wrapped as a paragraph, \r\n breaks like \n with nothing left on the lines.
         let lines = f.wrap(40.0, "第一行\r\n第二行", 1000, 3);
         assert!(lines.iter().all(|l| shown(l) == shown(&l.replace('\r', ""))), "{lines:?}");
+    }
+
+    /// Characters that only shape their neighbours or mark a place (the variation selector
+    /// after an emoji, the joiner inside an emoji family, a zero-width space or joiner, a BOM
+    /// left by Windows at the start of a name, a soft hyphen, direction marks) take no width and
+    /// draw nothing, instead of the font's missing-glyph box.
+    #[test]
+    fn invisible_format_characters_draw_nothing() {
+        let Some(f) = Fonts::for_test() else { return };
+        let shown = |s: &str| {
+            let mut g = Gray::new(400, 80, WHITE);
+            let w = f.draw(&mut g, 10, 10, 40.0, BLACK, s, Rect::new(0, 0, 400, 80));
+            (w, g.px)
+        };
+        for s in [
+            "漫\u{fe0f}画",
+            "漫\u{200d}画",
+            "漫\u{200b}画",
+            "\u{feff}漫画",
+            "漫\u{ad}画",
+            "\u{200e}漫画\u{200f}",
+            "漫\u{2060}画",
+            "漫\u{e0101}画",
+            "漫画\u{202e}",
+        ] {
+            assert!(shown(s) == shown("漫画"), "{s:?} drew more than its letters");
+            assert_eq!(f.width(40.0, s), f.width(40.0, "漫画"), "{s:?}");
+        }
     }
 
     #[test]
