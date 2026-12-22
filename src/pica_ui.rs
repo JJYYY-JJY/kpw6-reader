@@ -3090,13 +3090,19 @@ impl App {
         self.busy("正在加载漫画…");
         let cdir = self.dir.join("cache").join(id);
         // The details and the chapters at the same time (two round trips become one).
+        // A chapter list that failed part way (a page after its first did not come): the
+        // chapters that came, with the ones saved before for the rest, and nothing saved.
         let online = self.api().and_then(|c| {
             let (info, eps) = std::thread::scope(|s| {
-                let eps = s.spawn(|| c.eps(id));
+                let eps = s.spawn(|| c.eps_part(id));
                 (c.comic(id), eps.join().unwrap_or_else(|_| Err(pica::other("线程崩了"))))
             });
             let (comic, raw) = info.map_err(err)?;
-            Ok((comic, raw, eps.map_err(err)?))
+            let (eps, failed) = eps.map_err(err)?;
+            if let Some(e) = &failed {
+                elog!("{id}: chapter list in part: {e}");
+            }
+            Ok((comic, raw, eps, failed.is_none()))
         });
         let saved_eps = || -> Vec<Ep> {
             crate::atomic::read_text(&cdir.join("eps.tsv"))
@@ -3110,11 +3116,18 @@ impl App {
         let (comic, raw, eps, offline) = match online {
             // No chapters in the reply (a server hiccup): the ones saved before still show and
             // read, and are not overwritten with nothing.
-            Ok((comic, raw, eps)) if eps.is_empty() => {
+            Ok((comic, raw, eps, _)) if eps.is_empty() => {
                 let _ = pica_cli::save(&cdir.join("comic.json"), &raw.to_string());
                 (comic, raw, saved_eps(), false)
             }
-            Ok((comic, raw, eps)) => {
+            Ok((comic, raw, mut eps, false)) => {
+                let _ = pica_cli::save(&cdir.join("comic.json"), &raw.to_string());
+                let have: HashSet<u64> = eps.iter().map(|e| e.order).collect();
+                eps.extend(saved_eps().into_iter().filter(|e| !have.contains(&e.order)));
+                eps.sort_by_key(|e| e.order);
+                (comic, raw, eps, false)
+            }
+            Ok((comic, raw, eps, true)) => {
                 let _ = pica_cli::save(&cdir.join("comic.json"), &raw.to_string());
                 let _ = pica_cli::save(&cdir.join("eps.tsv"), &pica_cli::eps_text(&eps));
                 (comic, raw, eps, false)
@@ -5291,6 +5304,37 @@ mod tests {
         assert_eq!((d.id.as_str(), d.orders.as_slice()), (first, &[1, 2, 3][..]));
         assert_eq!(c.dl_queue.iter().cloned().collect::<Vec<_>>(), want[1..]);
         pica_cli::tests::finish(d, 20);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A comic whose chapter list fails part way (its second page of 40 does not come): it
+    /// opens online with the chapters that came, and those saved before fill the rest; the part
+    /// that came is not saved as the whole list.
+    #[test]
+    fn a_chapter_list_that_fails_part_way_still_opens() {
+        if Fonts::for_test().is_none() {
+            return;
+        }
+        let f = pica_cli::tests::fake();
+        let dir = pica_cli::tests::dl_dir(&f, "pica-eps-part");
+        let mut a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
+        a.no_covers = true;
+        let id = "e".repeat(24);
+        let orders = |a: &App| match a.stack.last() {
+            Some(View::Comic(v)) => (v.offline, v.eps.iter().map(|e| e.order).collect::<Vec<_>>()),
+            _ => panic!("not on the comic"),
+        };
+        a.open_comic(&id).unwrap();
+        assert_eq!(orders(&a), (false, (6..=45).collect::<Vec<_>>()));
+        let eps_file = dir.join("cache").join(&id).join("eps.tsv");
+        assert!(!eps_file.exists(), "part of the list saved as all of it");
+        // With the whole list saved before: all 45, and the saved list is left as it was.
+        let all: Vec<pica::Ep> = (1..=45).map(|o| pica::Ep { order: o, title: format!("第{o}话") }).collect();
+        pica_cli::save(&eps_file, &pica_cli::eps_text(&all)).unwrap();
+        a.act(Act::Back).unwrap();
+        a.open_comic(&id).unwrap();
+        assert_eq!(orders(&a), (false, (1..=45).collect::<Vec<_>>()));
+        assert_eq!(std::fs::read_to_string(&eps_file).unwrap(), pica_cli::eps_text(&all));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
