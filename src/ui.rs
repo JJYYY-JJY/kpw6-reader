@@ -239,6 +239,44 @@ impl Fonts {
         g
     }
 
+    /// Whether some face has `c`.
+    fn has(&self, c: char) -> bool {
+        self.faces.iter().any(|f| f.glyph_id(c).0 != 0)
+    }
+
+    /// Each character of `s` and whether it is drawn, as measured, drawn and wrapped alike: an
+    /// emoji made of several characters that no face has shows one missing-glyph box, so the
+    /// rest of it (another emoji after a zero-width joiner, a skin tone, the second letter of a
+    /// flag, a keycap) is not drawn after a character no face has.
+    fn marked<'a>(&'a self, s: &'a str) -> impl Iterator<Item = (char, bool)> + 'a {
+        // (The last drawn character was missing; a zero-width joiner came since; the last was
+        // the first letter of a flag.)
+        let (mut missing, mut joined, mut flag) = (false, false, false);
+        s.chars().map(move |c| {
+            if c.is_control() || invisible(c) {
+                joined |= c == '\u{200d}';
+                return (c, true);
+            }
+            let lacks = !self.has(c);
+            let letter = ('\u{1f1e6}'..='\u{1f1ff}').contains(&c);
+            let rest = lacks
+                && missing
+                && (joined || ('\u{1f3fb}'..='\u{1f3ff}').contains(&c) || c == '\u{20e3}' || (letter && flag));
+            joined = false;
+            if rest {
+                flag = false;
+                return (c, false);
+            }
+            (missing, flag) = (lacks, lacks && letter);
+            (c, true)
+        })
+    }
+
+    /// The characters of `s` that are drawn (`marked`).
+    fn shown<'a>(&'a self, s: &'a str) -> impl Iterator<Item = char> + 'a {
+        self.marked(s).filter(|m| m.1).map(|m| m.0)
+    }
+
     /// Distance from the top of a line to its baseline.
     pub fn ascent(&self, size: f32) -> f32 {
         self.faces[0].as_scaled(PxScale::from(size)).ascent()
@@ -250,7 +288,7 @@ impl Fonts {
     }
 
     pub fn width(&self, size: f32, s: &str) -> usize {
-        s.chars().map(|c| self.glyph(c, size).advance).sum::<f32>().ceil() as usize
+        self.shown(s).map(|c| self.glyph(c, size).advance).sum::<f32>().ceil() as usize
     }
 
     /// Draw one line with its top at `y`, clipped to `clip`; returns the width drawn.
@@ -258,7 +296,7 @@ impl Fonts {
     pub fn draw(&self, g: &mut Gray, x: usize, y: usize, size: f32, color: u8, s: &str, clip: Rect) -> usize {
         let base = y as f32 + self.ascent(size);
         let mut pen = x as f32;
-        for c in s.chars() {
+        for c in self.shown(s) {
             let gl = self.glyph(c, size);
             let ox = pen.round() as i32 + gl.left;
             let oy = base.round() as i32 + gl.top;
@@ -293,7 +331,10 @@ impl Fonts {
         let mut lines: Vec<String> = Vec::new();
         let mut cur = String::new();
         let mut w = 0.0;
-        let chars: Vec<char> = s.chars().map(|c| if c == '\n' || c == '\t' { ' ' } else { c }).collect();
+        // (Each with whether it is drawn: the rest of an emoji no face has takes no width, and a
+        // line never breaks before it.)
+        let marks: Vec<(char, bool)> = self.marked(s).collect();
+        let chars: Vec<char> = marks.iter().map(|&(c, _)| if c == '\n' || c == '\t' { ' ' } else { c }).collect();
         let mut i = 0;
         while i < chars.len() {
             let c = chars[i];
@@ -301,7 +342,7 @@ impl Fonts {
                 i += 1;
                 continue;
             }
-            let a = self.glyph(c, size).advance;
+            let a = if marks[i].1 { self.glyph(c, size).advance } else { 0.0 };
             if w + a > max_w && !cur.is_empty() {
                 // Move a partial Latin word (and the punctuation after it) to the next line when
                 // it fits there.
@@ -419,6 +460,35 @@ mod tests {
         ] {
             assert!(shown(s) == shown("漫画"), "{s:?} drew more than its letters");
             assert_eq!(f.width(40.0, s), f.width(40.0, "漫画"), "{s:?}");
+        }
+    }
+
+    /// An emoji made of several characters that no font has (a family joined by zero-width
+    /// joiners, a thumbs-up with a skin tone, a flag of two letters) shows one missing-glyph
+    /// box, not one per character; two flags show two.
+    #[test]
+    fn an_emoji_the_fonts_lack_is_one_box() {
+        let Some(f) = Fonts::for_test() else { return };
+        let lacks = |c: char| f.faces.iter().all(|x| x.glyph_id(c).0 == 0);
+        if !"👨👩👧👍🏽🇨🇳🇯🇵".chars().all(lacks) {
+            eprintln!("skipped, a test font has emoji");
+            return;
+        }
+        let shown = |s: &str| {
+            let mut g = Gray::new(600, 80, WHITE);
+            let w = f.draw(&mut g, 10, 10, 40.0, BLACK, s, Rect::new(0, 0, 600, 80));
+            (w, g.px)
+        };
+        for (s, like) in [
+            ("漫👨\u{200d}👩\u{200d}👧画", "漫👨画"),
+            ("漫👍🏽画", "漫👍画"),
+            ("漫🇨🇳画", "漫🇨画"),
+            ("漫🇨🇳🇯🇵画", "漫👨👨画"),
+        ] {
+            assert!(shown(s) == shown(like), "{s:?} drew more boxes than {like:?}");
+            assert_eq!(f.width(40.0, s), f.width(40.0, like), "{s:?}");
+            assert_eq!(f.wrap(40.0, s, 1000, 1).len(), 1);
+            assert!(f.wrap(40.0, s, 1000, 1).iter().all(|l| shown(l) == shown(like)), "{s:?} wrapped");
         }
     }
 
