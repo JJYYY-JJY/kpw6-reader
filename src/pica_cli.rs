@@ -653,7 +653,7 @@ pub(crate) fn chapter(
         (Err(e), None) => return Err(e.to_string()),
     };
     let pages: Vec<(String, String)> =
-        media.iter().enumerate().map(|(i, m)| (format!("{:04}.{}", i + 1, ext_of(&m.name)), m.url.clone())).collect();
+        media.iter().map(|m| (format!("{:04}.{}", m.at + 1, ext_of(&m.name)), m.url.clone())).collect();
     // Uploaded again: a page cached from the old list under a name the new one gives another
     // image (or drops) goes, or the old image would show (and count as downloaded) in its place.
     for (f, u) in &before {
@@ -1468,7 +1468,13 @@ impl Download {
                     if sp.load(Ordering::Relaxed) {
                         break;
                     }
-                    let failed = errs.into_inner() > 0;
+                    // A chapter listed short (an image the server could not give a place for)
+                    // is not done: its list was not kept, and the end pass asks for it again.
+                    let short = !dir.join("cache").join(&idc).join(order.to_string()).join("pages.tsv").exists();
+                    if short {
+                        elog!("download {idc} chapter {order}: images missing from its list");
+                    }
+                    let failed = errs.into_inner() > 0 || short;
                     // Wi-Fi went during it: the missing pages once more when it is back.
                     if failed && (wifi.down)() && retried != Some(order) {
                         retried = Some(order);
@@ -1876,6 +1882,19 @@ pub(crate) mod tests {
                             ]);
                             j(
                                 serde_json::json!({ "code": 200, "message": "success", "data": { "pages": { "docs": docs, "total": 2, "limit": 40, "page": 1, "pages": 1 }, "ep": { "title": "D" } } }),
+                            )
+                        } else if path.starts_with(&format!("comics/{}/order/", "6".repeat(24))) {
+                            // 3 images; the first time it is asked, the second comes without
+                            // its media (a server fault that passes).
+                            static ASKED: AtomicUsize = AtomicUsize::new(0);
+                            let first = ASKED.fetch_add(1, Ordering::SeqCst) == 0;
+                            let docs: Vec<serde_json::Value> = (0..3u64)
+                                .map(|i| if first && i == 1 { serde_json::json!({ "media": null }) } else {
+                                    serde_json::json!({ "media": { "originalName": format!("s{i}.jpg"), "path": format!("s{i}.jpg"), "fileServer": server } })
+                                })
+                                .collect();
+                            j(
+                                serde_json::json!({ "code": 200, "message": "success", "data": { "pages": { "docs": docs, "total": 3, "limit": 40, "page": 1, "pages": 1 }, "ep": { "title": "Six" } } }),
                             )
                         } else if path.starts_with("comics/eeeeeeeeeeeeeeeeeeeeeeee/order/") {
                             // A chapter the server lists with no pages at all.
@@ -2493,6 +2512,29 @@ pub(crate) mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         d.status()
+    }
+
+    /// A chapter downloaded while the server lists one of its images without media: the other
+    /// images keep their places (the third is 0003, not 0002), the chapter is not counted done
+    /// while it is short, and the pass at the end of the download asks for it again and makes
+    /// it whole.
+    #[test]
+    fn a_chapter_downloaded_short_is_made_whole() {
+        let f = fake();
+        let dir = dl_dir(&f, "pica-dl-short");
+        let id = "6".repeat(24);
+        let d = Download::start(&dir, &id, vec![1]).unwrap();
+        let st = finish(&d, 20);
+        assert_eq!((st.eps_done, st.eps_failed), (1, 0));
+        assert!(complete_eps(&dir, &id).contains(&1), "left short");
+        let edir = dir.join("cache").join(&id).join("1");
+        let text = std::fs::read_to_string(edir.join("pages.tsv")).unwrap();
+        let files: Vec<&str> = text.lines().skip(1).map(|l| l.split('\t').next().unwrap()).collect();
+        assert_eq!(files, ["0001.jpg", "0002.jpg", "0003.jpg"]);
+        for (k, f) in files.iter().enumerate() {
+            assert_eq!(std::fs::read(edir.join(f)).unwrap(), format!("IMG:s{k}.jpg").as_bytes(), "{f}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// An expired login: the download stops at the first chapter the server turns down instead
