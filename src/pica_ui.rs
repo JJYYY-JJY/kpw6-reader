@@ -449,6 +449,36 @@ fn local_dir_key(book: &Path) -> String {
     format!("local:{}", book.parent().unwrap_or(book).display())
 }
 
+/// The page direction for the local book at `path` (`arg`, pages `pages`), Some(true) left to
+/// right: the one picked in the menu for its folder, else what the book says it is.
+///
+/// A folder renamed or moved since takes its pick along: when the book's place was saved under
+/// a folder that is gone (`Progress::moved_from`), that folder's pick is the new folder's from
+/// now on. (A book moved on its own, out of a folder still there, reads as its new folder does.)
+fn local_ltr(
+    dirs: &mut settings::BookDirs,
+    dir: &Path,
+    state: &Path,
+    path: &Path,
+    arg: &str,
+    pages: &[book::Page],
+) -> Option<bool> {
+    let key = local_dir_key(path);
+    if let Some(ltr) = dirs.get(dir, &key) {
+        return Some(ltr);
+    }
+    let was = crate::progress::Progress::new(state, &[arg.to_string()]).with_id(book::identity(pages)).moved_from();
+    let carried = was
+        .map(PathBuf::from)
+        .filter(|w| w.parent().is_some_and(|p| !p.exists()))
+        .and_then(|w| dirs.get(dir, &local_dir_key(&w)));
+    if let Some(ltr) = carried {
+        dirs.set(dir, &key, ltr);
+        return Some(ltr);
+    }
+    book::direction(path)
+}
+
 /// Start the next queued comic while no download runs (one that cannot start is skipped).
 /// Whether one was started.
 fn start_next(dir: &Path, dl: &mut Option<Download>, queue: &mut VecDeque<QueuedDownload>, wifi: &Wifi) -> bool {
@@ -2967,7 +2997,9 @@ impl App {
             o.from_start = from_start;
             // Its folder's direction when one was picked, else what the book says it is.
             let key = local_dir_key(&b.path);
-            if let Some(ltr) = self.book_dirs.get(&self.dir, &key).or_else(|| book::direction(&b.path)) {
+            if let Some(ltr) =
+                local_ltr(&mut self.book_dirs, &self.dir, Path::new(&self.state), &b.path, &o.files[0], &o.pages)
+            {
                 o.ltr = ltr;
             }
             // The next book's first page made ahead, so reading on into it needs no decoding;
@@ -4592,6 +4624,56 @@ pub fn shot(dir: &Path, args: &[String]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_folder_renamed_keeps_the_direction_picked_for_it() {
+        let d = std::env::temp_dir().join(format!("kpw6-dir-moved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let (app, root) = (d.join("app"), d.join("comics"));
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::create_dir_all(root.join("Tintin")).unwrap();
+        std::fs::create_dir_all(root.join("Other")).unwrap();
+        let state = app.join("progress.txt");
+        let zip = |tag: u8| {
+            let pages: Vec<(String, Vec<u8>)> = (1..=3).map(|i| (format!("p{i}.jpg"), vec![tag, i])).collect();
+            let entries: Vec<(&str, &[u8], bool)> =
+                pages.iter().map(|(n, b)| (n.as_str(), b.as_slice(), false)).collect();
+            crate::book::tests::zip(&entries)
+        };
+        std::fs::write(root.join("Tintin/1.cbz"), zip(1)).unwrap();
+        std::fs::write(root.join("Tintin/2.cbz"), zip(2)).unwrap();
+        let ltr = |dirs: &mut settings::BookDirs, p: &Path, save: bool| {
+            let arg = p.to_string_lossy().into_owned();
+            let pages = book::open(std::slice::from_ref(&arg)).unwrap();
+            let got = local_ltr(dirs, &app, &state, p, &arg, &pages);
+            if save {
+                crate::progress::Progress::new(&state, &[arg])
+                    .with_id(book::identity(&pages))
+                    .save(1, 0, &pages[1].name())
+                    .unwrap();
+            }
+            got
+        };
+        // Read both, left to right picked for the folder.
+        let mut dirs = settings::BookDirs::default();
+        assert_eq!(ltr(&mut dirs, &root.join("Tintin/1.cbz"), true), None);
+        dirs.set(&app, &local_dir_key(&root.join("Tintin/1.cbz")), true);
+        assert_eq!(ltr(&mut dirs, &root.join("Tintin/2.cbz"), true), Some(true));
+        // The folder renamed, in a new session: its books still read left to right, and so does
+        // one of them never read before, once the folder's pick has been carried over.
+        std::fs::rename(root.join("Tintin"), root.join("丁丁历险记")).unwrap();
+        std::fs::write(root.join("丁丁历险记/3.cbz"), zip(3)).unwrap();
+        let mut dirs = settings::BookDirs::default();
+        assert_eq!(ltr(&mut dirs, &root.join("丁丁历险记/3.cbz"), false), None);
+        assert_eq!(ltr(&mut dirs, &root.join("丁丁历险记/2.cbz"), true), Some(true));
+        let mut dirs = settings::BookDirs::default();
+        assert_eq!(ltr(&mut dirs, &root.join("丁丁历险记/3.cbz"), false), Some(true));
+        // A book taken out of a folder that is still there reads as its new folder does.
+        assert_eq!(ltr(&mut dirs, &root.join("丁丁历险记/1.cbz"), true), Some(true));
+        std::fs::rename(root.join("丁丁历险记/1.cbz"), root.join("Other/1.cbz")).unwrap();
+        assert_eq!(ltr(&mut dirs, &root.join("Other/1.cbz"), false), None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     fn comic(i: usize) -> Comic {
         Comic {
