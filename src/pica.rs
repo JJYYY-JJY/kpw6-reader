@@ -223,8 +223,13 @@ pub fn eps_count(n: u64) -> u64 {
     }
 }
 
+/// A count: a whole number, also written as a string ("12") or a whole float (12.0); 0 when
+/// missing, null, negative or anything else.
 fn n(v: &Value, k: &str) -> u64 {
-    v.get(k).and_then(|x| x.as_u64().or_else(|| x.as_str().and_then(|s| s.parse().ok()))).unwrap_or(0)
+    let whole = |f: f64| (f >= 0.0 && f.fract() == 0.0 && f < u64::MAX as f64).then_some(f as u64);
+    v.get(k)
+        .and_then(|x| x.as_u64().or_else(|| x.as_f64().and_then(whole)).or_else(|| x.as_str()?.trim().parse().ok()))
+        .unwrap_or(0)
 }
 
 fn strings(v: &Value, k: &str) -> Vec<String> {
@@ -450,17 +455,21 @@ pub fn image_url(file_server: &str, path: &str) -> String {
 }
 
 /// Images of one `pages?page=` response, in reading order, the number of response pages, the
-/// chapter's title, its number of images (0 when the reply does not say) and how many images this
-/// reply listed (those left out included).
-pub fn pages_from(data: &Value) -> Result<(Vec<Media>, u64, String, u64, u64)> {
+/// chapter's title, its number of images (0 when the reply does not say), how many images this
+/// reply listed (those left out included) and how many of them had no usable media (none, null,
+/// no server or path: perhaps a passing fault, so the chapter counts as short). One with control
+/// characters in its URL is left out for good, as no use can be made of it.
+pub fn pages_from(data: &Value) -> Result<(Vec<Media>, u64, String, u64, u64, u64)> {
     let p = data.get("pages").ok_or_else(|| other("响应里没有 pages"))?;
     let docs = p.get("docs").and_then(Value::as_array).ok_or_else(|| other("响应里没有 pages.docs"))?;
-    let mut out = Vec::new();
+    let (mut out, mut left) = (Vec::new(), 0);
     for d in docs {
-        let m = d.get("media").ok_or_else(|| other("图片缺少 media"))?;
+        let m = d.get("media").unwrap_or(&Value::Null);
         let (server, path) = (s(m, "fileServer"), s(m, "path"));
         if server.is_empty() || path.is_empty() {
-            return Err(other("图片缺少 fileServer 或 path"));
+            eprintln!("pica: page without fileServer or path left out");
+            left += 1;
+            continue;
         }
         let name = match s(m, "originalName") {
             n if n.is_empty() => path.rsplit('/').next().unwrap_or_default().to_string(),
@@ -476,7 +485,7 @@ pub fn pages_from(data: &Value) -> Result<(Vec<Media>, u64, String, u64, u64)> {
         out.push(Media { url, name });
     }
     let ep_title = data.get("ep").map(|e| s(e, "title")).unwrap_or_default();
-    Ok((out, n(p, "pages").max(1), ep_title, n(p, "total"), docs.len() as u64))
+    Ok((out, n(p, "pages").max(1), ep_title, n(p, "total"), docs.len() as u64, left))
 }
 
 /// Seconds until a JWT's `exp`, if the token is one (no signature check: display only).
@@ -817,14 +826,15 @@ impl Client {
         Ok(all)
     }
 
-    /// All images of chapter `order` (1 = oldest), the chapter's title, and whether the replies
-    /// listed fewer images than they count (a page came back empty).
+    /// All images of chapter `order` (1 = oldest), the chapter's title, and whether some are
+    /// missing: the replies listed fewer images than they count (a page came back empty), or
+    /// listed some that could not be used.
     pub fn pages(&self, id: &str, order: u64) -> Result<(String, Vec<Media>, bool)> {
         check_id(id)?;
-        let (mut all, mut title, mut count, mut listed) = (Vec::new(), String::new(), 0, 0);
+        let (mut all, mut title, mut count, mut listed, mut left) = (Vec::new(), String::new(), 0, 0, 0);
         let mut page = 1;
         loop {
-            let (media, pages, t, total, docs) =
+            let (media, pages, t, total, docs, bad) =
                 pages_from(&self.call("GET", &format!("comics/{id}/order/{order}/pages?page={page}"), None)?)?;
             if title.is_empty() {
                 title = t;
@@ -832,6 +842,7 @@ impl Client {
             all.extend(media);
             count = count.max(total);
             listed += docs;
+            left += bad;
             // Every image the reply counts is here: no more pages, whatever its page count says
             // (one that counts too many would cost a request per empty page, up to 100). An empty
             // page short of that count does not end the chapter.
@@ -844,7 +855,7 @@ impl Client {
         if all.is_empty() {
             return Err(other(format!("第 {order} 话没有图片")));
         }
-        Ok((title, all, count > 0 && listed < count))
+        Ok((title, all, (count > 0 && listed < count) || left > 0))
     }
 
     /// Download an image (no API headers: the image servers are plain static hosts). When the
@@ -1207,6 +1218,36 @@ mod tests {
             }
         });
         (api, seen)
+    }
+
+    /// A reply in another shape than expected (a count as a string or a whole float, a field
+    /// null or of another type): each comic still lists, with what can be read of it.
+    #[test]
+    fn fields_of_another_type_read_as_far_as_they_can() {
+        let c = comic_from(&json!({ "_id": "5822a6e3ad7ede654696e482", "title": null, "author": 7,
+            "epsCount": "12", "pagesCount": 70.0, "likesCount": null, "totalLikes": "x",
+            "finished": "true", "categories": ["a", null, 3, "b"], "tags": "t", "thumb": null }));
+        assert_eq!((c.title.as_str(), c.author.as_str(), c.eps, c.pages, c.likes), ("", "", 12, 70, 0));
+        assert_eq!(c.categories, ["a", "b"]);
+        assert!(c.tags.is_empty() && c.thumb.is_empty());
+        assert_eq!(n(&json!({ "k": -3 }), "k"), 0);
+        assert_eq!(n(&json!({ "k": 2.5 }), "k"), 0);
+        let rows = json!({ "comics": { "docs": [null, 5, { "_id": "5822a6e3ad7ede654696e482", "title": "T" }],
+            "page": "1", "pages": null, "total": "1" } });
+        let l = listing_from(&rows).unwrap();
+        assert_eq!((l.comics.len(), l.page, l.total), (1, 1, 1));
+    }
+
+    /// One image of a chapter listed without a usable media (none, null, no path): the others
+    /// are still read, and the chapter counts as short, so its list is not kept as whole.
+    #[test]
+    fn a_broken_image_entry_leaves_out_only_itself() {
+        let media = |p: &str| json!({ "media": { "fileServer": "https://s3.picacomic.com", "path": p } });
+        let docs = json!([media("p0.jpg"), {}, { "media": null }, { "media": { "fileServer": "https://s3.picacomic.com", "path": null } }, media("p4.jpg")]);
+        let (got, _, _, _, listed, left) =
+            pages_from(&json!({ "pages": { "docs": docs, "total": 5, "page": 1, "pages": 1 } })).unwrap();
+        assert_eq!(got.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["p0.jpg", "p4.jpg"]);
+        assert_eq!((listed, left), (5, 3));
     }
 
     /// A chapter whose replies count too many pages stops once every image it counts is here; an
