@@ -716,6 +716,19 @@ fn kept_cover_bytes(g: &Gray) -> Vec<u8> {
 }
 
 /// A cover kept by `kept_cover_bytes`; None when there is none, or it is damaged.
+/// A cover kept on disk was just shown from there: its time made now, so the trim of the covers
+/// (oldest first, `pica_cli::trim_dir`) takes those not shown for longest. Left alone within a
+/// day of the last time, to spare the flash a write per cover shown.
+fn cover_shown(path: &Path) {
+    let day = Duration::from_secs(86400);
+    let stale = std::fs::metadata(path).and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|e| e > day));
+    if stale {
+        if let Err(e) = std::fs::File::open(path).and_then(|f| f.set_modified(std::time::SystemTime::now())) {
+            elog!("{}: {e}", path.display());
+        }
+    }
+}
+
 fn read_kept_cover(path: &Path) -> Option<Gray> {
     let b = std::fs::read(path).ok()?;
     let rest = b.strip_prefix(b"KPW6COV1")?;
@@ -856,6 +869,7 @@ impl Covers {
                         let first = pages.first().ok_or("没有图片".to_string())?;
                         let kept = covers_dir.join(format!("local-{}", book::identity(&pages)));
                         if let Some(g) = read_kept_cover(&kept) {
+                            cover_shown(&kept);
                             return Ok(g);
                         }
                         let g = decode(first.read()?)?;
@@ -870,7 +884,10 @@ impl Covers {
                         let downloaded = got.is_some();
                         let b = match got {
                             Some(b) => b,
-                            None => r.read()?,
+                            None => {
+                                cover_shown(&r.cache);
+                                r.read()?
+                            }
                         };
                         match decode_noting(b) {
                             // Its data ends early (a piece missing, the rest gray): downloaded
@@ -6177,6 +6194,69 @@ mod tests {
     /// A local book's cover is kept on disk, made small: the shelf opened again (after a new
     /// start too) shows it without decoding the book's first page again. It goes with the book
     /// when the book is moved or renamed, and a new version copied over gets its own.
+    /// The covers kept on disk are trimmed oldest first, by when each was last shown: a cover
+    /// still shown (a local book's, made from its first page, or one downloaded) outlives one
+    /// made later and not shown since.
+    #[test]
+    fn covers_still_shown_outlive_the_trim() {
+        let dir = std::env::temp_dir().join(format!("kpw6-cover-used-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = |shade: u8| {
+            let f = dir.join("p.png");
+            ui::write_png(&Gray { w: 8, h: 8, px: vec![shade; 64] }, f.to_str().unwrap()).unwrap();
+            std::fs::read(f).unwrap()
+        };
+        struct Serve(Vec<u8>);
+        impl Fetch for Serve {
+            fn fetch(&self, _: &str) -> Result<Vec<u8>, String> {
+                Ok(self.0.clone())
+            }
+        }
+        let book = dir.join("a.cbz");
+        std::fs::write(&book, crate::book::tests::zip(&[("1.png", &png(200), false)])).unwrap();
+        let covers = dir.join("covers");
+        let fetch: Arc<dyn Fetch> = Arc::new(Serve(png(50)));
+        let load = |c: &mut Covers, id: &str, url: &str| {
+            c.fresh(id, url);
+            c.want(id, url);
+            for _ in 0..500 {
+                c.poll();
+                if !c.busy() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(c.mem.contains_key(id), "{id} not loaded");
+        };
+        let local = format!("local:{}", book.display());
+        let online = ("c".repeat(24), "https://img.test/c.jpg".to_string());
+        let mut c = Covers::new(covers.clone(), fetch.clone());
+        load(&mut c, &local, &local);
+        load(&mut c, &online.0, &online.1);
+        // Both made three days ago; one other cover made two days ago, not shown since.
+        let ago = |days: u64| std::time::SystemTime::now() - Duration::from_secs(days * 86400);
+        let files: Vec<PathBuf> = std::fs::read_dir(&covers).unwrap().flatten().map(|e| e.path()).collect();
+        assert_eq!(files.len(), 2);
+        for f in &files {
+            std::fs::File::open(f).unwrap().set_modified(ago(3)).unwrap();
+        }
+        let unused = covers.join("d".repeat(24));
+        std::fs::write(&unused, png(9)).unwrap();
+        std::fs::File::open(&unused).unwrap().set_modified(ago(2)).unwrap();
+        // A new start shows the two again, from the copies on disk.
+        let mut c = Covers::new(covers.clone(), fetch.clone());
+        load(&mut c, &local, &local);
+        load(&mut c, &online.0, &online.1);
+        assert_eq!(c.local_decodes.load(Ordering::SeqCst), 0, "not from the copy on disk");
+        let size = |p: &Path| std::fs::metadata(p).unwrap().len();
+        let total: u64 = files.iter().map(|f| size(f)).sum::<u64>() + size(&unused);
+        assert_eq!(pica_cli::trim_dir(&covers, total - 1, total - size(&unused)).0, 1);
+        assert!(!unused.exists(), "the cover not shown since was kept");
+        assert!(files.iter().all(|f| f.exists()), "a cover still shown was trimmed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_local_cover_is_kept_on_disk_and_follows_the_book() {
         struct NoNet;
