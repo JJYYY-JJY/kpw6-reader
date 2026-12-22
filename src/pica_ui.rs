@@ -4288,6 +4288,23 @@ impl App {
 
     // ------------------------------------------------------------------ main loop
 
+    /// How long the event loop sleeps for a tap, `quiet` into an idle timeout of `idle`. Short
+    /// waits only while covers or the profile are on their way; a download is looked at every
+    /// second; otherwise it sleeps until a tap, a signal or the idle timeout.
+    fn idle_wait(&self, idle: Duration, quiet: Duration) -> Duration {
+        if self.profile_rx.is_some() || self.updates_rx.is_some() || self.covers.busy() {
+            Duration::from_millis(100)
+        } else if self.dl.is_some() || !self.deleting.is_empty() {
+            Duration::from_secs(1)
+        } else if self.held == Some(Hold::Wifi) {
+            // Downloads waiting for Wi-Fi: looked at now and then (the idle timeout still
+            // counts; they go on at the next start).
+            Duration::from_secs(5).min(idle.saturating_sub(quiet))
+        } else {
+            idle.saturating_sub(quiet)
+        }
+    }
+
     /// The event loop (the first screen is up).
     fn run(&mut self) -> Result<(), String> {
         // The cover thumbnails on disk kept within bounds, and the pages read online (not
@@ -4333,19 +4350,7 @@ impl App {
                 outln!("idle timeout ({}s)", idle.as_secs());
                 return Ok(());
             }
-            // Short waits only while covers or the profile are on their way; a download is
-            // looked at every second; otherwise sleep until a tap, a signal or the idle timeout.
-            let wait = if self.profile_rx.is_some() || self.updates_rx.is_some() || self.covers.busy() {
-                Duration::from_millis(100)
-            } else if self.dl.is_some() || !self.deleting.is_empty() {
-                Duration::from_secs(1)
-            } else if self.held == Some(Hold::Wifi) {
-                // Downloads waiting for Wi-Fi: looked at now and then (the idle timeout still
-                // counts; they go on at the next start).
-                Duration::from_secs(5).min(idle.saturating_sub(quiet))
-            } else {
-                idle.saturating_sub(quiet)
-            };
+            let wait = self.idle_wait(idle, quiet);
             let evs = self.t.as_mut().ok_or("no touch")?.poll(wait).map_err(|e| e.to_string())?;
             if crate::REDRAW.swap(false, Ordering::Relaxed) {
                 outln!("redraw (SIGUSR1)");
@@ -6542,6 +6547,49 @@ mod tests {
         assert_eq!(names(&a), ["S", "a", "b", "c", "d", "e"]);
         a.render();
         check_hits(&a);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Left on the home screen, or on the shelf once its covers are up (a book's, a folder's and
+    /// one that cannot be made, from a broken archive), the app sleeps until a tap or the idle
+    /// timeout: no short waits go on (#302 looked at the reader and the online screens).
+    #[test]
+    fn home_and_shelf_left_alone_sleep_until_a_tap() {
+        if Fonts::for_test().is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("kpw6-shelf-idle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let shelf = dir.join("comics");
+        std::fs::create_dir_all(shelf.join("S")).unwrap();
+        let png = |shade: u8| {
+            let f = dir.join("p.png");
+            ui::write_png(&Gray { w: 8, h: 8, px: vec![shade; 64] }, f.to_str().unwrap()).unwrap();
+            std::fs::read(f).unwrap()
+        };
+        std::fs::write(shelf.join("a.cbz"), crate::book::tests::zip(&[("1.png", &png(9), false)])).unwrap();
+        std::fs::write(shelf.join("S/1.cbz"), crate::book::tests::zip(&[("1.png", &png(99), false)])).unwrap();
+        std::fs::write(shelf.join("broken.cbz"), crate::book::tests::zip(&[("1.png", b"not a picture", false)]))
+            .unwrap();
+        let mut a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
+        let (idle, quiet) = (Duration::from_secs(600), Duration::from_secs(30));
+        a.render();
+        assert_eq!(a.idle_wait(idle, quiet), idle - quiet, "home");
+        a.open_shelf(&shelf, "本地漫画").unwrap();
+        a.render();
+        let until = Instant::now() + Duration::from_secs(10);
+        while a.covers.busy() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+            a.update_covers().unwrap();
+        }
+        a.update_covers().unwrap();
+        assert!(a.covers.mem.len() >= 2, "covers not made: {:?}", a.covers.mem.keys().collect::<Vec<_>>());
+        assert_eq!(a.idle_wait(idle, quiet), idle - quiet, "shelf with its covers up");
+        // Drawn again (as after a tap elsewhere): the cover that failed is not asked for again
+        // at once, so nothing keeps the loop awake.
+        a.render();
+        a.update_covers().unwrap();
+        assert_eq!(a.idle_wait(idle, quiet), idle - quiet, "shelf drawn again");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
