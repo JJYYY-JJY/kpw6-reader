@@ -39,7 +39,18 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       # The UI tests measure Chinese text with Noto Sans CJK (src/ui.rs DESKTOP_FONTS), the
       # desktop stand-in for the Kindle's STHeiti; without it CJK glyphs have no width.
-      - run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends fonts-noto-cjk fonts-dejavu-core
+      # The .deb files kept between runs (cached as they are, not unpacked): an Azure mirror now
+      # and then serves at tens of KB/s (fonts-noto-cjk alone is 60 MB; 13 minutes once), while
+      # the cache comes in seconds. apt-get still checks each against the index.
+      - uses: actions/cache@v4
+        with:
+          path: ~/apt-archives
+          key: apt-test-${{ hashFiles('.github/workflows/ci.yml') }}
+      - run: |
+          mkdir -p ~/apt-archives/partial
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends -o Dir::Cache::Archives="$HOME/apt-archives" -o APT::Keep-Downloaded-Packages=true fonts-noto-cjk fonts-dejavu-core
+          sudo chown -R "$USER" ~/apt-archives
       # Host unit tests; the slow #[ignore] ones (corpus, fuzz, dither/upscale reports) stay out.
       # KPW6_REQUIRE_FONTS: the text tests fail, not skip, if the CJK font above is missing.
       - run: cargo test --locked
@@ -118,7 +129,18 @@ jobs:
       # the zig toolchain above and run under qemu user-mode emulation. In this job rather than a
       # job of its own, so the toolchain is set up once (each job costs its setup in minutes).
       # qemu-arm runs the static musl test binary; it sees the host's fonts like a native run.
-      - run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-user fonts-noto-cjk fonts-dejavu-core
+      # The .deb files kept between runs (cached as they are, not unpacked): an Azure mirror now
+      # and then serves at tens of KB/s (fonts-noto-cjk alone is 60 MB; 13 minutes once), while
+      # the cache comes in seconds. apt-get still checks each against the index.
+      - uses: actions/cache@v4
+        with:
+          path: ~/apt-archives
+          key: apt-kindle-build-${{ hashFiles('.github/workflows/ci.yml') }}
+      - run: |
+          mkdir -p ~/apt-archives/partial
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends -o Dir::Cache::Archives="$HOME/apt-archives" -o APT::Keep-Downloaded-Packages=true qemu-user fonts-noto-cjk fonts-dejavu-core
+          sudo chown -R "$USER" ~/apt-archives
       # Lint the build we ship too: code under cfg(target_arch = "arm") or a 32-bit
       # pointer width is never seen by the host clippy job.
       - run: rustup component add clippy && cargo-zigbuild clippy --locked --all-targets --target armv7-unknown-linux-musleabihf -- -D warnings
