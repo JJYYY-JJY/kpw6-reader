@@ -1,10 +1,13 @@
 name: CI
 
-# Pull requests only: main changes only by squash-merging a pull request whose checks passed,
-# so running everything again on the merge commit doubled the Actions minutes (a private repo
-# has a monthly allowance). Run it on main by hand (workflow_dispatch) when wanted.
+# Pull requests, and main after each merge: a cache saved by a pull request's run serves only
+# that pull request, so the Rust and apt caches every pull request starts from are the ones main
+# saves. (The repository is public, so its Actions minutes cost nothing; were it private again,
+# a monthly allowance would count the main runs too.)
 on:
   pull_request:
+  push:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
