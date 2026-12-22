@@ -2755,7 +2755,7 @@ impl App {
         };
         let state = Path::new(&self.state);
         if self.shelf_sort == "recent" {
-            shelf::sort_recent(&mut local, state);
+            shelf::sort_recent(&mut local, state, &shelf::root());
         }
         // Under test, the order (the e2e shelf is made-up books; a reader's own stay out of logs).
         if std::env::var_os("KPW6_TAP_FIFO").is_some() {

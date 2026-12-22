@@ -184,9 +184,20 @@ pub fn reading_order(items: &[Item]) -> Vec<Item> {
 }
 
 /// Order `items` by when they were read, the last first (a folder: its book read last); those
-/// never read keep their order after them. `state` is the progress file.
-pub fn sort_recent(items: &mut [Item], state: &Path) {
-    let keys = crate::progress::keys(state);
+/// never read keep their order after them. `state` is the progress file. A book read and
+/// moved or renamed since, on the shelf under `root`, counts where it is now (`find_moved`).
+pub fn sort_recent(items: &mut [Item], state: &Path, root: &Path) {
+    let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let keys: Vec<String> = crate::progress::keys_with_ids(state)
+        .into_iter()
+        .map(|(k, id)| {
+            let p = Path::new(&k);
+            if k.contains('|') || !p.starts_with(&root) || p.exists() {
+                return k;
+            }
+            find_moved(&root, &id).map_or(k, |p| p.to_string_lossy().into_owned())
+        })
+        .collect();
     let rank = |it: &Item| -> usize {
         let Ok(p) = std::fs::canonicalize(&it.path) else { return usize::MAX };
         let p = p.to_string_lossy();
@@ -234,7 +245,8 @@ fn find_moved(root: &Path, id: &str) -> Option<PathBuf> {
         return None;
     }
     let mut seen = MOVED.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(found) = seen.get(id) {
+    let key = (root.to_path_buf(), id.to_string());
+    if let Some(found) = seen.get(&key) {
         return found.clone().filter(|p| p.exists());
     }
     let mut hits = Vec::new();
@@ -243,12 +255,12 @@ fn find_moved(root: &Path, id: &str) -> Option<PathBuf> {
         [one] => std::fs::canonicalize(one).ok(),
         _ => None,
     };
-    seen.insert(id.to_string(), found.clone());
+    seen.insert(key, found.clone());
     found
 }
 
-/// What `find_moved` found (or did not) this run, by book.
-static MOVED: std::sync::Mutex<std::collections::BTreeMap<String, Option<PathBuf>>> =
+/// What `find_moved` found (or did not) this run, by shelf and book.
+static MOVED: std::sync::Mutex<std::collections::BTreeMap<(PathBuf, String), Option<PathBuf>>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 /// Forget what `find_moved` found: the shelf changed under a running reader (tests).
@@ -377,7 +389,7 @@ mod tests {
         Progress::new(&state, &[d.join("Series/ch2").to_string_lossy().into_owned()]).save(0, 0, "1.jpg").unwrap();
         Progress::new(&state, &[items[4].arg()]).save(0, 0, "p1.jpg").unwrap();
         let mut by_recent = items.clone();
-        sort_recent(&mut by_recent, &state);
+        sort_recent(&mut by_recent, &state, &d);
         assert_eq!(
             by_recent.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(),
             ["Vol 10", "Series", "Vol 2", "bad", "Book"]
@@ -386,7 +398,7 @@ mod tests {
         // archives that do not open are passed over).
         assert_eq!(reading_order(&by_recent).iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["Vol 2", "Vol 10"]);
         // Nothing read (no progress file): the order stays as it is.
-        sort_recent(&mut by_recent, &d.join("none.txt"));
+        sort_recent(&mut by_recent, &d.join("none.txt"), &d);
         assert_eq!(
             by_recent.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(),
             ["Vol 10", "Series", "Vol 2", "bad", "Book"]
@@ -476,6 +488,45 @@ mod tests {
         read(&root.join("a2.cbz"));
         std::fs::remove_file(root.join("a2.cbz")).unwrap();
         assert_eq!(last_read(&state, &root), None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Books read and moved since (into a folder, renamed) keep their place in the 最近读 order,
+    /// and so does the folder they are in now; a look-alike of one does not take its place.
+    #[test]
+    fn books_moved_since_keep_their_place_among_the_recent() {
+        let d = std::env::temp_dir().join(format!("kpw6-shelf-recent-moved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("Series")).unwrap();
+        let zip = |tag: u8| {
+            let pages: Vec<(String, Vec<u8>)> = (1..=3).map(|i| (format!("p{i}.jpg"), vec![tag, i])).collect();
+            let entries: Vec<(&str, &[u8], bool)> =
+                pages.iter().map(|(n, b)| (n.as_str(), b.as_slice(), false)).collect();
+            crate::book::tests::zip(&entries)
+        };
+        for (n, tag) in [("a.cbz", 1), ("b.cbz", 2), ("c.cbz", 3), ("d.cbz", 4)] {
+            std::fs::write(d.join(n), zip(tag)).unwrap();
+        }
+        let state = d.join("progress.txt");
+        let read = |p: &Path| {
+            let arg = p.to_string_lossy().into_owned();
+            let pages = book::open(std::slice::from_ref(&arg)).unwrap();
+            Progress::new(&state, &[arg]).with_id(book::identity(&pages)).save(0, 0, &pages[0].name()).unwrap();
+        };
+        // Read c, then a, then b (b last).
+        for n in ["c.cbz", "a.cbz", "b.cbz"] {
+            read(&d.join(n));
+        }
+        // b into the series folder, renamed; a renamed where it is; d is a look-alike of b's.
+        std::fs::rename(d.join("b.cbz"), d.join("Series/第2卷.cbz")).unwrap();
+        std::fs::rename(d.join("a.cbz"), d.join("a 改名.cbz")).unwrap();
+        let order = |dir: &Path| {
+            let mut items = scan(dir).unwrap();
+            sort_recent(&mut items, &state, &d);
+            items.iter().map(|i| i.name.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(order(&d), ["Series", "a 改名", "c", "d"]);
+        assert_eq!(order(&d.join("Series")), ["第2卷"]);
         let _ = std::fs::remove_dir_all(&d);
     }
 

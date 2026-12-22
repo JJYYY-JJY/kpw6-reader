@@ -175,6 +175,7 @@ pub fn keys_with_ids(path: &Path) -> Vec<(String, String)> {
 }
 
 /// Every book's key, the one read last first.
+#[cfg(test)]
 pub fn keys(path: &Path) -> Vec<String> {
     crate::atomic::read_text(path)
         .map(|s| s.lines().filter_map(|l| l.split('\t').next().filter(|k| !k.is_empty()).map(str::to_owned)).collect())
