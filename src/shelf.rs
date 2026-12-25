@@ -204,9 +204,9 @@ pub fn scan(dir: &Path) -> Result<Vec<Item>, String> {
 }
 
 /// The first line of what [`Kept`] writes: what an older version wrote (its pages in another
-/// order: cover pages first in their folders since #402, back covers last since #406) is not
-/// used.
-const KEPT_HEADER: &str = "#kept 3\n";
+/// order: cover pages first in their folders since #402, back covers last since #406, the
+/// Japanese names of both since #412) is not used.
+const KEPT_HEADER: &str = "#kept 4\n";
 
 /// How many books [`Kept`] keeps (the ones listed last).
 const COUNTS_KEPT: usize = 5000;
