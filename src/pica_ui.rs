@@ -7049,6 +7049,41 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Kindle's own formats copied into comics/ (KCC makes them: .mobi, .azw3, .azw, .kfx, or a
+    /// .cbz that is a MOBI inside): listed as such, and tapped, where they do open (the Kindle's
+    /// own reader, from documents/).
+    #[test]
+    fn kindle_books_on_the_shelf_say_where_they_can_be_read() {
+        if Fonts::for_test().is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("kpw6-shelf-mobi-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let shelf = dir.join("comics");
+        std::fs::create_dir_all(&shelf).unwrap();
+        // A PalmDB header: its name, then "BOOKMOBI" as type and creator at byte 60.
+        let mut mobi = vec![0u8; 78];
+        mobi[..6].copy_from_slice(b"Vol 01");
+        mobi[60..68].copy_from_slice(b"BOOKMOBI");
+        for n in ["a.mobi", "b.AZW3", "c.azw", "d.cbz"] {
+            std::fs::write(shelf.join(n), &mobi).unwrap();
+        }
+        std::fs::write(shelf.join("e.kfx"), b"\xeaDRMION\xee and the rest").unwrap();
+        let mut a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
+        a.no_covers = true;
+        a.open_shelf(&shelf, "本地漫画").unwrap();
+        let Some(View::List(l)) = a.stack.last() else { panic!("no shelf") };
+        let rows: Vec<(String, String)> = l.items.iter().map(|c| (c.title.clone(), c.author.clone())).collect();
+        assert_eq!(rows.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), ["a", "b", "c", "d", "e"], "{rows:?}");
+        for (k, row) in rows.iter().enumerate() {
+            assert_eq!(row.1, "打不开（Kindle 格式）", "{rows:?}");
+            let e = a.act(Act::Open(k)).err().unwrap();
+            assert!(e.starts_with(&format!("「{}」打不开", row.0)), "{e}");
+            assert!(e.contains("documents") && e.contains("Kindle 自带的阅读器") && !e.contains(".cbz"), "{e}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// An EPUB with copy protection (its pages encrypted): listed as such, and tapped, said so.
     #[test]
     fn a_copy_protected_epub_on_the_shelf_says_so() {
