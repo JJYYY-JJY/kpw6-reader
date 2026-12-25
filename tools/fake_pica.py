@@ -300,16 +300,19 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--host", default="127.0.0.1")
-    ap.add_argument("--port", type=int, default=8765)
+    ap.add_argument("--port", type=int, default=8765, help="0: any free port (printed)")
     ap.add_argument("--rate", type=int, default=4_000_000)
     ap.add_argument("--images", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "testdata", "generated"))
     a = ap.parse_args()
     missing = [i for i in IMAGES if not os.path.exists(os.path.join(a.images, i))]
     if missing:
         sys.exit(f"missing {missing} in {a.images}: run tools/gen_testpages.py first")
-    Handler.img_dir, Handler.base, Handler.rate = a.images, f"http://{a.host}:{a.port}", a.rate
+    # Bound before the line that says it is up (tools/test-pica-cli.sh waits for it), and with
+    # the port it got: --port 0 takes any free one.
+    srv = Server((a.host, a.port), Handler)
+    Handler.img_dir, Handler.base, Handler.rate = a.images, f"http://{a.host}:{srv.server_address[1]}", a.rate
     print(f"fake PicACG on {Handler.base}/", flush=True)
-    Server((a.host, a.port), Handler).serve_forever()
+    srv.serve_forever()
 
 
 if __name__ == "__main__":
