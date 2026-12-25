@@ -516,6 +516,12 @@ pub fn comic_info(path: &Path) -> Option<String> {
     comic_info_in(path, &root(), INFO_REACH)
 }
 
+/// [`comic_info`] with the book's pages in `root` (tests of other modules).
+#[cfg(test)]
+pub(crate) fn comic_info_in_for_tests(path: &Path, root: &Path) -> Option<String> {
+    comic_info_in(path, root, INFO_REACH)
+}
+
 fn comic_info_in(path: &Path, root: &Path, reach: u64) -> Option<String> {
     let (book, _) = open_in(path, root).ok()?;
     let i = book.info?;
