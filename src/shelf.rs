@@ -164,71 +164,172 @@ pub fn first_book(dir: &Path) -> Option<PathBuf> {
 }
 
 /// The books and folders in `dir`, folders first, each in natural order, every book opened to
-/// count its pages (the app keeps the counts: [`scan_with_counts`]).
+/// count its pages (the app keeps the counts: [`scan_kept`]).
 #[cfg(test)]
 pub fn scan(dir: &Path) -> Result<Vec<Item>, String> {
     scan_counting(dir, &mut |p| archive_pages(p))
 }
 
-/// How many books' page counts `counts_file` keeps (the ones listed last).
+/// How many books [`Kept`] keeps (the ones listed last).
 const COUNTS_KEPT: usize = 5000;
 
-/// [`scan`], with the page count of each file book kept in `counts_file` under its size and
-/// modification time (as covers are), and taken from there while the file is unchanged. Opening
-/// a book to count its pages can take long: an EPUB made by KCC has a document for each page,
-/// all read for its spine (60 such books of 200 pages took 1.1 s under qemu-arm, Dec 25); the
-/// count kept takes a stat. A book that does not open (no pages) is not kept: it may still be
+/// One book file as last opened: its size and modification time, page count, what it is made
+/// of (`book::identity`), and where a saved place (by its hash) falls in it.
+#[derive(Clone)]
+struct KeptBook {
+    len: u64,
+    mtime: u128,
+    pages: usize,
+    id: String,
+    /// (hash of the saved place, the page it falls on, 0-based, if any).
+    place: Option<(u64, Option<usize>)>,
+    /// When it was listed: the ones listed last are kept first.
+    used: u64,
+}
+
+/// What opening each book file of the shelf found, kept on disk (`shelf-pages.tsv` in the
+/// data directory) under the file's size and modification time, as covers are, and taken from
+/// there while the file is unchanged. Opening a book can take long: an EPUB made by KCC has a
+/// document for each page, all read for its spine (60 such books of 200 pages took 0.6-1.1 s
+/// to count and as long again to find their saved places, under qemu-arm, Dec 25); what is
+/// kept takes a stat. A book that does not open (no pages) is not kept: it may still be
 /// copying.
-pub fn scan_with_counts(dir: &Path, counts_file: &Path) -> Result<Vec<Item>, String> {
-    let text = crate::atomic::read_text(counts_file).unwrap_or_default();
-    // path -> (size, mtime in ns, pages), in the file's order.
-    let mut kept: Vec<(String, u64, u128, usize)> = text
-        .lines()
-        .filter_map(|l| {
-            let mut f = l.splitn(4, '\t');
-            let (len, mtime, pages, path) = (f.next()?, f.next()?, f.next()?, f.next()?);
-            Some((path.to_string(), len.parse().ok()?, mtime.parse().ok()?, pages.parse().ok()?))
-        })
-        .collect();
-    let index: std::collections::HashMap<String, usize> =
-        kept.iter().enumerate().map(|(i, k)| (k.0.clone(), i)).collect();
-    let mut seen: Vec<(String, u64, u128, usize)> = Vec::new();
-    let mut changed = false;
-    let items = scan_counting(dir, &mut |p| {
+pub struct Kept {
+    file: PathBuf,
+    books: std::collections::HashMap<String, KeptBook>,
+    tick: u64,
+    changed: bool,
+}
+
+/// The size and modification time (ns) of the file at `p`.
+fn stamp(p: &Path) -> Option<(u64, u128)> {
+    let m = std::fs::metadata(p).ok()?;
+    let t = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some((m.len(), t.as_nanos()))
+}
+
+/// A saved place, as one number.
+fn place_hash(saved: &crate::progress::Saved) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for b in format!("{}\t{}\t{}", saved.0, saved.1, saved.2).bytes() {
+        h = (h ^ b as u64).wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+impl Kept {
+    /// What `file` keeps (nothing when it is missing or unreadable). Lines are "size TAB mtime
+    /// TAB pages TAB id TAB place TAB path", place "hash:page" ("hash:-" when it falls on no
+    /// page, "-" when not found yet); lines of size, mtime, pages and path alone (#393) read
+    /// as having no id or place.
+    pub fn load(file: &Path) -> Kept {
+        let text = crate::atomic::read_text(file).unwrap_or_default();
+        let n = text.lines().count() as u64;
+        let mut books = std::collections::HashMap::new();
+        for (i, l) in text.lines().enumerate() {
+            let f: Vec<&str> = l.splitn(6, '\t').collect();
+            let (id, place, path) = match f.len() {
+                4 => ("", "-", f[3]),
+                6 => (f[3], f[4], f[5]),
+                _ => continue,
+            };
+            let (Ok(len), Ok(mtime), Ok(pages)) = (f[0].parse(), f[1].parse(), f[2].parse()) else { continue };
+            let place = place.split_once(':').and_then(|(h, at)| Some((h.parse().ok()?, at.parse().ok())));
+            let used = n - i as u64;
+            books.entry(path.to_string()).or_insert(KeptBook { len, mtime, pages, id: id.to_string(), place, used });
+        }
+        Kept { file: file.to_path_buf(), books, tick: n, changed: false }
+    }
+
+    /// The book at `p` as kept, if the file is unchanged since; else opened again (and kept,
+    /// if it has pages). None when it does not open.
+    fn book(&mut self, p: &Path) -> Option<&mut KeptBook> {
         let key = p.to_string_lossy().into_owned();
-        let stamp = std::fs::metadata(p).ok().and_then(|m| {
-            let t = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
-            Some((m.len(), t.as_nanos()))
-        });
-        let Some((len, mtime)) = stamp else { return archive_pages(p) };
-        if let Some(&i) = index.get(&key) {
-            let k = &kept[i];
-            if (k.1, k.2) == (len, mtime) {
-                seen.push(k.clone());
-                return k.3;
-            }
+        let (len, mtime) = stamp(p)?;
+        self.tick += 1;
+        let tick = self.tick;
+        let fresh = self.books.get(&key).is_some_and(|b| (b.len, b.mtime) == (len, mtime));
+        if !fresh {
+            let pages = book::open(std::slice::from_ref(&key)).ok().filter(|p| !p.is_empty())?;
+            let b = KeptBook { len, mtime, pages: pages.len(), id: book::identity(&pages), place: None, used: tick };
+            self.books.insert(key.clone(), b);
+            self.changed = true;
         }
-        let n = archive_pages(p);
-        if n > 0 {
-            seen.push((key, len, mtime, n));
-            changed = true;
-        }
-        n
-    })?;
-    if changed {
-        // Those listed now first, then the rest as they were, up to COUNTS_KEPT.
-        let now: std::collections::HashSet<String> = seen.iter().map(|k| k.0.clone()).collect();
-        kept.retain(|k| !now.contains(&k.0));
-        let all = seen.into_iter().chain(kept).take(COUNTS_KEPT);
-        let out: String = all
-            .filter(|k| !k.0.contains(['\n', '\t']))
-            .map(|(path, len, mtime, n)| format!("{len}\t{mtime}\t{n}\t{path}\n"))
-            .collect();
-        if let Err(e) = crate::atomic::write(counts_file, out.as_bytes()) {
-            elog!("{}: {e}", counts_file.display());
+        let b = self.books.get_mut(&key)?;
+        b.used = tick;
+        Some(b)
+    }
+
+    /// Pages in the book file at `p` (0 when it does not open).
+    fn pages(&mut self, p: &Path) -> usize {
+        match stamp(p) {
+            Some(_) => self.book(p).map_or(0, |b| b.pages),
+            None => archive_pages(p),
         }
     }
-    Ok(items)
+
+    /// [`Item::progress_in`], from what is kept for a book file: it is opened again only when
+    /// it changed, or its saved place did.
+    pub fn progress(&mut self, item: &Item, table: &Table) -> Option<(usize, usize)> {
+        if item.path.is_dir() {
+            return item.progress_in(table);
+        }
+        let Kind::Book(_) = item.kind else { return None };
+        let args = [item.arg()];
+        let found = table.get(&args).cloned();
+        if found.is_none() && !table.has_moved() {
+            return None;
+        }
+        let b = self.book(&item.path)?;
+        let saved = found.or_else(|| table.get_with_id(&args, &b.id))?;
+        let h = place_hash(&saved);
+        let total = b.pages;
+        let at = match b.place {
+            Some((kept, at)) if kept == h => at,
+            _ => {
+                let pages = book::open(&args).ok()?;
+                let names: Vec<String> = pages.iter().map(book::Page::name).collect();
+                let at = crate::progress::resolve(&saved, &names).map(|(f, _)| f);
+                let b = self.book(&item.path)?;
+                b.place = Some((h, at));
+                self.changed = true;
+                at
+            }
+        };
+        at.map(|f| (f + 1, total))
+    }
+
+    /// Writes what is kept, if anything changed: the books listed last first, up to
+    /// COUNTS_KEPT.
+    pub fn save(&mut self) {
+        if !self.changed {
+            return;
+        }
+        let mut all: Vec<(&String, &KeptBook)> =
+            self.books.iter().filter(|(p, b)| !p.contains(['\n', '\t']) && !b.id.contains(['\n', '\t'])).collect();
+        all.sort_by_key(|(_, b)| std::cmp::Reverse(b.used));
+        let out: String = all
+            .into_iter()
+            .take(COUNTS_KEPT)
+            .map(|(path, b)| {
+                let place = match b.place {
+                    Some((h, Some(at))) => format!("{h}:{at}"),
+                    Some((h, None)) => format!("{h}:-"),
+                    None => "-".into(),
+                };
+                format!("{}\t{}\t{}\t{}\t{place}\t{path}\n", b.len, b.mtime, b.pages, b.id)
+            })
+            .collect();
+        match crate::atomic::write(&self.file, out.as_bytes()) {
+            Ok(()) => self.changed = false,
+            Err(e) => elog!("{}: {e}", self.file.display()),
+        }
+    }
+}
+
+/// [`scan`], with each file book's page count from `kept` (and kept there).
+pub fn scan_kept(dir: &Path, kept: &mut Kept) -> Result<Vec<Item>, String> {
+    scan_counting(dir, &mut |p| kept.pages(p))
 }
 
 /// [`scan`], with `pages` giving a file book's page count.
@@ -641,7 +742,8 @@ mod tests {
     /// Page counts kept with each book's size and modification time: a book left alone is not
     /// opened again (its count is taken even when its inside changed under the same size and
     /// time), one changed in size or time is counted again, one that does not open is not
-    /// kept, and the file keeps the books listed last, up to COUNTS_KEPT.
+    /// kept, and the file keeps the books listed last, up to COUNTS_KEPT. Lines of #393 (no id,
+    /// no place) still read.
     #[test]
     fn page_counts_are_kept_while_the_book_is_unchanged() {
         let d = std::env::temp_dir().join(format!("kpw6-shelf-counts-{}", std::process::id()));
@@ -653,12 +755,17 @@ mod tests {
         let three = book::tests::zip(&[("1.png", b"a", false), ("2.png", b"b", false), ("3.png", b"c", false)]);
         std::fs::write(shelf.join("a.cbz"), &two).unwrap();
         std::fs::write(shelf.join("b.cbz"), b"half copied").unwrap();
-        let kinds =
-            |dir: &Path| -> Vec<Kind> { scan_with_counts(dir, &counts).unwrap().into_iter().map(|i| i.kind).collect() };
+        let kinds = |dir: &Path| -> Vec<Kind> {
+            let mut k = Kept::load(&counts);
+            let v = scan_kept(dir, &mut k).unwrap().into_iter().map(|i| i.kind).collect();
+            k.save();
+            v
+        };
         assert_eq!(kinds(&shelf), [Kind::Book(2), Kind::Book(0)]);
         let text = std::fs::read_to_string(&counts).unwrap();
         assert_eq!(text.lines().count(), 1, "{text}");
-        assert!(text.ends_with(&format!("\t2\t{}\n", shelf.join("a.cbz").display())), "{text}");
+        assert!(text.ends_with(&format!("\t-\t{}\n", shelf.join("a.cbz").display())), "{text}");
+        assert_eq!(text.split('\t').nth(2), Some("2"), "{text}");
         // Not opened again while its size and time stay: garbage of the same size reads as 2.
         let mtime = std::fs::metadata(shelf.join("a.cbz")).unwrap().modified().unwrap();
         let f = std::fs::OpenOptions::new().write(true).open(shelf.join("a.cbz")).unwrap();
@@ -683,14 +790,72 @@ mod tests {
         let text = std::fs::read_to_string(&counts).unwrap();
         let paths: Vec<&str> = text.lines().map(|l| l.rsplit('\t').next().unwrap()).collect();
         let p = |d: &Path, n: &str| d.join(n).to_string_lossy().into_owned();
-        assert_eq!(paths, [p(&other, "c.cbz"), p(&shelf, "a.cbz"), p(&shelf, "b.cbz")]);
-        let many: String = (0..COUNTS_KEPT + 10).map(|i| format!("1\t1\t1\t/gone/{i}.cbz\n")).collect();
+        assert_eq!(paths[0], p(&other, "c.cbz"));
+        assert_eq!(paths.len(), 3);
+        // Lines as #393 wrote them still read; many are cut to COUNTS_KEPT.
+        let (len, t) = stamp(&other.join("c.cbz")).unwrap();
+        let mut many = format!("{len}\t{t}\t7\t{}\n", p(&other, "c.cbz"));
+        many += &(0..COUNTS_KEPT + 10).map(|i| format!("1\t1\t1\t/gone/{i}.cbz\n")).collect::<String>();
         std::fs::write(&counts, many).unwrap();
+        assert_eq!(kinds(&other), [Kind::Book(7)], "taken from the old line");
         std::fs::write(other.join("c.cbz"), &three).unwrap();
         assert_eq!(kinds(&other), [Kind::Book(3)]);
         let text = std::fs::read_to_string(&counts).unwrap();
         assert_eq!(text.lines().count(), COUNTS_KEPT);
         assert!(text.starts_with(&format!("{}\t", three.len())), "the book listed now is kept");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// The place a book's line on the shelf shows, from what is kept: the same as
+    /// `progress_in` gives, without opening the book again while it and its saved place stay;
+    /// found again when the place changes, the book changes, or the book was moved (its place
+    /// saved under a path gone since, found by what it is made of).
+    #[test]
+    fn saved_places_are_kept_while_book_and_place_stay() {
+        let d = std::env::temp_dir().join(format!("kpw6-shelf-places-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let shelf = d.join("comics");
+        std::fs::create_dir_all(&shelf).unwrap();
+        let (counts, state) = (d.join("shelf-pages.tsv"), d.join("progress"));
+        let three = book::tests::zip(&[("1.png", b"a", false), ("2.png", b"b", false), ("3.png", b"c", false)]);
+        std::fs::write(shelf.join("a.cbz"), &three).unwrap();
+        std::fs::write(shelf.join("unread.cbz"), book::tests::zip(&[("x.png", b"x", false)])).unwrap();
+        let a = [shelf.join("a.cbz").to_string_lossy().into_owned()];
+        let save = |args: &[String], i: usize| {
+            let pages = book::open(args).unwrap();
+            let id = book::identity(&pages);
+            crate::progress::Progress::new(&state, args).with_id(id).save(i, 0, &pages[i].name()).unwrap();
+        };
+        save(&a, 1);
+        let places = || -> Vec<Option<(usize, usize)>> {
+            let mut k = Kept::load(&counts);
+            let items = scan_kept(&shelf, &mut k).unwrap();
+            let table = Table::read(&state);
+            let v: Vec<_> = items.iter().map(|i| k.progress(i, &table)).collect();
+            let plain: Vec<_> = items.iter().map(|i| i.progress_in(&table)).collect();
+            k.save();
+            assert_eq!(v, plain, "as progress_in gives");
+            v
+        };
+        assert_eq!(places(), [Some((2, 3)), None]);
+        assert!(std::fs::read_to_string(&counts).unwrap().contains(":1\t"));
+        // Kept: a page that would be found elsewhere, under the same size and time, is not.
+        let mtime = std::fs::metadata(&a[0]).unwrap().modified().unwrap();
+        let swapped = book::tests::zip(&[("2.png", b"b", false), ("1.png", b"a", false), ("3.png", b"c", false)]);
+        assert_eq!(swapped.len(), three.len());
+        std::fs::write(&a[0], &swapped).unwrap();
+        f_touch(Path::new(&a[0]), mtime);
+        let mut k = Kept::load(&counts);
+        let items = scan_kept(&shelf, &mut k).unwrap();
+        assert_eq!(k.progress(&items[0], &Table::read(&state)), Some((2, 3)), "not opened again");
+        // A new place: found again.
+        std::fs::write(&a[0], &three).unwrap();
+        f_touch(Path::new(&a[0]), mtime);
+        save(&a, 2);
+        assert_eq!(places(), [Some((3, 3)), None]);
+        // The book moved: its place is found by what it is made of.
+        std::fs::rename(&a[0], shelf.join("b.cbz")).unwrap();
+        assert_eq!(places(), [Some((3, 3)), None]);
         std::fs::remove_dir_all(&d).unwrap();
     }
 
