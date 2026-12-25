@@ -203,6 +203,10 @@ pub fn scan(dir: &Path) -> Result<Vec<Item>, String> {
     scan_counting(dir, &mut |p| archive_pages(p))
 }
 
+/// The first line of what [`Kept`] writes: what an older version wrote (its pages in another
+/// order: cover pages first in their folders since #402) is not used.
+const KEPT_HEADER: &str = "#kept 2\n";
+
 /// How many books [`Kept`] keeps (the ones listed last).
 const COUNTS_KEPT: usize = 5000;
 
@@ -256,22 +260,19 @@ fn place_hash(saved: &crate::progress::Saved) -> u64 {
 }
 
 impl Kept {
-    /// What `file` keeps (nothing when it is missing or unreadable). Lines are "size TAB mtime
-    /// TAB pages TAB id TAB place TAB path", place "hash:page" ("hash:-" when it falls on no
-    /// page, "-" when not found yet); lines of size, mtime, pages and path alone (#393) read
-    /// as having no id or place.
+    /// What `file` keeps (nothing when it is missing, unreadable or written by an older
+    /// version). After KEPT_HEADER, lines are "size TAB mtime TAB pages TAB id TAB place TAB
+    /// path", place "hash:page" ("hash:-" when it falls on no page, "-" when not found yet).
     pub fn load(file: &Path) -> Kept {
         let text = crate::atomic::read_text(file).unwrap_or_default();
+        // What an older version kept (another page order, so other places and ids) is dropped.
+        let text = text.strip_prefix(KEPT_HEADER).unwrap_or("");
         let n = text.lines().count() as u64;
         let mut books = std::collections::HashMap::new();
         for (i, l) in text.lines().enumerate() {
             let f: Vec<&str> = l.splitn(6, '\t').collect();
-            let (id, place, path) = match f.len() {
-                4 => ("", "-", f[3]),
-                6 => (f[3], f[4], f[5]),
-                _ => continue,
-            };
-            let (Ok(len), Ok(mtime), Ok(pages)) = (f[0].parse(), f[1].parse(), f[2].parse()) else { continue };
+            let [len, mtime, pages, id, place, path] = f[..] else { continue };
+            let (Ok(len), Ok(mtime), Ok(pages)) = (len.parse(), mtime.parse(), pages.parse()) else { continue };
             let place = place.split_once(':').and_then(|(h, at)| Some((h.parse().ok()?, at.parse().ok())));
             let used = n - i as u64;
             books.entry(path.to_string()).or_insert(KeptBook { len, mtime, pages, id: id.to_string(), place, used });
@@ -353,17 +354,15 @@ impl Kept {
         let mut all: Vec<(&String, &KeptBook)> =
             self.books.iter().filter(|(p, b)| !p.contains(['\n', '\t']) && !b.id.contains(['\n', '\t'])).collect();
         all.sort_by_key(|(_, b)| std::cmp::Reverse(b.used));
-        let out: String = all
-            .into_iter()
-            .take(COUNTS_KEPT)
-            .map(|(path, b)| {
+        let out: String = std::iter::once(KEPT_HEADER.to_string())
+            .chain(all.into_iter().take(COUNTS_KEPT).map(|(path, b)| {
                 let place = match b.place {
                     Some((h, Some(at))) => format!("{h}:{at}"),
                     Some((h, None)) => format!("{h}:-"),
                     None => "-".into(),
                 };
                 format!("{}\t{}\t{}\t{}\t{place}\t{path}\n", b.len, b.mtime, b.pages, b.id)
-            })
+            }))
             .collect();
         match crate::atomic::write(&self.file, out.as_bytes()) {
             Ok(()) => self.changed = false,
@@ -855,9 +854,9 @@ mod tests {
         };
         assert_eq!(kinds(&shelf), [Kind::Book(2), Kind::Book(0)]);
         let text = std::fs::read_to_string(&counts).unwrap();
-        assert_eq!(text.lines().count(), 1, "{text}");
+        assert_eq!(text.lines().count(), 2, "{text}");
         assert!(text.ends_with(&format!("\t-\t{}\n", shelf.join("a.cbz").display())), "{text}");
-        assert_eq!(text.split('\t').nth(2), Some("2"), "{text}");
+        assert_eq!(text.lines().nth(1).unwrap().split('\t').nth(2), Some("2"), "{text}");
         // Not opened again while its size and time stay: garbage of the same size reads as 2.
         let mtime = std::fs::metadata(shelf.join("a.cbz")).unwrap().modified().unwrap();
         let f = std::fs::OpenOptions::new().write(true).open(shelf.join("a.cbz")).unwrap();
@@ -880,21 +879,25 @@ mod tests {
         std::fs::write(other.join("c.cbz"), &two).unwrap();
         assert_eq!(kinds(&other), [Kind::Book(2)]);
         let text = std::fs::read_to_string(&counts).unwrap();
-        let paths: Vec<&str> = text.lines().map(|l| l.rsplit('\t').next().unwrap()).collect();
+        let paths: Vec<&str> = text.lines().skip(1).map(|l| l.rsplit('\t').next().unwrap()).collect();
         let p = |d: &Path, n: &str| d.join(n).to_string_lossy().into_owned();
         assert_eq!(paths[0], p(&other, "c.cbz"));
         assert_eq!(paths.len(), 3);
-        // Lines as #393 wrote them still read; many are cut to COUNTS_KEPT.
+        // What an older version wrote (no header: other page order) is not used; many lines
+        // are cut to COUNTS_KEPT.
         let (len, t) = stamp(&other.join("c.cbz")).unwrap();
-        let mut many = format!("{len}\t{t}\t7\t{}\n", p(&other, "c.cbz"));
-        many += &(0..COUNTS_KEPT + 10).map(|i| format!("1\t1\t1\t/gone/{i}.cbz\n")).collect::<String>();
+        let line = format!("{len}\t{t}\t7\tid\t-\t{}\n", p(&other, "c.cbz"));
+        std::fs::write(&counts, &line).unwrap();
+        assert_eq!(kinds(&other), [Kind::Book(2)], "counted again");
+        let mut many = format!("{KEPT_HEADER}{line}");
+        many += &(0..COUNTS_KEPT + 10).map(|i| format!("1\t1\t1\tid\t-\t/gone/{i}.cbz\n")).collect::<String>();
         std::fs::write(&counts, many).unwrap();
-        assert_eq!(kinds(&other), [Kind::Book(7)], "taken from the old line");
+        assert_eq!(kinds(&other), [Kind::Book(7)], "taken from the kept line");
         std::fs::write(other.join("c.cbz"), &three).unwrap();
         assert_eq!(kinds(&other), [Kind::Book(3)]);
         let text = std::fs::read_to_string(&counts).unwrap();
-        assert_eq!(text.lines().count(), COUNTS_KEPT);
-        assert!(text.starts_with(&format!("{}\t", three.len())), "the book listed now is kept");
+        assert_eq!(text.lines().count(), COUNTS_KEPT + 1);
+        assert!(text.starts_with(&format!("{KEPT_HEADER}{}\t", three.len())), "the book listed now is kept");
         std::fs::remove_dir_all(&d).unwrap();
     }
 

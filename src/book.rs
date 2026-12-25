@@ -403,7 +403,7 @@ pub fn open(args: &[String]) -> Result<Vec<Page>, String> {
                     return Err(format!("{a}: {}", why.note()));
                 }
             }
-            files.sort_by(|x, y| natural_cmp(&x.to_string_lossy(), &y.to_string_lossy()));
+            files.sort_by(|x, y| page_cmp(&x.to_string_lossy(), &y.to_string_lossy()));
             pages.extend(files.into_iter().map(Page::File));
         } else if has_ext(a, &ARCHIVE_EXT) || has_ext(a, &OTHER_ARCHIVE_EXT) {
             if is_7z_file(p) {
@@ -420,7 +420,7 @@ pub fn open(args: &[String]) -> Result<Vec<Page>, String> {
                     return Err(format!("{a}: {}", why.note()));
                 }
                 let mut entries: Vec<crate::tar::Entry> = all.into_iter().filter(|e| is_image(&e.name)).collect();
-                entries.sort_by(|x, y| natural_cmp(&x.name, &y.name));
+                entries.sort_by(|x, y| page_cmp(&x.name, &y.name));
                 let z = Arc::new(p.to_path_buf());
                 pages.extend(entries.into_iter().map(|e| Page::Tar(z.clone(), Arc::new(e))));
                 if pages.len() == n0 {
@@ -450,7 +450,7 @@ pub fn open(args: &[String]) -> Result<Vec<Page>, String> {
                 }
                 None => {
                     let mut entries: Vec<Entry> = all.into_iter().filter(|e| is_image(&e.name)).collect();
-                    entries.sort_by(|x, y| natural_cmp(&x.name, &y.name));
+                    entries.sort_by(|x, y| page_cmp(&x.name, &y.name));
                     entries
                 }
             };
@@ -1015,6 +1015,24 @@ pub fn is_image(name: &str) -> bool {
 /// Full-width digits ("第１０話") are digits too, and so is a number in Chinese numerals right
 /// after 第, 卷 or 册 ("第十话" comes after "第九话" and level with "第10话"; "卷十" after "卷二"). 上, 中 and 下 ending a
 /// volume's name ("上卷", "(中)", "下") come in that order, not in code-point order (上 < 下 < 中).
+/// The order of a book's pages by name: natural order ([`natural_cmp`]), but a page named as
+/// the cover (cover, front or 封面, in any case, whatever its extension) first in its own
+/// folder, where numbered pages would come before it (001.jpg before cover.jpg). The cover's
+/// name is read as if it began with the lowest character, so the order stays a total one
+/// whatever folders the book has.
+pub(crate) fn page_cmp(a: &str, b: &str) -> Ordering {
+    fn key(n: &str) -> std::borrow::Cow<'_, str> {
+        let at = n.rfind(['/', '\\']).map_or(0, |i| i + 1);
+        let stem = n[at..].rsplit_once('.').map_or(&n[at..], |(s, _)| s);
+        if ["cover", "front", "封面"].iter().any(|c| stem.eq_ignore_ascii_case(c)) {
+            format!("{}\u{0}{}", &n[..at], &n[at..]).into()
+        } else {
+            n.into()
+        }
+    }
+    natural_cmp(&key(a), &key(b))
+}
+
 pub fn natural_cmp(a: &str, b: &str) -> Ordering {
     // Names on a shelf share long prefixes ("进击的巨人 第"), so start where they differ. Back up
     // over any character that changes how what follows reads: a digit or Chinese numeral (part of
@@ -1889,10 +1907,11 @@ pub(crate) mod tests {
         let pages = open(&[p.to_string_lossy().into_owned()]).unwrap();
         let got: Vec<String> = pages.iter().map(|p| p.name().split_once(':').unwrap().1.to_string()).collect();
         assert_eq!(got.len(), 8);
-        assert_eq!(got[..2], ["1 一.jpg", "2 二.jpg"]);
-        assert!(got[2..4].iter().all(|n| n.starts_with('x') && !n.contains('\u{FFFD}')), "{got:?}");
-        assert_ne!(got[2], got[3]);
-        assert_eq!(got[4..], ["封面.jpg", "第一话.jpg", "第二话.jpg", "第十话.jpg"]);
+        // 封面 (cover) first, as a page named as the cover is.
+        assert_eq!(got[..3], ["封面.jpg", "1 一.jpg", "2 二.jpg"]);
+        assert!(got[3..5].iter().all(|n| n.starts_with('x') && !n.contains('\u{FFFD}')), "{got:?}");
+        assert_ne!(got[3], got[4]);
+        assert_eq!(got[5..], ["第一话.jpg", "第二话.jpg", "第十话.jpg"]);
 
         // An EPUB packed the same way: its package names the pages in UTF-8.
         let opf = r#"<package><manifest><item id="p1" href="%E7%AC%AC%E4%BA%8C%E8%AF%9D.jpg" media-type="image/jpeg"/><item id="p2" href="第一话.jpg" media-type="image/jpeg"/></manifest><spine><itemref idref="p1"/><itemref idref="p2"/></spine></package>"#;
@@ -2847,6 +2866,37 @@ pub(crate) mod tests {
         let e = open(&[d.to_string_lossy().into_owned()]).unwrap_err();
         assert!(e.contains("图片是 AVIF 格式"), "{e}");
         assert_eq!(unreadable(&d), Some(Empty::Format("AVIF").note()));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A page named as the cover (cover, front, 封面, any case) comes first in its own folder,
+    /// before pages numbered 001 and on, in a folder, a ZIP, a TAR and a 7z alike; in a book of
+    /// chapter folders each chapter's cover stays at the head of its chapter. A page whose name
+    /// only holds the word (backcover, cover2) keeps its place.
+    #[test]
+    fn a_page_named_cover_comes_first_in_its_folder() {
+        let d = tmpdir("coverfirst");
+        let names = ["002.jpg", "001.jpg", "Cover.jpg", "backcover.jpg", "010.jpg"];
+        let want = ["Cover.jpg", "001.jpg", "002.jpg", "010.jpg", "backcover.jpg"];
+        let folder = d.join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        for n in names {
+            std::fs::write(folder.join(n), n).unwrap();
+        }
+        std::fs::write(d.join("b.cbz"), zip(&names.map(|n| (n, n.as_bytes(), false)))).unwrap();
+        std::fs::write(d.join("c.cbt"), crate::tar::tests::tar(&names.map(|n| (n.as_bytes(), n.as_bytes(), b'0'))))
+            .unwrap();
+        for book in [folder, d.join("b.cbz"), d.join("c.cbt")] {
+            let pages = open(&[book.to_string_lossy().into_owned()]).unwrap();
+            let got: Vec<Vec<u8>> = pages.iter().map(|p| p.read().unwrap()).collect();
+            assert_eq!(got, want.map(|n| n.as_bytes().to_vec()), "{}", book.display());
+        }
+        let chapters = ["Ch 2/002.png", "Ch 2/front.png", "Ch 10/001.png", "Ch 10/封面.png", "Ch 2/001.png"];
+        std::fs::write(d.join("e.cbz"), zip(&chapters.map(|n| (n, n.as_bytes(), false)))).unwrap();
+        let pages = open(&[d.join("e.cbz").to_string_lossy().into_owned()]).unwrap();
+        let got: Vec<String> = pages.iter().map(|p| String::from_utf8(p.read().unwrap()).unwrap()).collect();
+        assert_eq!(got, ["Ch 2/front.png", "Ch 2/001.png", "Ch 2/002.png", "Ch 10/封面.png", "Ch 10/001.png"]);
+        assert_eq!(natural_cmp("x", "y"), std::cmp::Ordering::Less);
         std::fs::remove_dir_all(&d).unwrap();
     }
 
