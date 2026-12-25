@@ -2852,6 +2852,21 @@ impl App {
                         (Some(why), _) => (format!("打不开（{}）", why.label()), String::new()),
                         _ if book::is_copy_protected(&it.path) => ("打不开（有版权保护）".to_string(), String::new()),
                         _ if book::is_cut_short(&it.path) => ("打不开（没拷完整）".to_string(), String::new()),
+                        // A 7z or a TAR is read here: one that does not open is cut short or
+                        // broken (else tapping it says what it is packed with).
+                        (_, Some("7z" | "TAR")) if !it.path.is_dir() => {
+                            let why = book::unreadable(&it.path).unwrap_or_default();
+                            let broken = why == crate::sevenz::broken_note() || why == crate::tar::broken_note();
+                            (
+                                if broken {
+                                    "打不开（没拷完整或者坏了）"
+                                } else {
+                                    "打不开（点开看原因）"
+                                }
+                                .to_string(),
+                                String::new(),
+                            )
+                        }
                         (_, Some(f)) if !it.path.is_dir() => (format!("打不开（{f} 格式）"), String::new()),
                         _ => ("打不开（没有图片，或者不是 ZIP）".to_string(), String::new()),
                     },
@@ -6941,8 +6956,11 @@ mod tests {
         let rows: Vec<(String, String)> = l.items.iter().map(|c| (c.title.clone(), c.author.clone())).collect();
         let names: Vec<&str> = rows.iter().map(|r| r.0.as_str()).collect();
         assert_eq!(names, ["Series", "b", "c", "d", "e", "f", "g", "h"], "{rows:?}");
+        // A RAR: its format is what it is not read for. A 7z or TAR is read here: one that does
+        // not open is broken or cut short, not of the wrong format.
+        assert_eq!(rows[2].1, "打不开（没拷完整或者坏了）", "{rows:?}");
         for (k, f) in [(1, "RAR"), (2, "7z"), (4, "RAR")] {
-            assert!(rows[k].1.contains(&format!("{f} 格式")), "{rows:?}");
+            assert!(k == 2 || rows[k].1.contains(&format!("{f} 格式")), "{rows:?}");
             let e = a.act(Act::Open(k)).err().unwrap();
             assert!(e.starts_with(&format!("「{}」打不开", rows[k].0)) && e.contains(f) && e.contains(".cbz"), "{e}");
         }
@@ -6956,9 +6974,15 @@ mod tests {
         assert!(rows[6].1.starts_with("CBT · 2 页"), "{rows:?}");
         let e = a.act(Act::Open(6)).err().unwrap();
         assert!(e.contains("没有屏幕"), "{e}");
-        assert!(rows[7].1.contains("TAR 格式"), "{rows:?}");
+        assert_eq!(rows[7].1, "打不开（没拷完整或者坏了）", "{rows:?}");
         let e = a.act(Act::Open(7)).err().unwrap();
         assert!(e.contains("TAR 文件不完整") && e.contains(".cbz"), "{e}");
+        // A whole 7z packed in a way it cannot read: not called broken; tapped, it says how.
+        std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/7z/ppmd.cb7"), shelf.join("i.cb7")).unwrap();
+        a.refresh_shelf();
+        let Some(View::List(l)) = a.stack.last() else { panic!("no shelf") };
+        let row = l.items.iter().find(|c| c.title == "i").unwrap();
+        assert_eq!(row.author, "打不开（点开看原因）");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
