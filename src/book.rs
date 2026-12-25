@@ -664,8 +664,11 @@ fn method_note(m: u16) -> String {
         98 => "PPMd".into(),
         m => format!("编号 {m} 的方式"),
     };
-    format!("图片用 {name} 压缩，这里读不了：在电脑上重新打包，压缩方式选“存储”或“标准（Deflate）”")
+    format!("{METHOD_NOTE_START}{name} 压缩，这里读不了：在电脑上重新打包，压缩方式选“存储”或“标准（Deflate）”")
 }
+
+/// How every [`method_note`] starts, for the shelf to tell one apart.
+pub(crate) const METHOD_NOTE_START: &str = "图片用 ";
 
 /// How many times the reader is waiting, now, for a page it has to download to show.
 static READER_WAITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -1852,10 +1855,10 @@ pub(crate) mod tests {
     }
 
     /// (name, data, deflate?, general-purpose flags, central directory extra field).
-    type RawEntry<'a> = (&'a [u8], &'a [u8], bool, u16, &'a [u8]);
+    pub(crate) type RawEntry<'a> = (&'a [u8], &'a [u8], bool, u16, &'a [u8]);
 
     /// As [`zip`], with each name as bytes, its flags and its extra field.
-    fn zip_raw(entries: &[RawEntry]) -> Vec<u8> {
+    pub(crate) fn zip_raw(entries: &[RawEntry]) -> Vec<u8> {
         let (mut out, mut cd) = (Vec::new(), Vec::new());
         for &(name, data, deflate, flags, extra) in entries {
             let comp = if deflate { miniz_oxide::deflate::compress_to_vec(data, 6) } else { data.to_vec() };
