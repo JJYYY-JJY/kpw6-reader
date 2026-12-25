@@ -2623,6 +2623,63 @@ pub(crate) mod tests {
         (opened, read_ok)
     }
 
+    /// The tag lookup of #386 and the ComicInfo reading of #388, mutated: an EPUB with prefixed
+    /// and upper-case tags, Chinese names and an RTL spine, a CBZ with a UTF-16 ComicInfo.xml,
+    /// and random text (UTF-16 of odd length, `<` and multibyte characters mixed) straight
+    /// through xml_text, manga_direction and tags_at.
+    #[test]
+    fn corrupt_tags_and_comic_infos_never_panic() {
+        let d = tmpdir("tagfuzz");
+        let opf = r#"<opf:package><opf:manifest><opf:item id="a" href="文/第1页.xhtml" media-type="application/xhtml+xml"/></opf:manifest><opf:spine page-progression-direction="RTL"><opf:itemref idref="a"/></opf:spine></opf:package>"#;
+        let page = r#"<HTML><svg:svg><svg:image xlink:href="../图/一.jpg"/></svg:svg><IMG SRC="../图/二.jpg" ALT="二"></HTML>"#;
+        let epub = zip(&[
+            (
+                "META-INF/container.xml",
+                r#"<container><rootfile full-path="O/内容.opf"/></container>"#.as_bytes(),
+                false,
+            ),
+            ("O/内容.opf", opf.as_bytes(), false),
+            ("O/文/第1页.xhtml", page.as_bytes(), false),
+            ("O/图/一.jpg", b"1", false),
+            ("O/图/二.jpg", b"2", false),
+        ]);
+        let p = d.join("f.epub");
+        std::fs::write(&p, &epub).unwrap();
+        assert_eq!(direction(&p), Some(false));
+        assert_eq!(open(&[p.to_string_lossy().into_owned()]).unwrap().len(), 2);
+        let (opened, _) = mutate_and_open(&epub, &p, 1500, 0x5eed_0386, 200);
+        assert!(opened > 300, "{opened}");
+        let info: Vec<u8> = [0xff, 0xfe]
+            .into_iter()
+            .chain(
+                "<ComicInfo><Title>第一卷</Title><Manga>YesAndRightToLeft</Manga></ComicInfo>"
+                    .encode_utf16()
+                    .flat_map(u16::to_le_bytes),
+            )
+            .collect();
+        let cbz = zip(&[("1.jpg", b"1", false), ("ComicInfo.xml", &info, false)]);
+        let p = d.join("f.cbz");
+        std::fs::write(&p, &cbz).unwrap();
+        assert_eq!(direction(&p), Some(false));
+        let (opened, _) = mutate_and_open(&cbz, &p, 1500, 0x5eed_0388, 100);
+        assert!(opened > 300, "{opened}");
+        let mut rnd = xorshift(0x0388_0386);
+        let alphabet = [
+            "<", ">", "/", ":", "=", "\"", "'", " ", "Manga", "manga", "image", "img", "src", "第", "页", "\u{0}", "x",
+        ];
+        for _ in 0..20000 {
+            let raw: Vec<u8> =
+                (0..rnd(64)).map(|_| [0u8, b'<', 0xff, 0xfe, 0xef, 0xbb, 0xbf, b'M', 0xd8, 0xdc][rnd(10)]).collect();
+            let _ = manga_direction(&xml_text(&raw));
+            let text: String = (0..rnd(40)).map(|_| alphabet[rnd(alphabet.len())]).collect();
+            let _ = manga_direction(&text);
+            for (_, t) in tags_at(&text, "image").into_iter().chain(tags_at(&text, "img")) {
+                let _ = (attr(t, "xlink:href"), attr(t, "src"));
+            }
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
     /// TARs (GNU, pax, and one with a ComicInfo.xml), mutated and cut short.
     #[test]
     fn corrupt_tars_never_panic() {

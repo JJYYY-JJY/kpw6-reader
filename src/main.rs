@@ -2417,15 +2417,23 @@ mod tests {
 
     /// Runs ignored test `name` alone in a process of its own and reads what it printed as
     /// "memory grew KB N": N, and all it printed.
+    ///
+    /// On the host the child measures its resident size, under glibc's malloc. That gives each
+    /// thread an arena of its own (up to 8 a core), and every cover thread that lands on a new
+    /// one adds its pages to the resident size for good: on a 4-core CI runner that alone came
+    /// to 9 MB over the test's 8 (Dec 25), with nothing kept. One arena
+    /// (MALLOC_ARENA_MAX=1) leaves what the program holds; the Kindle build uses mimalloc, and
+    /// the musl child counts live bytes instead.
     pub(crate) fn memory_grew_in_child(name: &str) -> (usize, String) {
         let exe = std::env::current_exe().unwrap();
         let args = ["--exact", name, "--ignored", "--nocapture", "--test-threads=1"];
-        let out = match std::process::Command::new(&exe).args(args).output() {
+        let run = |cmd: &mut std::process::Command| cmd.env("MALLOC_ARENA_MAX", "1").output();
+        let out = match run(std::process::Command::new(&exe).args(args)) {
             Ok(o) => o,
             // An armv7 test binary run under qemu-arm with no binfmt handler: its child is
             // started the same way.
             Err(e) if e.raw_os_error() == Some(libc::ENOEXEC) => {
-                std::process::Command::new("qemu-arm").arg(&exe).args(args).output().unwrap()
+                run(std::process::Command::new("qemu-arm").arg(&exe).args(args)).unwrap()
             }
             Err(e) => panic!("{}: {e}", exe.display()),
         };
