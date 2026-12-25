@@ -1058,15 +1058,15 @@ pub fn is_image(name: &str) -> bool {
 /// after 第, 卷 or 册 ("第十话" comes after "第九话" and level with "第10话"; "卷十" after "卷二"). 上, 中 and 下 ending a
 /// volume's name ("上卷", "(中)", "下") come in that order, not in code-point order (上 < 下 < 中).
 /// The order of a book's pages by name: natural order ([`natural_cmp`]), but a page named as
-/// the cover (cover, front or 封面, in any case, whatever its extension) first in its own
+/// the cover (cover, front, 封面 or 表紙, in any case, whatever its extension) first in its own
 /// folder, where numbered pages would come before it (001.jpg before cover.jpg), and one named
-/// as the back cover (back, backcover, back cover, back-cover, back_cover or 封底) last there,
+/// as the back cover (back, backcover, back cover, back-cover, back_cover, 封底 or 裏表紙) last there,
 /// where its name may sort before the pages (page001.jpg). The cover's name is read as if it
 /// began with the lowest character, the back cover's with the highest, so the order stays a
 /// total one whatever folders the book has.
 pub(crate) fn page_cmp(a: &str, b: &str) -> Ordering {
-    const COVER: [&str; 3] = ["cover", "front", "封面"];
-    const BACK: [&str; 6] = ["back", "backcover", "back cover", "back-cover", "back_cover", "封底"];
+    const COVER: [&str; 4] = ["cover", "front", "封面", "表紙"];
+    const BACK: [&str; 7] = ["back", "backcover", "back cover", "back-cover", "back_cover", "封底", "裏表紙"];
     fn key(n: &str) -> std::borrow::Cow<'_, str> {
         let at = n.rfind(['/', '\\']).map_or(0, |i| i + 1);
         let stem = n[at..].rsplit_once('.').map_or(&n[at..], |(s, _)| s);
@@ -2994,6 +2994,19 @@ pub(crate) mod tests {
         let e = open(&[d.to_string_lossy().into_owned()]).unwrap_err();
         assert!(e.contains("图片是 AVIF 格式"), "{e}");
         assert_eq!(unreadable(&d), Some(Empty::Format("AVIF").note()));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// The Japanese names: 表紙 (the cover) first, 裏表紙 (the back cover) last, as the
+    /// English and Chinese ones.
+    #[test]
+    fn japanese_cover_names_go_first_and_last() {
+        let d = tmpdir("hyoshi");
+        let names = ["裏表紙.jpg", "002.jpg", "表紙.jpg", "001.jpg"];
+        std::fs::write(d.join("b.cbz"), zip(&names.map(|n| (n, n.as_bytes(), false)))).unwrap();
+        let pages = open(&[d.join("b.cbz").to_string_lossy().into_owned()]).unwrap();
+        let got: Vec<String> = pages.iter().map(|p| String::from_utf8(p.read().unwrap()).unwrap()).collect();
+        assert_eq!(got, ["表紙.jpg", "001.jpg", "002.jpg", "裏表紙.jpg"]);
         std::fs::remove_dir_all(&d).unwrap();
     }
 
