@@ -6825,15 +6825,15 @@ mod tests {
         let mut z = z;
         for i in 0..z.len() - 4 {
             match u32::from_le_bytes([z[i], z[i + 1], z[i + 2], z[i + 3]]) {
-                0x0403_4b50 => z[i + 8..i + 10].copy_from_slice(&14u16.to_le_bytes()),
-                0x0201_4b50 => z[i + 10..i + 12].copy_from_slice(&14u16.to_le_bytes()),
+                0x0403_4b50 => z[i + 8..i + 10].copy_from_slice(&12u16.to_le_bytes()),
+                0x0201_4b50 => z[i + 10..i + 12].copy_from_slice(&12u16.to_le_bytes()),
                 _ => {}
             }
         }
         std::fs::write(shelf.join("a.cbz"), &z).unwrap();
         a.refresh_shelf();
         let e = a.act(Act::Open(0)).err().unwrap();
-        assert!(e.starts_with("「a」打不开") && e.contains("LZMA") && e.contains("重新打包"), "{e}");
+        assert!(e.starts_with("「a」打不开") && e.contains("bzip2") && e.contains("重新打包"), "{e}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
