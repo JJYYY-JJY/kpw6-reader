@@ -130,6 +130,9 @@ fn dir_kind(p: &Path, depth: usize) -> Option<Kind> {
         Some(Kind::Book(images))
     } else if inner > 0 {
         Some(Kind::Folder(inner))
+    } else if book::unread_format(p).is_some() {
+        // Pictures only in a format read nowhere here (HEIC and the like): a book that says so.
+        Some(Kind::Book(0))
     } else {
         None
     }
@@ -152,9 +155,9 @@ pub fn first_book(dir: &Path) -> Option<PathBuf> {
             continue;
         }
         match dir_kind(&e.path, 0) {
-            Some(Kind::Book(_)) => return Some(e.path),
+            Some(Kind::Book(n)) if n > 0 => return Some(e.path),
             Some(Kind::Folder(_)) => folders.push(e.path),
-            None => {}
+            _ => {}
         }
     }
     folders.iter().find_map(|f| first_book(f))

@@ -220,6 +220,13 @@ pub fn open(path: &Path) -> Result<(Arc<Book>, Vec<Entry>), String> {
     open_in(path, &root())
 }
 
+/// The names of the files in the 7z at `path` (its header read, nothing decoded).
+pub fn names(path: &Path) -> Result<Vec<String>, String> {
+    let mut f = File::open(path).map_err(|e| e.to_string())?;
+    let archive = Archive::read_with_memory_limit(&mut f, &Password::empty(), HEADER_LIMIT_KB).map_err(|e| note(&e))?;
+    Ok(archive.files.iter().filter(|e| !e.is_directory).map(|e| e.name.clone()).collect())
+}
+
 pub(crate) fn open_in(path: &Path, root: &Path) -> Result<(Arc<Book>, Vec<Entry>), String> {
     let mut f = File::open(path).map_err(|e| e.to_string())?;
     let archive = Archive::read_with_memory_limit(&mut f, &Password::empty(), HEADER_LIMIT_KB).map_err(|e| note(&e))?;
@@ -234,6 +241,12 @@ pub(crate) fn open_in(path: &Path, root: &Path) -> Result<(Arc<Book>, Vec<Entry>
         }
         let Some(block) = archive.stream_map.file_block_index[i] else { continue };
         pages.push(Entry { name, file: i, block, crc: e.crc as u32, size: e.size });
+    }
+    if pages.is_empty() {
+        let names = archive.files.iter().filter(|e| !e.is_directory).map(|e| e.name.as_str());
+        if let Some(f) = crate::book::unread_in(names) {
+            return Err(crate::book::unread_note(f));
+        }
     }
     pages.sort_by(|x, y| crate::book::natural_cmp(&x.name, &y.name));
     // Every block that holds a page: decodable here, and not a bomb.

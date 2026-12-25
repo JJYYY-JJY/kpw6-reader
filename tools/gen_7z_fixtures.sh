@@ -9,7 +9,7 @@ cd "$(dirname "$0")/.."
 out=testdata/7z
 src=$(mktemp -d)
 trap 'rm -rf "$src"' EXIT
-mkdir -p "$out" "$src/book" "$src/bomb" "$src/other1" "$src/other2" "$src/infolast"
+mkdir -p "$out" "$src/book" "$src/bomb" "$src/other1" "$src/other2" "$src/infolast" "$src/heic"
 cp testdata/jpeg/gray.jpg "$src/book/p1.jpg"
 cp testdata/jpeg/rgb.jpg "$src/book/p2.jpg"
 cp testdata/jpeg/huff.jpg "$src/book/p10.jpg"
@@ -36,6 +36,10 @@ cp testdata/jpeg/optgray.jpg "$src/infolast/001.jpg"
 cp testdata/jpeg/p12.jpg "$src/infolast/002.jpg"
 printf '<?xml version="1.0"?>\n<ComicInfo><Manga>No</Manga></ComicInfo>\n' >"$src/infolast/ComicInfo.xml"
 z infolast.cb7 infolast
+# Pictures only in a format read nowhere here (HEIC, as iPhones save them): the book says so.
+printf 'not really a HEIC, only its name\n' >"$src/heic/p1.heic"
+printf 'nor this one\n' >"$src/heic/p2.heic"
+z heic.cb7 heic
 # A decompression bomb: 300 MiB of zeros (a few tens of KB packed) before the pages, in their block.
 cp testdata/jpeg/gray.jpg "$src/bomb/p1.jpg"
 cp testdata/jpeg/rgb.jpg "$src/bomb/p2.jpg"
