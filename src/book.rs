@@ -398,6 +398,11 @@ pub fn open(args: &[String]) -> Result<Vec<Page>, String> {
                 .filter_map(|d| d.ok().map(|d| d.path()))
                 .filter(|f| is_image(&f.to_string_lossy()) && f.is_file())
                 .collect();
+            if files.is_empty() {
+                if let Some(f) = unread_format(p) {
+                    return Err(format!("{a}: {}", unread_note(f)));
+                }
+            }
             files.sort_by(|x, y| natural_cmp(&x.to_string_lossy(), &y.to_string_lossy()));
             pages.extend(files.into_iter().map(Page::File));
         } else if has_ext(a, &ARCHIVE_EXT) || has_ext(a, &OTHER_ARCHIVE_EXT) {
@@ -411,6 +416,9 @@ pub fn open(args: &[String]) -> Result<Vec<Page>, String> {
             }
             if other_format(p) == Some("TAR") {
                 let all = crate::tar::list(p).map_err(|e| format!("{a}: {e}"))?;
+                if let Some(f) = unread_in(all.iter().map(|e| e.name.as_str())) {
+                    return Err(format!("{a}: {}", unread_note(f)));
+                }
                 let mut entries: Vec<crate::tar::Entry> = all.into_iter().filter(|e| is_image(&e.name)).collect();
                 entries.sort_by(|x, y| natural_cmp(&x.name, &y.name));
                 let z = Arc::new(p.to_path_buf());
@@ -463,7 +471,10 @@ pub fn open(args: &[String]) -> Result<Vec<Page>, String> {
 /// says that itself).
 fn unreadable_why(entries: &[Entry]) -> Option<String> {
     let pictures: Vec<&Entry> = entries.iter().filter(|e| is_image(&e.name)).collect();
-    if pictures.is_empty() || pictures.iter().any(|e| !e.locked && matches!(e.method, 0 | 8 | 14)) {
+    if pictures.is_empty() {
+        return unread_in(entries.iter().map(|e| e.name.as_str())).map(unread_note);
+    }
+    if pictures.iter().any(|e| !e.locked && matches!(e.method, 0 | 8 | 14)) {
         return None;
     }
     Some(match pictures.iter().find(|e| !e.locked) {
@@ -475,6 +486,9 @@ fn unreadable_why(entries: &[Entry]) -> Option<String> {
 /// [`unreadable_why`] for the archive at `path`, for the shelf to say why a book it lists as
 /// not opening does not.
 pub fn unreadable(path: &Path) -> Option<String> {
+    if path.is_dir() {
+        return unread_format(path).map(unread_note);
+    }
     let name = path.to_string_lossy();
     if !has_ext(&name, &ARCHIVE_EXT) && !has_ext(&name, &OTHER_ARCHIVE_EXT) {
         return None;
@@ -483,12 +497,70 @@ pub fn unreadable(path: &Path) -> Option<String> {
         return crate::sevenz::open(path).err();
     }
     if other_format(path) == Some("TAR") {
-        return crate::tar::list(path).err();
+        return match crate::tar::list(path) {
+            Ok(all) => unread_in(all.iter().map(|e| e.name.as_str())).map(unread_note),
+            Err(e) => Some(e),
+        };
     }
     match read_central_directory(path) {
         Ok(all) => unreadable_why(&all),
         Err(_) => other_format(path).map(format_note),
     }
+}
+
+/// Picture formats that comics come in and the decoder does not read, by extension, and the
+/// name to say for each: HEIC/HEIF (how iPhones save photos), AVIF, JPEG XL, BMP, TIFF.
+const UNREAD_IMAGE_EXT: [(&str, &str); 7] = [
+    ("heic", "HEIC"),
+    ("heif", "HEIF"),
+    ("avif", "AVIF"),
+    ("jxl", "JPEG XL"),
+    ("bmp", "BMP"),
+    ("tif", "TIFF"),
+    ("tiff", "TIFF"),
+];
+
+/// When none of `names` (a book's files) is a picture read here and one is in a format read
+/// nowhere here ([`UNREAD_IMAGE_EXT`]), that format's name; dotfiles and macOS forks aside.
+pub(crate) fn unread_in<'a>(names: impl IntoIterator<Item = &'a str>) -> Option<&'static str> {
+    let mut found = None;
+    for n in names {
+        let n = n.replace('\\', "/");
+        if is_image(&n) {
+            return None;
+        }
+        let base = n.rsplit('/').next().unwrap_or(&n);
+        if found.is_none() && !base.starts_with('.') && !n.contains("__MACOSX/") {
+            found = UNREAD_IMAGE_EXT.iter().find(|(e, _)| has_ext(base, &[e])).map(|(_, f)| *f);
+        }
+    }
+    found
+}
+
+/// What to do with a book whose pictures are all in format `f` ([`unread_in`]).
+pub(crate) fn unread_note(f: &str) -> String {
+    format!("图片是 {f} 格式，这里读不了：在电脑上把图片转成 JPEG 或 PNG，再拷过来（打包成 .cbz 也行）")
+}
+
+/// [`unread_in`] for the book at `path` (a folder, ZIP/EPUB, 7z or TAR), for the shelf to say
+/// what a book that does not open is made of.
+pub fn unread_format(path: &Path) -> Option<&'static str> {
+    if path.is_dir() {
+        let names: Vec<String> = std::fs::read_dir(path)
+            .ok()?
+            .flatten()
+            .filter(|e| e.path().is_file())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        return unread_in(names.iter().map(String::as_str));
+    }
+    if is_7z_file(path) {
+        return unread_in(crate::sevenz::names(path).ok()?.iter().map(String::as_str));
+    }
+    if other_format(path) == Some("TAR") {
+        return unread_in(crate::tar::list(path).ok()?.iter().map(|e| e.name.as_str()));
+    }
+    unread_in(read_central_directory(path).ok()?.iter().map(|e| e.name.as_str()))
 }
 
 /// The file at `path` is a 7z (by its first bytes, whatever its name).
@@ -2538,6 +2610,23 @@ pub(crate) mod tests {
         assert!(open(&[empty.to_string_lossy().into_owned()]).unwrap_err().contains("no JPEG"));
         std::fs::write(d.join("x.cbz"), b"not a zip at all, definitely not").unwrap();
         assert!(open(&[d.join("x.cbz").to_string_lossy().into_owned()]).unwrap_err().contains("not a ZIP"));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A book's unread picture format is said only when it has no picture read here, whatever
+    /// the case of the name or a Windows path, and never for dotfiles or macOS forks.
+    #[test]
+    fn unread_formats_are_named_only_with_no_readable_picture() {
+        assert_eq!(unread_in(["ComicInfo.xml", "a\\b\\1.HEIF", "2.heic"]), Some("HEIF"));
+        assert_eq!(unread_in(["1.jxl"]), Some("JPEG XL"));
+        assert_eq!(unread_in(["1.bmp", "2.jpeg"]), None);
+        assert_eq!(unread_in(["__MACOSX/._1.png.avif", ".x.tiff", "readme.txt"]), None);
+        assert_eq!(unread_in([]), None);
+        let d = tmpdir("heic");
+        std::fs::write(d.join("1.avif"), b"x").unwrap();
+        let e = open(&[d.to_string_lossy().into_owned()]).unwrap_err();
+        assert!(e.contains("图片是 AVIF 格式"), "{e}");
+        assert_eq!(unreadable(&d).as_deref(), Some(unread_note("AVIF").as_str()));
         std::fs::remove_dir_all(&d).unwrap();
     }
 

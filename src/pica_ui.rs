@@ -2847,8 +2847,9 @@ impl App {
                         format!("文件夹 · {n} 本"),
                         shelf::first_book(&it.path).map(|p| format!("local:{}", p.display())).unwrap_or_default(),
                     ),
-                    shelf::Kind::Book(0) => match book::other_format(&it.path) {
-                        Some(f) if !it.path.is_dir() => (format!("打不开（{f} 格式）"), String::new()),
+                    shelf::Kind::Book(0) => match (book::unread_format(&it.path), book::other_format(&it.path)) {
+                        (Some(f), _) => (format!("打不开（图片是 {f} 格式）"), String::new()),
+                        (_, Some(f)) if !it.path.is_dir() => (format!("打不开（{f} 格式）"), String::new()),
                         _ => ("打不开（没有图片，或者不是 ZIP）".to_string(), String::new()),
                     },
                     shelf::Kind::Book(n) => {
@@ -6962,6 +6963,44 @@ mod tests {
             let e = a.act(Act::Open(k)).err().unwrap();
             assert!(e.starts_with(&format!("「{}」打不开", rows[k].0)), "{e}");
             assert!(e.contains("documents") && e.contains(".cbz") && !e.contains("解压"), "{e}");
+        }
+        assert!(rows[4].1.contains("1 页"), "{rows:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Books whose pictures are all in a format read nowhere here (HEIC from an iPhone, AVIF,
+    /// BMP, TIFF): a folder, a CBZ, a CBT and a CB7 of them are listed as not opening, with the
+    /// format, and tapped, say how to make them readable. A folder with one JPEG among them
+    /// opens as usual.
+    #[test]
+    fn books_of_unread_picture_formats_say_which_format() {
+        if Fonts::for_test().is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("kpw6-shelf-heic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let shelf = dir.join("comics");
+        for (d, names) in [("a", &["1.HEIC", "2.heic"][..]), ("e", &["1.bmp", "2.jpg"][..])] {
+            std::fs::create_dir_all(shelf.join(d)).unwrap();
+            for n in names {
+                std::fs::write(shelf.join(d).join(n), b"pic").unwrap();
+            }
+        }
+        std::fs::write(shelf.join("b.cbz"), crate::book::tests::zip(&[("x/1.avif", b"pic", false)])).unwrap();
+        std::fs::write(shelf.join("c.cbt"), crate::tar::tests::tar(&[(b"1.tif", b"pic", b'0')])).unwrap();
+        std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/7z/heic.cb7"), shelf.join("d.cb7")).unwrap();
+        let mut a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
+        a.no_covers = true;
+        a.open_shelf(&shelf, "本地漫画").unwrap();
+        let Some(View::List(l)) = a.stack.last() else { panic!("no shelf") };
+        let rows: Vec<(String, String)> = l.items.iter().map(|c| (c.title.clone(), c.author.clone())).collect();
+        let names: Vec<&str> = rows.iter().map(|r| r.0.as_str()).collect();
+        assert_eq!(names, ["a", "b", "c", "d", "e"], "{rows:?}");
+        for (k, f) in [(0, "HEIC"), (1, "AVIF"), (2, "TIFF"), (3, "HEIC")] {
+            assert_eq!(rows[k].1, format!("打不开（图片是 {f} 格式）"), "{rows:?}");
+            let e = a.act(Act::Open(k)).err().unwrap();
+            assert!(e.starts_with(&format!("「{}」打不开：图片是 {f} 格式", rows[k].0)), "{e}");
+            assert!(e.contains("JPEG 或 PNG"), "{e}");
         }
         assert!(rows[4].1.contains("1 页"), "{rows:?}");
         let _ = std::fs::remove_dir_all(&dir);
