@@ -542,7 +542,7 @@ fn comic_info_in(path: &Path, root: &Path, reach: u64) -> Option<String> {
     let f = &a.files[i];
     let block = a.stream_map.file_block_index[i]?;
     let e = Entry { name: String::new(), file: i, block, crc: f.crc as u32, size: f.size };
-    let text = |b: Vec<u8>| String::from_utf8_lossy(&b).into_owned();
+    let text = |b: Vec<u8>| crate::book::xml_text(&b);
     if let Some(b) = book.extracted(&e) {
         return Some(text(b));
     }

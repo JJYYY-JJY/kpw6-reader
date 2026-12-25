@@ -720,7 +720,7 @@ pub fn direction(path: &Path) -> Option<bool> {
         let e = crate::tar::list(path).ok()?.into_iter().find(|e| {
             e.size <= 4 << 20 && e.name.rsplit('/').next().is_some_and(|b| b.eq_ignore_ascii_case("ComicInfo.xml"))
         })?;
-        return manga_direction(&String::from_utf8_lossy(&crate::tar::read(path, &e).ok()?));
+        return manga_direction(&xml_text(&crate::tar::read(path, &e).ok()?));
     }
     if !has_ext(&a, &ARCHIVE_EXT) {
         return None;
@@ -729,16 +729,18 @@ pub fn direction(path: &Path) -> Option<bool> {
     let f = File::open(path).ok()?;
     let read = |pick: &dyn Fn(&str) -> bool| -> Option<String> {
         let e = entries.iter().find(|e| pick(&e.name))?;
-        (e.usize <= 4 << 20)
-            .then(|| read_entry_from(&f, e).ok())
-            .flatten()
-            .map(|b| String::from_utf8_lossy(&b).into_owned())
+        (e.usize <= 4 << 20).then(|| read_entry_from(&f, e).ok()).flatten().map(|b| xml_text(&b))
     };
     if has_ext(&a, &["epub"]) {
         let container = read(&|n| n == "META-INF/container.xml")?;
         let opf_path = tags(&container, "rootfile").into_iter().find_map(|t| attr(t, "full-path"))?;
         let opf = read(&|n| n == opf_path)?;
-        return match tags(&opf, "spine").first().and_then(|t| attr(t, "page-progression-direction")).as_deref() {
+        return match tags(&opf, "spine")
+            .first()
+            .and_then(|t| attr(t, "page-progression-direction"))
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref()
+        {
             Some("rtl") => Some(false),
             Some("ltr") => Some(true),
             _ => None,
@@ -749,13 +751,36 @@ pub fn direction(path: &Path) -> Option<bool> {
 }
 
 /// ComicInfo.xml's <Manga>: YesAndRightToLeft is right to left (Some(false)), No left to right;
-/// Yes (manga, but no direction) and anything else say nothing.
+/// Yes (manga, but no direction) and anything else say nothing. The tag in any case and with
+/// any namespace prefix, the value in any case.
 pub(crate) fn manga_direction(info: &str) -> Option<bool> {
-    let manga = info.split_once("<Manga>")?.1.split_once("</Manga>")?.0.trim().to_ascii_lowercase();
+    let (_, inner) = tags_at(info, "Manga").into_iter().next()?;
+    // The text after the tag's `>` (just past its inside), up to the next tag.
+    let end = inner.as_ptr() as usize - info.as_ptr() as usize + inner.len();
+    let text = info[end..].strip_prefix('>')?;
+    let manga = text[..text.find('<')?].trim().to_ascii_lowercase();
     match manga.as_str() {
         "yesandrighttoleft" => Some(false),
         "no" => Some(true),
         _ => None,
+    }
+}
+
+/// The text of a small XML file (ComicInfo.xml) as tools write it: UTF-8 (a BOM dropped), or
+/// UTF-16 either way round, told by its BOM or, with none, by a `<` next to a zero byte.
+pub(crate) fn xml_text(b: &[u8]) -> String {
+    let utf16 = |b: &[u8], le: bool| -> String {
+        let units =
+            b.as_chunks::<2>().0.iter().map(|&c| if le { u16::from_le_bytes(c) } else { u16::from_be_bytes(c) });
+        char::decode_utf16(units).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)).collect()
+    };
+    match b {
+        [0xef, 0xbb, 0xbf, rest @ ..] => String::from_utf8_lossy(rest).into_owned(),
+        [0xff, 0xfe, rest @ ..] => utf16(rest, true),
+        [0xfe, 0xff, rest @ ..] => utf16(rest, false),
+        [b'<', 0, ..] => utf16(b, true),
+        [0, b'<', ..] => utf16(b, false),
+        _ => String::from_utf8_lossy(b).into_owned(),
     }
 }
 
@@ -2695,6 +2720,56 @@ pub(crate) mod tests {
         assert!(open(&[empty.to_string_lossy().into_owned()]).unwrap_err().contains("no JPEG"));
         std::fs::write(d.join("x.cbz"), b"not a zip at all, definitely not").unwrap();
         assert!(open(&[d.join("x.cbz").to_string_lossy().into_owned()]).unwrap_err().contains("not a ZIP"));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// ComicInfo.xml as tools write it: UTF-8 with a BOM, UTF-16 either way round (with or
+    /// without a BOM), the tag or its value in another case, the tag with attributes or a
+    /// namespace prefix. Each gives the direction it says; Yes, unknown values and a ComicInfo
+    /// with no Manga give none.
+    #[test]
+    fn comic_info_direction_is_read_whatever_its_encoding_or_case() {
+        let utf16 = |s: &str, le: bool, bom: bool| -> Vec<u8> {
+            let mut v: Vec<u8> = if bom {
+                if le {
+                    vec![0xff, 0xfe]
+                } else {
+                    vec![0xfe, 0xff]
+                }
+            } else {
+                Vec::new()
+            };
+            for u in s.encode_utf16() {
+                v.extend(if le { u.to_le_bytes() } else { u.to_be_bytes() });
+            }
+            v
+        };
+        let rtl = r#"<?xml version="1.0" encoding="utf-16"?><ComicInfo><Title>第一卷</Title><Manga>YesAndRightToLeft</Manga></ComicInfo>"#;
+        let cases: Vec<(Vec<u8>, Option<bool>)> = vec![
+            ([&b"\xef\xbb\xbf"[..], rtl.as_bytes()].concat(), Some(false)),
+            (utf16(rtl, true, true), Some(false)),
+            (utf16(rtl, false, true), Some(false)),
+            (utf16(rtl, true, false), Some(false)),
+            (utf16("<ComicInfo><Manga>No</Manga></ComicInfo>", false, false), Some(true)),
+            (b"<comicinfo><manga> yesandrighttoleft </manga></comicinfo>".to_vec(), Some(false)),
+            (b"<ComicInfo><MANGA>NO</MANGA></ComicInfo>".to_vec(), Some(true)),
+            (
+                b"<ci:ComicInfo><ci:Manga xml:space=\"preserve\">YesAndRightToLeft</ci:Manga></ci:ComicInfo>".to_vec(),
+                Some(false),
+            ),
+            (b"<ComicInfo><MangaNotes>No</MangaNotes><Manga>Yes</Manga></ComicInfo>".to_vec(), None),
+            (b"<ComicInfo><Title>x</Title></ComicInfo>".to_vec(), None),
+        ];
+        let d = tmpdir("comicinfo");
+        for (k, (info, want)) in cases.iter().enumerate() {
+            let p = d.join(format!("{k}.cbz"));
+            std::fs::write(&p, zip(&[("1.jpg", b"x", false), ("ComicInfo.xml", info, true)])).unwrap();
+            assert_eq!(direction(&p), *want, "case {k}");
+            let t = d.join(format!("{k}.cbt"));
+            std::fs::write(&t, crate::tar::tests::tar(&[(b"1.jpg", b"x", b'0'), (b"ComicInfo.xml", info, b'0')]))
+                .unwrap();
+            assert_eq!(direction(&t), *want, "tar case {k}");
+        }
         std::fs::remove_dir_all(&d).unwrap();
     }
 
