@@ -498,6 +498,10 @@ fn is_7z_file(path: &Path) -> bool {
     std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut head)).is_ok() && crate::sevenz::is_7z(&head)
 }
 
+/// A PDF: the Kindle's own reader opens it from documents/ (comics/ is not looked in there).
+const PDF_NOTE: &str =
+    "PDF 格式这里读不了：拷到 Kindle 的 documents 文件夹，用 Kindle 自带的阅读器看；或者在电脑上把每页存成图片，打包成 ZIP，扩展名改成 .cbz";
+
 pub(crate) const LOCKED_NOTE: &str = "图片加了密码，这里读不了：在电脑上解压后重新打包，不要设密码";
 
 /// A page packed with compression method `m` (not stored or deflate), and what to do.
@@ -554,12 +558,12 @@ pub fn give_way(stop: &std::sync::atomic::AtomicBool) {
 /// Archives read as books.
 pub const ARCHIVE_EXT: [&str; 3] = ["cbz", "zip", "epub"];
 
-/// Archives named as RAR, 7-Zip or TAR (CBR, CB7, CBT). Listed on the shelf all the same: one
-/// that is a ZIP inside (often the case) opens as one, and so do a 7z (src/sevenz.rs) and a TAR
-/// (src/tar.rs); a RAR says why it does not.
-pub const OTHER_ARCHIVE_EXT: [&str; 6] = ["cbr", "rar", "cb7", "7z", "cbt", "tar"];
+/// Archives named as RAR, 7-Zip or TAR (CBR, CB7, CBT), and PDFs. Listed on the shelf all the
+/// same: one that is a ZIP inside (often the case) opens as one, and so do a 7z (src/sevenz.rs)
+/// and a TAR (src/tar.rs); a RAR or a PDF says why it does not, and where it can be read.
+pub const OTHER_ARCHIVE_EXT: [&str; 7] = ["cbr", "rar", "cb7", "7z", "cbt", "tar", "pdf"];
 
-/// The format of an archive read nowhere here (RAR, 7z or TAR), by its first bytes; for one too
+/// The format of an archive read nowhere here (RAR, 7z, TAR or PDF), by its first bytes; for one too
 /// short to tell, by its name. None for a ZIP, whatever its name.
 pub fn other_format(path: &Path) -> Option<&'static str> {
     use std::io::Read;
@@ -574,6 +578,8 @@ pub fn other_format(path: &Path) -> Option<&'static str> {
         Some("7z")
     } else if crate::tar::is_tar(h) {
         Some("TAR")
+    } else if h.starts_with(b"%PDF-") {
+        Some("PDF")
     } else {
         let name = path.to_string_lossy();
         if has_ext(&name, &["cbr", "rar"]) {
@@ -582,6 +588,8 @@ pub fn other_format(path: &Path) -> Option<&'static str> {
             Some("7z")
         } else if has_ext(&name, &["cbt", "tar"]) {
             Some("TAR")
+        } else if has_ext(&name, &["pdf"]) {
+            Some("PDF")
         } else {
             None
         }
@@ -590,6 +598,9 @@ pub fn other_format(path: &Path) -> Option<&'static str> {
 
 /// An archive in format `f` (from [`other_format`]), and what to do.
 fn format_note(f: &str) -> String {
+    if f == "PDF" {
+        return PDF_NOTE.into();
+    }
     format!("{f} 格式这里读不了：在电脑上解压后打包成 ZIP，扩展名改成 .cbz")
 }
 

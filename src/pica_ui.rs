@@ -6930,6 +6930,43 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A PDF copied into comics/ (named .pdf, or a .cbz that is a PDF inside): listed on the
+    /// shelf as a PDF that does not open here, and tapped, where it does open (the Kindle's own
+    /// reader) or how to make it a CBZ. A .pdf that is a ZIP inside opens as one.
+    #[test]
+    fn pdfs_on_the_shelf_say_where_they_can_be_read() {
+        if Fonts::for_test().is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("kpw6-shelf-pdf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let shelf = dir.join("comics");
+        std::fs::create_dir_all(shelf.join("Series")).unwrap();
+        let pdf = b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n1 0 obj << /Type /Catalog >> endobj\n";
+        std::fs::write(shelf.join("a.pdf"), pdf).unwrap();
+        std::fs::write(shelf.join("b.PDF"), pdf).unwrap();
+        std::fs::write(shelf.join("c.cbz"), pdf).unwrap();
+        std::fs::write(shelf.join("d.pdf"), crate::book::tests::zip(&[("1.png", b"png", false)])).unwrap();
+        // A folder holding only PDFs is still a folder on the shelf.
+        std::fs::write(shelf.join("Series").join("v1.pdf"), pdf).unwrap();
+        let mut a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
+        a.no_covers = true;
+        a.open_shelf(&shelf, "本地漫画").unwrap();
+        let Some(View::List(l)) = a.stack.last() else { panic!("no shelf") };
+        let rows: Vec<(String, String)> = l.items.iter().map(|c| (c.title.clone(), c.author.clone())).collect();
+        let names: Vec<&str> = rows.iter().map(|r| r.0.as_str()).collect();
+        assert_eq!(names, ["Series", "a", "b", "c", "d"], "{rows:?}");
+        assert!(rows[0].1.contains("1 本"), "{rows:?}");
+        for k in 1..=3 {
+            assert!(rows[k].1.contains("PDF 格式"), "{rows:?}");
+            let e = a.act(Act::Open(k)).err().unwrap();
+            assert!(e.starts_with(&format!("「{}」打不开", rows[k].0)), "{e}");
+            assert!(e.contains("documents") && e.contains(".cbz") && !e.contains("解压"), "{e}");
+        }
+        assert!(rows[4].1.contains("1 页"), "{rows:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A book or folder taken off the Kindle (over USB) while its folder was listed: tapping it
     /// says so plainly and lists the folder again, and a listed folder that is gone itself gives
     /// way to the one it was in.
