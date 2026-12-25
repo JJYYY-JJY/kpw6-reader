@@ -107,7 +107,11 @@ fn list(dir: &Path) -> Result<Vec<Listed>, String> {
     Ok(v)
 }
 
-/// What a directory is: a book (it has images), a folder (it has books or folders), or neither.
+/// Pictures beside a folder's books that make it no book of them: its covers.
+const COVER_PICTURES: usize = 3;
+
+/// What a directory is: a book (it has images), a folder (it has books or folders, and at most
+/// COVER_PICTURES pictures beside them), or neither.
 fn dir_kind(p: &Path, depth: usize) -> Option<Kind> {
     let rd = std::fs::read_dir(p).ok()?;
     let (mut images, mut inner) = (0, 0);
@@ -126,10 +130,12 @@ fn dir_kind(p: &Path, depth: usize) -> Option<Kind> {
             inner += 1;
         }
     }
-    if images > 0 {
-        Some(Kind::Book(images))
-    } else if inner > 0 {
+    // A few pictures beside books are covers (cover.jpg, folder.jpg: library tools leave them
+    // with a series' volumes), not pages: a folder.
+    if inner > 0 && images <= COVER_PICTURES {
         Some(Kind::Folder(inner))
+    } else if images > 0 {
+        Some(Kind::Book(images))
     } else if book::empty(p).is_some() {
         // Pictures only in a format read nowhere here (HEIC and the like): a book that says so.
         Some(Kind::Book(0))
@@ -138,14 +144,41 @@ fn dir_kind(p: &Path, depth: usize) -> Option<Kind> {
     }
 }
 
+/// The picture a folder of books has for its cover (see `first_book`); None in a book.
+fn cover_picture(dir: &Path) -> Option<PathBuf> {
+    if !matches!(dir_kind(dir, 0), Some(Kind::Folder(_))) {
+        return None;
+    }
+    let mut pics: Vec<PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            !name.starts_with('.') && book::is_image(&name) && file_type(e).is_some_and(|t| t.is_file())
+        })
+        .map(|e| e.path())
+        .collect();
+    let stem = |p: &PathBuf| p.file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
+    pics.sort_by(|a, b| {
+        let named = |p: &PathBuf| !["cover", "folder", "poster", "front"].contains(&stem(p).as_str());
+        named(a).cmp(&named(b)).then_with(|| natural_cmp(&a.to_string_lossy(), &b.to_string_lossy()))
+    });
+    pics.into_iter().next()
+}
+
 /// Pages in an archive (0 when it does not open). Reads only the archive's directory at its end.
 fn archive_pages(p: &Path) -> usize {
     book::open(&[p.to_string_lossy().into_owned()]).map_or(0, |p| p.len())
 }
 
-/// The first book in a folder (depth first), for its cover: the first by name that opens, as
-/// `scan` would list it, else the first in its folders. Opens only as many books as it takes.
+/// What a folder's cover is: a picture beside its books (one named cover, folder, poster or
+/// front first, else the first by name), else its first book (depth first): the first by name
+/// that opens, as `scan` would list it, else the first in its folders. Opens only as many books
+/// as it takes.
 pub fn first_book(dir: &Path) -> Option<PathBuf> {
+    if let Some(p) = cover_picture(dir) {
+        return Some(p);
+    }
     let mut folders = Vec::new();
     for e in list(dir).ok()? {
         if e.file {
@@ -477,6 +510,53 @@ fn look_for(dir: &Path, id: &str, depth: usize, hits: &mut Vec<PathBuf>) {
 mod tests {
     use super::*;
     use crate::progress::Progress;
+
+    /// A series folder of volumes with a cover picture or two beside them (cover.jpg,
+    /// folder.jpg, as library tools leave them) is a folder, its volumes listed and that picture
+    /// its cover; one of many pictures with a stray archive is still a book of those pictures,
+    /// and a folder with a picture alone is a book of one page.
+    #[test]
+    fn a_series_folder_with_a_cover_picture_is_a_folder() {
+        let d = std::env::temp_dir().join(format!("kpw6-shelf-seriescover-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let mk = |p: &str, data: &[u8]| {
+            let f = d.join(p);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, data).unwrap();
+        };
+        let cbz = book::tests::zip(&[("1.png", b"a", false), ("2.png", b"b", false)]);
+        mk("L/Series/a.png", b"x");
+        mk("L/Series/Cover.JPG", b"x");
+        mk("L/Series/Vol 1.cbz", &cbz);
+        mk("L/Series/Vol 2/1.png", b"x");
+        mk("L/Chapter/1.png", b"x");
+        mk("L/Chapter/2.png", b"x");
+        mk("L/Chapter/3.png", b"x");
+        mk("L/Chapter/4.png", b"x");
+        mk("L/Chapter/extras.zip", &cbz);
+        mk("L/Single/only.png", b"x");
+        mk("L/Plain/v1.cbz", &cbz);
+        mk("L/Plain/folder.png", b"x");
+        let items = scan(&d.join("L")).unwrap();
+        let got: Vec<(&str, &Kind)> = items.iter().map(|i| (i.name.as_str(), &i.kind)).collect();
+        assert_eq!(
+            got,
+            [
+                ("Plain", &Kind::Folder(1)),
+                ("Series", &Kind::Folder(2)),
+                ("Chapter", &Kind::Book(4)),
+                ("Single", &Kind::Book(1))
+            ]
+        );
+        let inner: Vec<String> = scan(&d.join("L/Series")).unwrap().into_iter().map(|i| i.name).collect();
+        assert_eq!(inner, ["Vol 1", "Vol 2"], "its volumes, the pictures not");
+        // Its cover: a picture named as a cover first, else the first by name.
+        assert_eq!(first_book(&d.join("L/Series")), Some(d.join("L/Series/Cover.JPG")));
+        assert_eq!(first_book(&d.join("L/Plain")), Some(d.join("L/Plain/folder.png")));
+        std::fs::remove_file(d.join("L/Series/Cover.JPG")).unwrap();
+        assert_eq!(first_book(&d.join("L/Series")), Some(d.join("L/Series/a.png")));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 
     #[test]
     fn covers_and_links() {
