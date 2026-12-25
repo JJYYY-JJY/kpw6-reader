@@ -445,7 +445,10 @@ pub fn open(args: &[String]) -> Result<Vec<Page>, String> {
             }
             let all: Vec<Entry> = all.into_iter().filter(|e| !e.locked).collect();
             let spine = if has_ext(a, &["epub"]) { epub_order(p, &all) } else { None };
-            let entries = match spine {
+            if spine.as_ref().is_some_and(Spine::is_text) {
+                return Err(format!("{a}: {TEXT_EPUB_NOTE}"));
+            }
+            let entries = match spine.map(|s| s.pages).filter(|p| !p.is_empty()) {
                 Some(names) => {
                     let mut by_name: std::collections::HashMap<String, Entry> =
                         all.into_iter().map(|e| (e.name.clone(), e)).collect();
@@ -507,6 +510,9 @@ pub fn unreadable(path: &Path) -> Option<String> {
     }
     match read_central_directory(path) {
         Ok(all) if copy_protected(path, &all) => Some(DRM_NOTE.into()),
+        Ok(all) if has_ext(&name, &["epub"]) && epub_order(path, &all).is_some_and(|s| s.is_text()) => {
+            Some(TEXT_EPUB_NOTE.into())
+        }
         Ok(all) => unreadable_why(&all),
         Err(_) => {
             other_format(path).map(|f| format_note(path, f)).or_else(|| is_cut_short(path).then(|| CUT_NOTE.into()))
@@ -649,6 +655,10 @@ pub fn is_cut_short(path: &Path) -> bool {
     let zip_start = File::open(path).and_then(|mut f| f.read_exact(&mut head)).is_ok() && head == *b"PK\x03\x04";
     zip_start && read_central_directory(path).is_err()
 }
+
+/// An EPUB of text, a novel ([`epub_order`] finds its chapters hold text and no pictures).
+pub(crate) const TEXT_EPUB_NOTE: &str =
+    "这本 EPUB 是文字书，这里只看漫画：拷到 Kindle 的 documents 文件夹，用 Kindle 自带的阅读器看";
 
 /// A ZIP cut short, as when a copy stops part way ([`is_cut_short`]).
 pub(crate) const CUT_NOTE: &str = "文件不完整，可能没拷完：在电脑上重新拷一次";
@@ -850,7 +860,7 @@ pub(crate) fn xml_text(b: &[u8]) -> String {
 /// The images of an EPUB in reading order: the spine's documents in turn, each one's images in
 /// the order it shows them (an image item in the spine is a page itself). None when the
 /// container or the package cannot be read, or they name no image that is in the archive.
-fn epub_order(path: &Path, entries: &[Entry]) -> Option<Vec<String>> {
+fn epub_order(path: &Path, entries: &[Entry]) -> Option<Spine> {
     let f = File::open(path).ok()?;
     let by_name: std::collections::HashMap<&str, &Entry> = entries.iter().map(|e| (e.name.as_str(), e)).collect();
     // Tools made on Windows or macOS can write a name in another case than the file has: such a
@@ -894,6 +904,7 @@ fn epub_order(path: &Path, entries: &[Entry]) -> Option<Vec<String>> {
         by_id.entry(id.as_str()).or_insert((href.as_str(), media.as_str()));
     }
     let mut out: Vec<String> = Vec::new();
+    let mut text = 0;
     // A document named again in the spine adds no page that is not already listed.
     let mut done = std::collections::HashSet::new();
     for idref in tags(&opf, "itemref").into_iter().filter_map(|t| attr(t, "idref")) {
@@ -923,11 +934,49 @@ fn epub_order(path: &Path, entries: &[Entry]) -> Option<Vec<String>> {
         // first, and an escaped `&amp;` is never found as written.
         let mut found: Vec<(usize, String)> = refs.map(|(at, r)| (at, join_href(&dir, &r))).collect();
         found.sort_by_key(|f| f.0);
+        let before = out.len();
         out.extend(found.into_iter().map(|f| f.1).filter(|n| is_image(n)));
+        if out.len() == before && is_prose(&doc) {
+            text += 1;
+        }
     }
     let mut seen = std::collections::HashSet::new();
-    let out: Vec<String> = out.iter().filter_map(|n| find(n)).filter(|n| seen.insert(*n)).map(String::from).collect();
-    (!out.is_empty()).then_some(out)
+    let pages: Vec<String> = out.iter().filter_map(|n| find(n)).filter(|n| seen.insert(*n)).map(String::from).collect();
+    (!pages.is_empty() || text > 0).then_some(Spine { pages, text })
+}
+
+/// What [`epub_order`] finds in an EPUB's spine: its pictures in reading order, and how many of
+/// its documents are text with no picture (chapters of prose).
+struct Spine {
+    pages: Vec<String>,
+    text: usize,
+}
+
+impl Spine {
+    /// A text book, a novel: more chapters of prose than pictures, and a few of them. A comic's
+    /// contents page or afterword is not enough.
+    fn is_text(&self) -> bool {
+        self.text >= 3 && self.text > self.pages.len()
+    }
+}
+
+/// Whether an XHTML document holds prose: some hundreds of letters outside its tags.
+fn is_prose(doc: &str) -> bool {
+    let (mut inside, mut n) = (false, 0);
+    for c in doc.chars() {
+        match c {
+            '<' => inside = true,
+            '>' => inside = false,
+            c if !inside && !c.is_whitespace() => {
+                n += 1;
+                if n >= 300 {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// The inside of every `<name ...>` tag (its attributes), in document order.
@@ -2314,6 +2363,49 @@ pub(crate) mod tests {
         std::fs::write(&f, &z).unwrap();
         let e = open(&[f.to_string_lossy().into_owned()]).err().unwrap();
         assert!(e.contains("bad central directory entry"), "{e}");
+    }
+
+    /// An EPUB of `chapters` documents of prose and `pictures` documents of one picture each,
+    /// the pictures first.
+    pub(crate) fn epub_of(chapters: usize, pictures: usize) -> Vec<u8> {
+        let container = br#"<container><rootfiles><rootfile full-path="content.opf"/></rootfiles></container>"#;
+        let mut opf = String::from("<package><manifest>");
+        let mut spine = String::from("<spine>");
+        let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+        for i in 0..pictures {
+            opf += &format!(r#"<item id="p{i}" href="p{i}.xhtml" media-type="application/xhtml+xml"/>"#);
+            spine += &format!(r#"<itemref idref="p{i}"/>"#);
+            files.push((format!("p{i}.xhtml"), format!(r#"<html><body><img src="i{i}.jpg"/></body></html>"#).into()));
+            files.push((format!("i{i}.jpg"), b"jpg".to_vec()));
+        }
+        for i in 0..chapters {
+            opf += &format!(r#"<item id="c{i}" href="c{i}.xhtml" media-type="application/xhtml+xml"/>"#);
+            spine += &format!(r#"<itemref idref="c{i}"/>"#);
+            let text = "<p>It was a dark and stormy night; the rain fell in torrents.</p>".repeat(20);
+            files.push((format!("c{i}.xhtml"), format!("<html><body>{text}</body></html>").into()));
+        }
+        let opf = format!("{opf}</manifest>{spine}</spine></package>");
+        let mut all: Vec<(&str, &[u8], bool)> =
+            vec![("META-INF/container.xml", container, false), ("content.opf", opf.as_bytes(), false)];
+        all.extend(files.iter().map(|(n, b)| (n.as_str(), b.as_slice(), false)));
+        zip(&all)
+    }
+
+    /// A text EPUB (a novel) in comics/: its chapters hold text and no pictures, so it is said to
+    /// be a text book for the Kindle's own reader, not shown as its cover and two pictures. A
+    /// comic with a page of text or two (contents, an afterword) still opens.
+    #[test]
+    fn a_text_epub_is_told_to_go_to_documents() {
+        let d = tmpdir("text-epub");
+        let novel = d.join("novel.epub");
+        std::fs::write(&novel, epub_of(12, 2)).unwrap();
+        let e = open(&[novel.to_string_lossy().into_owned()]).err().unwrap();
+        assert!(e.ends_with(TEXT_EPUB_NOTE), "{e}");
+        assert_eq!(unreadable(&novel).as_deref(), Some(TEXT_EPUB_NOTE));
+        let comic = d.join("comic.epub");
+        std::fs::write(&comic, epub_of(2, 20)).unwrap();
+        assert_eq!(open(&[comic.to_string_lossy().into_owned()]).unwrap().len(), 20);
+        assert_eq!(unreadable(&comic), None);
     }
 
     #[test]

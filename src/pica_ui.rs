@@ -2871,6 +2871,7 @@ impl App {
                         _ => (
                             match book::unreadable(&it.path) {
                                 Some(why) if why == book::LOCKED_NOTE => "打不开（有密码）",
+                                Some(why) if why == book::TEXT_EPUB_NOTE => "打不开（文字书）",
                                 Some(why) if why.starts_with(book::METHOD_NOTE_START) => "打不开（压缩方式读不了）",
                                 _ => "打不开（没有图片，或者不是 ZIP）",
                             }
@@ -6893,7 +6894,7 @@ mod tests {
     }
 
     /// A CBZ whose pictures carry a password, or are packed in a way not read here, says so on
-    /// the shelf; tapped, it says what to do.
+    /// the shelf, and so does a text EPUB (a novel); tapped, it says what to do.
     #[test]
     fn a_locked_or_oddly_packed_cbz_says_why_on_the_shelf() {
         if Fonts::for_test().is_none() {
@@ -6918,12 +6919,15 @@ mod tests {
             }
         }
         std::fs::write(shelf.join("b.cbz"), &bz).unwrap();
+        std::fs::write(shelf.join("c.epub"), crate::book::tests::epub_of(12, 1)).unwrap();
         let mut a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
         a.no_covers = true;
         a.open_shelf(&shelf, "本地漫画").unwrap();
         let Some(View::List(l)) = a.stack.last() else { panic!("no shelf") };
         let rows: Vec<String> = l.items.iter().map(|c| c.author.clone()).collect();
-        assert_eq!(rows, ["打不开（有密码）", "打不开（压缩方式读不了）"]);
+        assert_eq!(rows, ["打不开（有密码）", "打不开（压缩方式读不了）", "打不开（文字书）"]);
+        let e = a.act(Act::Open(2)).err().unwrap();
+        assert_eq!(e, format!("「c」打不开：{}。", crate::book::TEXT_EPUB_NOTE));
         let e = a.act(Act::Open(0)).err().unwrap();
         assert_eq!(e, format!("「a」打不开：{}。", crate::book::LOCKED_NOTE));
         let e = a.act(Act::Open(1)).err().unwrap();
