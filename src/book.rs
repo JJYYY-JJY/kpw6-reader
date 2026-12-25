@@ -2387,6 +2387,128 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(&d).unwrap();
     }
 
+    /// Seeded xorshift for the mutation tests: the same mutations every run.
+    fn xorshift(seed: u32) -> impl FnMut(usize) -> usize {
+        let mut st = seed;
+        move |n: usize| {
+            st ^= st << 13;
+            st ^= st >> 17;
+            st ^= st << 5;
+            st as usize % n.max(1)
+        }
+    }
+
+    /// `book` mutated `tries` times (bytes changed, or cut short every tenth), each written to
+    /// `p` and opened as a book, every page read and its direction asked: each ends in an
+    /// answer (a panic fails the test, and none may take seconds). Books opened, pages read.
+    fn mutate_and_open(book: &[u8], p: &Path, tries: usize, seed: u32, tail: usize) -> (usize, usize) {
+        let arg = [p.to_string_lossy().into_owned()];
+        let mut rnd = xorshift(seed);
+        let (mut opened, mut read_ok) = (0, 0);
+        for i in 0..tries {
+            let mut m = book.to_vec();
+            if i % 10 == 0 {
+                m.truncate(rnd(m.len()));
+            } else {
+                for _ in 0..1 + rnd(6) {
+                    // Some near the end, where 7z and ZIP keep their directories.
+                    let at = if tail > 0 && rnd(3) == 0 { m.len() - 1 - rnd(tail.min(m.len())) } else { rnd(m.len()) };
+                    m[at] = rnd(256) as u8;
+                }
+            }
+            std::fs::write(p, &m).unwrap();
+            let t = std::time::Instant::now();
+            let _ = unreadable(p);
+            let _ = direction(p);
+            if let Ok(pages) = open(&arg) {
+                opened += 1;
+                read_ok += pages.iter().filter(|pg| pg.read().is_ok()).count();
+            }
+            assert!(t.elapsed() < std::time::Duration::from_secs(5), "try {i} took {:?}", t.elapsed());
+        }
+        (opened, read_ok)
+    }
+
+    /// TARs (GNU, pax, and one with a ComicInfo.xml), mutated and cut short.
+    #[test]
+    fn corrupt_tars_never_panic() {
+        let d = tmpdir("tarfuzz");
+        let p = d.join("f.cbt");
+        let made = crate::tar::tests::tar(&[
+            (b"p1.jpg", b"first page", b'0'),
+            (b"ComicInfo.xml", b"<ComicInfo><Manga>YesAndRightToLeft</Manga></ComicInfo>", b'0'),
+            (b"p2.jpg", &[7u8; 1500], b'0'),
+        ]);
+        let tdir = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/tar");
+        let mut total = (0, 0);
+        for (k, book) in
+            [made, std::fs::read(tdir.join("gnu.cbt")).unwrap(), std::fs::read(tdir.join("pax.cbt")).unwrap()]
+                .iter()
+                .enumerate()
+        {
+            let (o, r) = mutate_and_open(book, &p, 1500, 0x9E37_79B9 + k as u32, 0);
+            total = (total.0 + o, total.1 + r);
+        }
+        assert!(total.0 > 500 && total.1 > 500, "mutations too destructive to exercise reads: {total:?}");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// 7z books (solid, a block a file, ComicInfo.xml after the pages), mutated and cut short.
+    /// Each try's pages go to a folder of its own (the folder is named from what the header
+    /// lists, so a mutation of the data alone would otherwise read the pages extracted before).
+    #[test]
+    fn corrupt_7z_books_never_panic() {
+        let d = tmpdir("7zfuzz");
+        let sz = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/7z");
+        let mut total = (0, 0);
+        for (k, f) in ["book.cb7", "nonsolid.cb7", "infolast.cb7"].iter().enumerate() {
+            let book = std::fs::read(sz.join(f)).unwrap();
+            let mut rnd = xorshift(0x85EB_CA6B + k as u32);
+            for i in 0..600 {
+                let mut m = book.clone();
+                if i % 10 == 0 {
+                    m.truncate(rnd(m.len()));
+                } else {
+                    for _ in 0..1 + rnd(4) {
+                        let at = rnd(m.len());
+                        m[at] = rnd(256) as u8;
+                    }
+                }
+                let p = d.join(format!("{k}-{i}.cb7"));
+                std::fs::write(&p, &m).unwrap();
+                let root = d.join(format!("x{k}-{i}"));
+                let t = std::time::Instant::now();
+                let _ = crate::sevenz::comic_info_in_for_tests(&p, &root);
+                if let Ok((b, pages)) = crate::sevenz::open_in(&p, &root) {
+                    total.0 += 1;
+                    total.1 += pages.iter().filter(|e| b.read(e).is_ok()).count();
+                }
+                assert!(t.elapsed() < std::time::Duration::from_secs(5), "{f} try {i} took {:?}", t.elapsed());
+                let _ = std::fs::remove_file(&p);
+                let _ = std::fs::remove_dir_all(&root);
+            }
+        }
+        // The headers carry CRCs, so most mutations of them fail at open; those of the packed
+        // data open, and their pages fail their CRC.
+        assert!(total.0 > 300, "mutations too destructive to exercise reads: {total:?}");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// CBZs with LZMA pages (7-Zip's), mutated and cut short.
+    #[test]
+    fn corrupt_lzma_cbzs_never_panic() {
+        let d = tmpdir("lzmafuzz");
+        let p = d.join("f.cbz");
+        let zdir = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/zip");
+        let mut total = (0, 0);
+        for (k, f) in ["lzma.cbz", "mixed.cbz"].iter().enumerate() {
+            let (o, r) = mutate_and_open(&std::fs::read(zdir.join(f)).unwrap(), &p, 1500, 0xC2B2_AE35 + k as u32, 400);
+            total = (total.0 + o, total.1 + r);
+        }
+        assert!(total.0 > 500 && total.1 > 500, "mutations too destructive to exercise reads: {total:?}");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
     #[test]
     fn directories_and_plain_files() {
         let d = tmpdir("dir");
