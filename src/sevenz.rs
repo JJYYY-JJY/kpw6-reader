@@ -141,6 +141,9 @@ pub fn root_in(data: &Path) -> PathBuf {
 
 const REPACK: &str = "在电脑上解压后打包成 ZIP，扩展名改成 .cbz";
 
+/// How the note for pictures packed in a way not read here starts, for the shelf to tell it.
+pub(crate) const METHOD_NOTE_START: &str = "7z 里的图片用 ";
+
 /// A 7z that could not be made sense of (cut short, not 7z after all, or damaged), and what to
 /// do.
 pub fn broken_note() -> String {
@@ -156,7 +159,7 @@ fn note(e: &Error) -> String {
     match e {
         Error::PasswordRequired | Error::MaybeBadPassword(_) => crate::book::LOCKED_NOTE.to_string(),
         Error::UnsupportedCompressionMethod(m) if m.contains("AES") => crate::book::LOCKED_NOTE.to_string(),
-        Error::UnsupportedCompressionMethod(m) => format!("7z 里的图片用 {m} 压缩，这里读不了：{REPACK}"),
+        Error::UnsupportedCompressionMethod(m) => format!("{METHOD_NOTE_START}{m} 压缩，这里读不了：{REPACK}"),
         Error::MaxMemLimited { actaul_kb, .. } => memory_note(*actaul_kb as u64 * 1024),
         _ => broken_note(),
     }
@@ -200,7 +203,7 @@ fn block_needs(archive: &Archive, block: usize) -> Result<u64, String> {
                 0
             }
             _ if id == EncoderMethod::ID_AES256_SHA256 => return Err(crate::book::LOCKED_NOTE.to_string()),
-            _ => return Err(format!("7z 里的图片用 {} 压缩，这里读不了：{REPACK}", method_name(id))),
+            _ => return Err(format!("{METHOD_NOTE_START}{} 压缩，这里读不了：{REPACK}", method_name(id))),
         });
     }
     if dict > MAX_DICT {

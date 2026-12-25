@@ -434,7 +434,7 @@ pub fn open(args: &[String]) -> Result<Vec<Page>, String> {
             let other =
                 || other_format(p).filter(|_| has_ext(a, &OTHER_ARCHIVE_EXT) || read_central_directory(p).is_err());
             if let Some(f) = other() {
-                return Err(format!("{a}: {}", format_note(f)));
+                return Err(format!("{a}: {}", format_note(p, f)));
             }
             let all = read_central_directory(p).map_err(|e| format!("{a}: {e}"))?;
             if let Some(why) = unreadable_why(&all) {
@@ -508,7 +508,9 @@ pub fn unreadable(path: &Path) -> Option<String> {
     match read_central_directory(path) {
         Ok(all) if copy_protected(path, &all) => Some(DRM_NOTE.into()),
         Ok(all) => unreadable_why(&all),
-        Err(_) => other_format(path).map(format_note).or_else(|| is_cut_short(path).then(|| CUT_NOTE.into())),
+        Err(_) => {
+            other_format(path).map(|f| format_note(path, f)).or_else(|| is_cut_short(path).then(|| CUT_NOTE.into()))
+        }
     }
 }
 
@@ -754,8 +756,12 @@ pub fn other_format(path: &Path) -> Option<&'static str> {
     }
 }
 
-/// An archive in format `f` (from [`other_format`]), and what to do.
-fn format_note(f: &str) -> String {
+/// An archive at `path` in format `f` (from [`other_format`]), and what to do. A file named
+/// as a 7z that does not start as one is a 7z cut short or broken: 7z is read here.
+fn format_note(path: &Path, f: &str) -> String {
+    if f == "7z" && !is_7z_file(path) {
+        return crate::sevenz::broken_note();
+    }
     if f == "PDF" {
         return PDF_NOTE.into();
     }
