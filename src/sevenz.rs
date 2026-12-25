@@ -244,8 +244,8 @@ pub(crate) fn open_in(path: &Path, root: &Path) -> Result<(Arc<Book>, Vec<Entry>
     }
     if pages.is_empty() {
         let names = archive.files.iter().filter(|e| !e.is_directory).map(|e| e.name.as_str());
-        if let Some(f) = crate::book::unread_in(names) {
-            return Err(crate::book::unread_note(f));
+        if let Some(why) = crate::book::empty_in(names) {
+            return Err(why.note());
         }
     }
     pages.sort_by(|x, y| crate::book::natural_cmp(&x.name, &y.name));
