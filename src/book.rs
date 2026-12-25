@@ -571,9 +571,12 @@ fn format_note(f: &str) -> String {
 
 /// The page order a book says it has: Some(true) left to right, Some(false) right to left
 /// (manga), None when it does not say. EPUB: the spine's page-progression-direction (KCC writes
-/// it); CBZ/ZIP: ComicInfo.xml's <Manga> (YesAndRightToLeft, or No).
+/// it); CBZ/ZIP and 7z (src/sevenz.rs): ComicInfo.xml's <Manga> (YesAndRightToLeft, or No).
 pub fn direction(path: &Path) -> Option<bool> {
     let a = path.to_string_lossy();
+    if is_7z_file(path) {
+        return manga_direction(&crate::sevenz::comic_info(path)?);
+    }
     if !has_ext(&a, &ARCHIVE_EXT) {
         return None;
     }
@@ -597,6 +600,12 @@ pub fn direction(path: &Path) -> Option<bool> {
         };
     }
     let info = read(&|n| n.rsplit('/').next().is_some_and(|b| b.eq_ignore_ascii_case("ComicInfo.xml")))?;
+    manga_direction(&info)
+}
+
+/// ComicInfo.xml's <Manga>: YesAndRightToLeft is right to left (Some(false)), No left to right;
+/// Yes (manga, but no direction) and anything else say nothing.
+pub(crate) fn manga_direction(info: &str) -> Option<bool> {
     let manga = info.split_once("<Manga>")?.1.split_once("</Manga>")?.0.trim().to_ascii_lowercase();
     match manga.as_str() {
         "yesandrighttoleft" => Some(false),
@@ -2160,6 +2169,16 @@ pub(crate) mod tests {
             assert_eq!(direction(&p), want, "{name}");
         }
         assert_eq!(direction(&d), None);
+        // 7z books, whatever their name: ComicInfo.xml before the pages (right to left), after
+        // them (left to right), none.
+        let sz = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/7z");
+        for (from, name, want) in
+            [("book.cb7", "a.cb7", Some(false)), ("infolast.cb7", "b.cbz", Some(true)), ("other1.cb7", "c.7z", None)]
+        {
+            let p = d.join(name);
+            std::fs::copy(sz.join(from), &p).unwrap();
+            assert_eq!(direction(&p), want, "{name}");
+        }
         std::fs::remove_dir_all(&d).unwrap();
     }
 

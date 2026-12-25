@@ -44,6 +44,11 @@ pub(crate) const MAX_DICT: u64 = 32 << 20;
 const MAX_ENTRIES: usize = 100_000;
 /// Most bytes of other files a block may make us decode before its last page.
 const MAX_SKIPPED: u64 = 256 << 20;
+/// ComicInfo.xml (the book's reading direction) is read when at most this much comes before it
+/// in its block, or the extraction passes it within this much after the last page.
+const INFO_REACH: u64 = 16 << 20;
+/// Largest ComicInfo.xml read (as for a ZIP's, book::direction).
+const MAX_INFO: u64 = 4 << 20;
 /// In a book's folder: the file it came from (process id, size, modification time in
 /// nanoseconds and path, tab-separated), written each time a block is decoded.
 const SOURCE: &str = "source";
@@ -76,6 +81,8 @@ pub struct Book {
     cond: Condvar,
     /// Its folder's time was set to now (once, at the first page read).
     touched: std::sync::atomic::AtomicBool,
+    /// Its ComicInfo.xml (the index in the file list), if it has one small enough to read.
+    info: Option<usize>,
 }
 
 impl std::fmt::Debug for Book {
@@ -227,6 +234,12 @@ fn open_in(path: &Path, root: &Path) -> Result<(Arc<Book>, Vec<Entry>), String> 
         }
     }
     let dir = root.join(id(&pages));
+    let info = archive.files.iter().enumerate().position(|(i, f)| {
+        !f.is_directory
+            && f.size <= MAX_INFO
+            && archive.stream_map.file_block_index[i].is_some()
+            && f.name.rsplit(['/', '\\']).next().is_some_and(|b| b.eq_ignore_ascii_case("ComicInfo.xml"))
+    });
     let book = Arc::new(Book {
         path: path.to_path_buf(),
         dir,
@@ -234,6 +247,7 @@ fn open_in(path: &Path, root: &Path) -> Result<(Arc<Book>, Vec<Entry>), String> 
         state: Mutex::default(),
         cond: Condvar::new(),
         touched: Default::default(),
+        info,
     });
     Ok((book, pages))
 }
@@ -348,13 +362,22 @@ impl Book {
             let f = &a.files[i];
             !f.is_directory && crate::book::is_image(&f.name.replace('\\', "/"))
         };
-        let Some(last_page) =
+        let Some(mut last_page) =
             (first..a.files.len()).rfind(|&i| a.stream_map.file_block_index[i] == Some(block) && is_page(i))
         else {
             return Ok(true);
         };
+        // ComicInfo.xml too, when it is in this block not far past the last page (7-Zip often
+        // puts it there: "001.jpg" sorts before it).
+        let info = self.info.filter(|&i| {
+            a.stream_map.file_block_index[i] == Some(block)
+                && (i < last_page || (last_page + 1..i).map(|j| a.files[j].size).sum::<u64>() <= INFO_REACH)
+        });
+        if let Some(i) = info {
+            last_page = last_page.max(i);
+        }
         let todo: std::collections::HashSet<usize> = (first..=last_page)
-            .filter(|&i| is_page(i) && a.stream_map.file_block_index[i] == Some(block))
+            .filter(|&i| (is_page(i) || Some(i) == info) && a.stream_map.file_block_index[i] == Some(block))
             .filter(|&i| {
                 let f = &a.files[i];
                 let e = Entry { name: String::new(), file: i, block, crc: f.crc as u32, size: f.size };
@@ -437,6 +460,49 @@ impl Book {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
     }
+}
+
+/// The text of the book's ComicInfo.xml: from its folder (the extraction writes it there), or
+/// decoded now when at most `reach` bytes come before it in its block. None when it has none,
+/// or reading it would take decoding more than that.
+pub fn comic_info(path: &Path) -> Option<String> {
+    comic_info_in(path, &root(), INFO_REACH)
+}
+
+fn comic_info_in(path: &Path, root: &Path, reach: u64) -> Option<String> {
+    let (book, _) = open_in(path, root).ok()?;
+    let i = book.info?;
+    let a = &book.archive;
+    let f = &a.files[i];
+    let block = a.stream_map.file_block_index[i]?;
+    let e = Entry { name: String::new(), file: i, block, crc: f.crc as u32, size: f.size };
+    let text = |b: Vec<u8>| String::from_utf8_lossy(&b).into_owned();
+    if let Some(b) = book.extracted(&e) {
+        return Some(text(b));
+    }
+    let first = a.stream_map.block_first_file_index[block];
+    if (first..i).map(|j| a.files[j].size).sum::<u64>() > reach {
+        return None;
+    }
+    let dict = block_needs(a, block).ok()?;
+    let _one = DECODING.lock().unwrap_or_else(|p| p.into_inner());
+    let mut src = File::open(path).ok()?;
+    let (mut at, mut got) = (first, None);
+    BlockDecoder::new_with_memory_limit(1, (dict / 1024 + 1024) as usize, block, a, &Password::empty(), &mut src)
+        .for_each_entries(&mut |_, data| {
+            let here = at;
+            at += 1;
+            if here < i {
+                return Ok(true);
+            }
+            let mut b = Vec::new();
+            std::io::Read::read_to_end(&mut std::io::Read::take(&mut *data, MAX_INFO + 1), &mut b)
+                .map_err(|e| Error::Io(e, "ComicInfo.xml".into()))?;
+            got = Some(b);
+            Ok(false)
+        })
+        .ok()?;
+    got.filter(|b| b.len() as u64 == f.size).map(text)
 }
 
 /// Write a page under its name, whole or not at all (a temporary name, then renamed). Not
@@ -748,6 +814,27 @@ mod tests {
         assert!(!a.exists() && b.exists());
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&shelf);
+    }
+
+    #[test]
+    fn comic_info_is_read_where_it_is_cheap_and_after_the_pages_are_extracted() {
+        let root = scratch("info");
+        let dir_of = |b: &str| crate::book::manga_direction(&comic_info_in(&fixture(b), &root, INFO_REACH)?);
+        // First in its block (book.cb7), or in a block of its own (nonsolid.cb7): read at once.
+        assert_eq!(dir_of("book.cb7"), Some(false));
+        assert_eq!(dir_of("nonsolid.cb7"), Some(false));
+        // None at all.
+        assert_eq!(dir_of("other1.cb7"), None);
+        // After the pages: read at once while that is cheap; past the reach, only once the
+        // extraction has written it to the book's folder.
+        assert_eq!(dir_of("infolast.cb7"), Some(true));
+        assert_eq!(comic_info_in(&fixture("infolast.cb7"), &root, 0), None);
+        let (book, pages) = open_in(&fixture("infolast.cb7"), &root).unwrap();
+        book.read(&pages[0]).unwrap();
+        assert_eq!(book.decodes(), 1);
+        let info = comic_info_in(&fixture("infolast.cb7"), &root, 0).expect("written beside the pages");
+        assert_eq!(crate::book::manga_direction(&info), Some(true));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
