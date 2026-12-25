@@ -656,7 +656,7 @@ pub fn is_cut_short(path: &Path) -> bool {
     zip_start && read_central_directory(path).is_err()
 }
 
-/// An EPUB of text, a novel ([`epub_order`] finds its chapters hold text and no pictures).
+/// An EPUB of text, a novel ([`epub_order`] finds most of its spine is prose).
 pub(crate) const TEXT_EPUB_NOTE: &str =
     "这本 EPUB 是文字书，这里只看漫画：拷到 Kindle 的 documents 文件夹，用 Kindle 自带的阅读器看";
 
@@ -904,18 +904,20 @@ fn epub_order(path: &Path, entries: &[Entry]) -> Option<Spine> {
         by_id.entry(id.as_str()).or_insert((href.as_str(), media.as_str()));
     }
     let mut out: Vec<String> = Vec::new();
-    let mut text = 0;
+    let (mut text, mut docs) = (0, 0);
     // A document named again in the spine adds no page that is not already listed.
     let mut done = std::collections::HashSet::new();
     for idref in tags(&opf, "itemref").into_iter().filter_map(|t| attr(t, "idref")) {
         let Some(&(href, media)) = by_id.get(idref.as_str()) else { continue };
         if media.starts_with("image/") || is_image(href) {
             out.push(href.to_string());
+            docs += 1;
             continue;
         }
         if !done.insert(href) {
             continue;
         }
+        docs += 1;
         let Some(doc) = read(href) else {
             if over.get() {
                 return None;
@@ -934,29 +936,31 @@ fn epub_order(path: &Path, entries: &[Entry]) -> Option<Spine> {
         // first, and an escaped `&amp;` is never found as written.
         let mut found: Vec<(usize, String)> = refs.map(|(at, r)| (at, join_href(&dir, &r))).collect();
         found.sort_by_key(|f| f.0);
-        let before = out.len();
         out.extend(found.into_iter().map(|f| f.1).filter(|n| is_image(n)));
-        if out.len() == before && is_prose(&doc) {
+        // Prose, whatever small pictures it has (an ornament, a character drawn as a picture).
+        if is_prose(&doc) {
             text += 1;
         }
     }
     let mut seen = std::collections::HashSet::new();
     let pages: Vec<String> = out.iter().filter_map(|n| find(n)).filter(|n| seen.insert(*n)).map(String::from).collect();
-    (!pages.is_empty() || text > 0).then_some(Spine { pages, text })
+    (!pages.is_empty() || text > 0).then_some(Spine { pages, text, docs })
 }
 
-/// What [`epub_order`] finds in an EPUB's spine: its pictures in reading order, and how many of
-/// its documents are text with no picture (chapters of prose).
+/// What [`epub_order`] finds in an EPUB's spine: its pictures in reading order, how many of its
+/// items it read, and how many of those are prose (chapters of text, with or without a small
+/// picture in them).
 struct Spine {
     pages: Vec<String>,
     text: usize,
+    docs: usize,
 }
 
 impl Spine {
-    /// A text book, a novel: more chapters of prose than pictures, and a few of them. A comic's
-    /// contents page or afterword is not enough.
+    /// A text book, a novel: most of its spine is prose, a few chapters of it at least. A
+    /// comic's contents page or afterword is not enough.
     fn is_text(&self) -> bool {
-        self.text >= 3 && self.text > self.pages.len()
+        self.text >= 3 && self.text * 2 > self.docs
     }
 }
 
@@ -2368,6 +2372,11 @@ pub(crate) mod tests {
     /// An EPUB of `chapters` documents of prose and `pictures` documents of one picture each,
     /// the pictures first.
     pub(crate) fn epub_of(chapters: usize, pictures: usize) -> Vec<u8> {
+        epub_with(chapters, pictures, "")
+    }
+
+    /// As [`epub_of`], with `inline` (an `<img>` of orn.gif, say) at the top of each chapter.
+    fn epub_with(chapters: usize, pictures: usize, inline: &str) -> Vec<u8> {
         let container = br#"<container><rootfiles><rootfile full-path="content.opf"/></rootfiles></container>"#;
         let mut opf = String::from("<package><manifest>");
         let mut spine = String::from("<spine>");
@@ -2382,7 +2391,10 @@ pub(crate) mod tests {
             opf += &format!(r#"<item id="c{i}" href="c{i}.xhtml" media-type="application/xhtml+xml"/>"#);
             spine += &format!(r#"<itemref idref="c{i}"/>"#);
             let text = "<p>It was a dark and stormy night; the rain fell in torrents.</p>".repeat(20);
-            files.push((format!("c{i}.xhtml"), format!("<html><body>{text}</body></html>").into()));
+            files.push((format!("c{i}.xhtml"), format!("<html><body>{inline}{text}</body></html>").into()));
+        }
+        if !inline.is_empty() {
+            files.push(("orn.gif".into(), b"gif".to_vec()));
         }
         let opf = format!("{opf}</manifest>{spine}</spine></package>");
         let mut all: Vec<(&str, &[u8], bool)> =
@@ -2391,7 +2403,7 @@ pub(crate) mod tests {
         zip(&all)
     }
 
-    /// A text EPUB (a novel) in comics/: its chapters hold text and no pictures, so it is said to
+    /// A text EPUB (a novel) in comics/: its chapters hold prose, so it is said to
     /// be a text book for the Kindle's own reader, not shown as its cover and two pictures. A
     /// comic with a page of text or two (contents, an afterword) still opens.
     #[test]
@@ -2402,6 +2414,12 @@ pub(crate) mod tests {
         let e = open(&[novel.to_string_lossy().into_owned()]).err().unwrap();
         assert!(e.ends_with(TEXT_EPUB_NOTE), "{e}");
         assert_eq!(unreadable(&novel).as_deref(), Some(TEXT_EPUB_NOTE));
+        // Chapters with a small picture each (an ornament, a character drawn as a picture) are
+        // still prose: no comic of those.
+        let ornate = d.join("ornate.epub");
+        std::fs::write(&ornate, epub_with(12, 2, r#"<img src="orn.gif"/>"#)).unwrap();
+        let e = open(&[ornate.to_string_lossy().into_owned()]).err();
+        assert!(e.as_deref().is_some_and(|e| e.ends_with(TEXT_EPUB_NOTE)), "{e:?}");
         let comic = d.join("comic.epub");
         std::fs::write(&comic, epub_of(2, 20)).unwrap();
         assert_eq!(open(&[comic.to_string_lossy().into_owned()]).unwrap().len(), 20);
