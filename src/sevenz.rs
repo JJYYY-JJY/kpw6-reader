@@ -416,19 +416,16 @@ impl Book {
             return Ok(true);
         }
         let needed: u64 = todo.iter().map(|&i| a.files[i].size).sum();
-        std::fs::create_dir_all(&self.dir).map_err(|e| format!("{}: {e}", self.dir.display()))?;
+        let unwritable = |e: std::io::Error| self.write_note(&e, needed);
+        std::fs::create_dir_all(&self.dir).map_err(unwritable)?;
         if let Some(line) = source_line(&self.path) {
-            write_page(&self.dir.join(SOURCE), line.as_bytes()).map_err(|e| format!("{}: {e}", self.dir.display()))?;
+            write_page(&self.dir.join(SOURCE), line.as_bytes()).map_err(unwritable)?;
         }
         let _ = File::open(&self.dir).and_then(|d| d.set_modified(std::time::SystemTime::now()));
         trim(self.dir.parent().unwrap_or(Path::new(".")), Some(&self.dir), needed, keep_bytes());
         if let Some(free) = crate::pica_cli::free_bytes(&self.dir) {
             if free < needed + crate::pica_cli::MIN_FREE {
-                return Err(format!(
-                    "Kindle 剩余空间不够：读 7z 要先把图片解出来（约 {}），现在只剩 {}",
-                    crate::pica_cli::human_bytes(needed),
-                    crate::pica_cli::human_bytes(free)
-                ));
+                return Err(full_note(needed, free));
             }
         }
         let dict = block_needs(a, block)?;
@@ -456,7 +453,7 @@ impl Book {
                         return Err(Error::Other("page size does not match the header".into()));
                     }
                     if let Err(e) = write_page(&self.dir.join(at.to_string()), &b) {
-                        failed = Some(format!("{}: {e}", self.dir.display()));
+                        failed = Some(self.write_note(&e, needed));
                         return Ok(false);
                     }
                     self.cond.notify_all();
@@ -474,6 +471,19 @@ impl Book {
         Ok(reached || i > last_page)
     }
 
+    /// A write into the book's folder failed: in plain words when the storage is full or cannot
+    /// be written, as the downloads say it (the error itself goes to the log).
+    fn write_note(&self, e: &std::io::Error, needed: u64) -> String {
+        elog!("{}: {e}", self.dir.display());
+        match e.raw_os_error() {
+            Some(28 | 122) => full_note(needed, crate::pica_cli::free_bytes(&self.dir).unwrap_or(0)),
+            Some(30 | 5) => {
+                "Kindle 的存储现在写不进去（可能接着电脑，或者出了错），这本 7z 的图片解不出来：拔掉电脑后再打开".into()
+            }
+            _ => format!("{}: {e}", self.dir.display()),
+        }
+    }
+
     /// Blocks decoded, once no thread is decoding (tests).
     #[cfg(test)]
     fn decodes(&self) -> usize {
@@ -488,6 +498,15 @@ impl Book {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
     }
+}
+
+/// Not enough room to extract `needed` bytes of pages, with `free` left, and what to do.
+fn full_note(needed: u64, free: u64) -> String {
+    format!(
+        "Kindle 剩余空间不够：读 7z 要先把图片解出来（约 {}），现在只剩 {}。可以在主页“已下载”里删掉不看的漫画，最上面一行是 7z 解出来的图片",
+        crate::pica_cli::human_bytes(needed),
+        crate::pica_cli::human_bytes(free)
+    )
 }
 
 /// The text of the book's ComicInfo.xml: from its folder (the extraction writes it there), or
@@ -782,6 +801,25 @@ mod tests {
     }
 
     #[test]
+    fn a_full_or_broken_storage_is_said_plainly() {
+        let root = scratch("full");
+        let (book, _) = open_in(&fixture("book.cb7"), &root).unwrap();
+        let full = book.write_note(&std::io::Error::from_raw_os_error(28), 3 << 20);
+        assert!(
+            full.starts_with("Kindle 剩余空间不够") && full.contains("3.0 MB") && full.contains("已下载"),
+            "{full}"
+        );
+        let quota = book.write_note(&std::io::Error::from_raw_os_error(122), 3 << 20);
+        assert!(quota.starts_with("Kindle 剩余空间不够"), "{quota}");
+        let io = book.write_note(&std::io::Error::from_raw_os_error(5), 1);
+        assert!(io.starts_with("Kindle 的存储现在写不进去"), "{io}");
+        // Anything else as it is, with where.
+        let other = book.write_note(&std::io::Error::from_raw_os_error(13), 1);
+        assert!(other.contains("os error 13") && other.contains(&book.dir.display().to_string()), "{other}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn a_page_that_cannot_be_written_fails_with_why_and_nothing_is_kept() {
         let root = scratch("ro");
         let (book, pages) = open_in(&fixture("book.cb7"), &root).unwrap();
@@ -789,7 +827,8 @@ mod tests {
         let e = book.read(&pages[0]);
         crate::atomic::READ_ONLY.lock().unwrap().retain(|d| *d != book.dir);
         let e = e.err().unwrap();
-        assert!(e.contains(&book.dir.display().to_string()), "{e}");
+        assert!(e.starts_with("Kindle 的存储现在写不进去") && e.contains("拔掉电脑"), "{e}");
+        assert!(!e.contains("os error") && !e.contains("/"), "no path or error code: {e}");
         let _ = std::fs::remove_dir_all(&root);
     }
 
