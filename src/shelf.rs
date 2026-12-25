@@ -163,12 +163,80 @@ pub fn first_book(dir: &Path) -> Option<PathBuf> {
     folders.iter().find_map(|f| first_book(f))
 }
 
-/// The books and folders in `dir`, folders first, each in natural order.
+/// The books and folders in `dir`, folders first, each in natural order, every book opened to
+/// count its pages (the app keeps the counts: [`scan_with_counts`]).
+#[cfg(test)]
 pub fn scan(dir: &Path) -> Result<Vec<Item>, String> {
+    scan_counting(dir, &mut |p| archive_pages(p))
+}
+
+/// How many books' page counts `counts_file` keeps (the ones listed last).
+const COUNTS_KEPT: usize = 5000;
+
+/// [`scan`], with the page count of each file book kept in `counts_file` under its size and
+/// modification time (as covers are), and taken from there while the file is unchanged. Opening
+/// a book to count its pages can take long: an EPUB made by KCC has a document for each page,
+/// all read for its spine (60 such books of 200 pages took 1.1 s under qemu-arm, Dec 25); the
+/// count kept takes a stat. A book that does not open (no pages) is not kept: it may still be
+/// copying.
+pub fn scan_with_counts(dir: &Path, counts_file: &Path) -> Result<Vec<Item>, String> {
+    let text = crate::atomic::read_text(counts_file).unwrap_or_default();
+    // path -> (size, mtime in ns, pages), in the file's order.
+    let mut kept: Vec<(String, u64, u128, usize)> = text
+        .lines()
+        .filter_map(|l| {
+            let mut f = l.splitn(4, '\t');
+            let (len, mtime, pages, path) = (f.next()?, f.next()?, f.next()?, f.next()?);
+            Some((path.to_string(), len.parse().ok()?, mtime.parse().ok()?, pages.parse().ok()?))
+        })
+        .collect();
+    let index: std::collections::HashMap<String, usize> =
+        kept.iter().enumerate().map(|(i, k)| (k.0.clone(), i)).collect();
+    let mut seen: Vec<(String, u64, u128, usize)> = Vec::new();
+    let mut changed = false;
+    let items = scan_counting(dir, &mut |p| {
+        let key = p.to_string_lossy().into_owned();
+        let stamp = std::fs::metadata(p).ok().and_then(|m| {
+            let t = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+            Some((m.len(), t.as_nanos()))
+        });
+        let Some((len, mtime)) = stamp else { return archive_pages(p) };
+        if let Some(&i) = index.get(&key) {
+            let k = &kept[i];
+            if (k.1, k.2) == (len, mtime) {
+                seen.push(k.clone());
+                return k.3;
+            }
+        }
+        let n = archive_pages(p);
+        if n > 0 {
+            seen.push((key, len, mtime, n));
+            changed = true;
+        }
+        n
+    })?;
+    if changed {
+        // Those listed now first, then the rest as they were, up to COUNTS_KEPT.
+        let now: std::collections::HashSet<String> = seen.iter().map(|k| k.0.clone()).collect();
+        kept.retain(|k| !now.contains(&k.0));
+        let all = seen.into_iter().chain(kept).take(COUNTS_KEPT);
+        let out: String = all
+            .filter(|k| !k.0.contains(['\n', '\t']))
+            .map(|(path, len, mtime, n)| format!("{len}\t{mtime}\t{n}\t{path}\n"))
+            .collect();
+        if let Err(e) = crate::atomic::write(counts_file, out.as_bytes()) {
+            elog!("{}: {e}", counts_file.display());
+        }
+    }
+    Ok(items)
+}
+
+/// [`scan`], with `pages` giving a file book's page count.
+fn scan_counting(dir: &Path, pages: &mut dyn FnMut(&Path) -> usize) -> Result<Vec<Item>, String> {
     let mut items: Vec<Item> = list(dir)?
         .into_iter()
         .filter_map(|e| {
-            let kind = if e.file { Kind::Book(archive_pages(&e.path)) } else { dir_kind(&e.path, 0)? };
+            let kind = if e.file { Kind::Book(pages(&e.path)) } else { dir_kind(&e.path, 0)? };
             Some(Item { path: e.path, name: e.name, kind })
         })
         .collect();
@@ -568,5 +636,65 @@ mod tests {
         forget_moved();
         assert_eq!(last_read(&state, &root), Some(std::fs::canonicalize(root.join("a.cbz")).unwrap()));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Page counts kept with each book's size and modification time: a book left alone is not
+    /// opened again (its count is taken even when its inside changed under the same size and
+    /// time), one changed in size or time is counted again, one that does not open is not
+    /// kept, and the file keeps the books listed last, up to COUNTS_KEPT.
+    #[test]
+    fn page_counts_are_kept_while_the_book_is_unchanged() {
+        let d = std::env::temp_dir().join(format!("kpw6-shelf-counts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let shelf = d.join("comics");
+        std::fs::create_dir_all(&shelf).unwrap();
+        let counts = d.join("shelf-pages.tsv");
+        let two = book::tests::zip(&[("1.png", b"a", false), ("2.png", b"b", false)]);
+        let three = book::tests::zip(&[("1.png", b"a", false), ("2.png", b"b", false), ("3.png", b"c", false)]);
+        std::fs::write(shelf.join("a.cbz"), &two).unwrap();
+        std::fs::write(shelf.join("b.cbz"), b"half copied").unwrap();
+        let kinds =
+            |dir: &Path| -> Vec<Kind> { scan_with_counts(dir, &counts).unwrap().into_iter().map(|i| i.kind).collect() };
+        assert_eq!(kinds(&shelf), [Kind::Book(2), Kind::Book(0)]);
+        let text = std::fs::read_to_string(&counts).unwrap();
+        assert_eq!(text.lines().count(), 1, "{text}");
+        assert!(text.ends_with(&format!("\t2\t{}\n", shelf.join("a.cbz").display())), "{text}");
+        // Not opened again while its size and time stay: garbage of the same size reads as 2.
+        let mtime = std::fs::metadata(shelf.join("a.cbz")).unwrap().modified().unwrap();
+        let f = std::fs::OpenOptions::new().write(true).open(shelf.join("a.cbz")).unwrap();
+        std::os::unix::fs::FileExt::write_all_at(&f, &vec![b'x'; two.len()], 0).unwrap();
+        f.set_modified(mtime).unwrap();
+        drop(f);
+        assert_eq!(kinds(&shelf), [Kind::Book(2), Kind::Book(0)]);
+        assert_eq!(scan(&shelf).unwrap()[0].kind, Kind::Book(0), "scan opens it");
+        // Another time: counted again (and a book that now opens is kept).
+        f_touch(&shelf.join("a.cbz"), mtime + std::time::Duration::from_secs(2));
+        std::fs::write(shelf.join("b.cbz"), &three).unwrap();
+        assert_eq!(kinds(&shelf), [Kind::Book(0), Kind::Book(3)]);
+        // Another size: counted again.
+        std::fs::write(shelf.join("a.cbz"), &three).unwrap();
+        f_touch(&shelf.join("a.cbz"), mtime + std::time::Duration::from_secs(2));
+        assert_eq!(kinds(&shelf), [Kind::Book(3), Kind::Book(3)]);
+        // Other folders' counts stay, the ones listed last first, up to COUNTS_KEPT.
+        let other = d.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("c.cbz"), &two).unwrap();
+        assert_eq!(kinds(&other), [Kind::Book(2)]);
+        let text = std::fs::read_to_string(&counts).unwrap();
+        let paths: Vec<&str> = text.lines().map(|l| l.rsplit('\t').next().unwrap()).collect();
+        let p = |d: &Path, n: &str| d.join(n).to_string_lossy().into_owned();
+        assert_eq!(paths, [p(&other, "c.cbz"), p(&shelf, "a.cbz"), p(&shelf, "b.cbz")]);
+        let many: String = (0..COUNTS_KEPT + 10).map(|i| format!("1\t1\t1\t/gone/{i}.cbz\n")).collect();
+        std::fs::write(&counts, many).unwrap();
+        std::fs::write(other.join("c.cbz"), &three).unwrap();
+        assert_eq!(kinds(&other), [Kind::Book(3)]);
+        let text = std::fs::read_to_string(&counts).unwrap();
+        assert_eq!(text.lines().count(), COUNTS_KEPT);
+        assert!(text.starts_with(&format!("{}\t", three.len())), "the book listed now is kept");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    fn f_touch(p: &Path, t: std::time::SystemTime) {
+        std::fs::OpenOptions::new().write(true).open(p).unwrap().set_modified(t).unwrap();
     }
 }

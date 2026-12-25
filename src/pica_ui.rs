@@ -2821,7 +2821,7 @@ impl App {
 
     /// A folder of the local shelf as a listing (the shelf's root may not exist yet: then empty).
     fn shelf_view(&self, dir: &Path, title: &str) -> Result<ListView, String> {
-        let mut local = match shelf::scan(dir) {
+        let mut local = match shelf::scan_with_counts(dir, &self.dir.join("shelf-pages.tsv")) {
             Ok(v) => v,
             Err(_) if dir == shelf::root() => Vec::new(),
             Err(e) => return Err(e),
