@@ -197,6 +197,11 @@ struct KeptBook {
 pub struct Kept {
     file: PathBuf,
     books: std::collections::HashMap<String, KeptBook>,
+    /// The page names of the books opened in this listing, for finding their saved places
+    /// without opening them a second time (not written down).
+    names: std::collections::HashMap<String, Vec<String>>,
+    /// Books opened, for the tests.
+    opened: usize,
     tick: u64,
     changed: bool,
 }
@@ -238,7 +243,7 @@ impl Kept {
             let used = n - i as u64;
             books.entry(path.to_string()).or_insert(KeptBook { len, mtime, pages, id: id.to_string(), place, used });
         }
-        Kept { file: file.to_path_buf(), books, tick: n, changed: false }
+        Kept { file: file.to_path_buf(), books, names: Default::default(), opened: 0, tick: n, changed: false }
     }
 
     /// The book at `p` as kept, if the file is unchanged since; else opened again (and kept,
@@ -250,8 +255,10 @@ impl Kept {
         let tick = self.tick;
         let fresh = self.books.get(&key).is_some_and(|b| (b.len, b.mtime) == (len, mtime));
         if !fresh {
+            self.opened += 1;
             let pages = book::open(std::slice::from_ref(&key)).ok().filter(|p| !p.is_empty())?;
             let b = KeptBook { len, mtime, pages: pages.len(), id: book::identity(&pages), place: None, used: tick };
+            self.names.insert(key.clone(), pages.iter().map(book::Page::name).collect());
             self.books.insert(key.clone(), b);
             self.changed = true;
         }
@@ -287,8 +294,13 @@ impl Kept {
         let at = match b.place {
             Some((kept, at)) if kept == h => at,
             _ => {
-                let pages = book::open(&args).ok()?;
-                let names: Vec<String> = pages.iter().map(book::Page::name).collect();
+                let names = match self.names.remove(&args[0]) {
+                    Some(names) => names,
+                    None => {
+                        self.opened += 1;
+                        book::open(&args).ok()?.iter().map(book::Page::name).collect()
+                    }
+                };
                 let at = crate::progress::resolve(&saved, &names).map(|(f, _)| f);
                 let b = self.book(&item.path)?;
                 b.place = Some((h, at));
@@ -839,6 +851,18 @@ mod tests {
         };
         assert_eq!(places(), [Some((2, 3)), None]);
         assert!(std::fs::read_to_string(&counts).unwrap().contains(":1\t"));
+        // Each book opened once, the first time; none the next.
+        let opened = || {
+            let mut k = Kept::load(&counts);
+            let items = scan_kept(&shelf, &mut k).unwrap();
+            let table = Table::read(&state);
+            let _: Vec<_> = items.iter().map(|i| k.progress(i, &table)).collect();
+            k.save();
+            k.opened
+        };
+        std::fs::remove_file(&counts).unwrap();
+        assert_eq!(opened(), 2, "a.cbz counted and placed in one open, unread.cbz counted");
+        assert_eq!(opened(), 0);
         // Kept: a page that would be found elsewhere, under the same size and time, is not.
         let mtime = std::fs::metadata(&a[0]).unwrap().modified().unwrap();
         let swapped = book::tests::zip(&[("2.png", b"b", false), ("1.png", b"a", false), ("3.png", b"c", false)]);
