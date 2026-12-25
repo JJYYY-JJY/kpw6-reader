@@ -1017,15 +1017,22 @@ pub fn is_image(name: &str) -> bool {
 /// volume's name ("上卷", "(中)", "下") come in that order, not in code-point order (上 < 下 < 中).
 /// The order of a book's pages by name: natural order ([`natural_cmp`]), but a page named as
 /// the cover (cover, front or 封面, in any case, whatever its extension) first in its own
-/// folder, where numbered pages would come before it (001.jpg before cover.jpg). The cover's
-/// name is read as if it began with the lowest character, so the order stays a total one
-/// whatever folders the book has.
+/// folder, where numbered pages would come before it (001.jpg before cover.jpg), and one named
+/// as the back cover (back, backcover, back cover, back-cover, back_cover or 封底) last there,
+/// where its name may sort before the pages (page001.jpg). The cover's name is read as if it
+/// began with the lowest character, the back cover's with the highest, so the order stays a
+/// total one whatever folders the book has.
 pub(crate) fn page_cmp(a: &str, b: &str) -> Ordering {
+    const COVER: [&str; 3] = ["cover", "front", "封面"];
+    const BACK: [&str; 6] = ["back", "backcover", "back cover", "back-cover", "back_cover", "封底"];
     fn key(n: &str) -> std::borrow::Cow<'_, str> {
         let at = n.rfind(['/', '\\']).map_or(0, |i| i + 1);
         let stem = n[at..].rsplit_once('.').map_or(&n[at..], |(s, _)| s);
-        if ["cover", "front", "封面"].iter().any(|c| stem.eq_ignore_ascii_case(c)) {
+        let named = |names: &[&str]| names.iter().any(|c| stem.eq_ignore_ascii_case(c));
+        if named(&COVER) {
             format!("{}\u{0}{}", &n[..at], &n[at..]).into()
+        } else if named(&BACK) {
+            format!("{}\u{10FFFF}{}", &n[..at], &n[at..]).into()
         } else {
             n.into()
         }
@@ -2907,6 +2914,33 @@ pub(crate) mod tests {
         let e = open(&[d.to_string_lossy().into_owned()]).unwrap_err();
         assert!(e.contains("图片是 AVIF 格式"), "{e}");
         assert_eq!(unreadable(&d), Some(Empty::Format("AVIF").note()));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A page named as the back cover (back, backcover, back cover, 封底, any case) comes last
+    /// in its own folder, after the pages, though its name sorts before them (page001.jpg); in
+    /// a book of chapter folders it stays at the end of its chapter.
+    #[test]
+    fn a_page_named_back_cover_comes_last_in_its_folder() {
+        let d = tmpdir("backlast");
+        let names = ["page2.jpg", "Back Cover.jpg", "page10.jpg", "cover.jpg", "page1.jpg"];
+        let want = ["cover.jpg", "page1.jpg", "page2.jpg", "page10.jpg", "Back Cover.jpg"];
+        std::fs::write(d.join("b.cbz"), zip(&names.map(|n| (n, n.as_bytes(), false)))).unwrap();
+        let folder = d.join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        for n in names {
+            std::fs::write(folder.join(n), n).unwrap();
+        }
+        for book in [d.join("b.cbz"), folder] {
+            let pages = open(&[book.to_string_lossy().into_owned()]).unwrap();
+            let got: Vec<String> = pages.iter().map(|p| String::from_utf8(p.read().unwrap()).unwrap()).collect();
+            assert_eq!(got, want, "{}", book.display());
+        }
+        let chapters = ["Ch 2/a.png", "Ch 1/封底.png", "Ch 1/a.png", "Ch 1/backcover.png", "Ch 1/b.png"];
+        std::fs::write(d.join("e.cbz"), zip(&chapters.map(|n| (n, n.as_bytes(), false)))).unwrap();
+        let pages = open(&[d.join("e.cbz").to_string_lossy().into_owned()]).unwrap();
+        let got: Vec<String> = pages.iter().map(|p| String::from_utf8(p.read().unwrap()).unwrap()).collect();
+        assert_eq!(got, ["Ch 1/a.png", "Ch 1/b.png", "Ch 1/backcover.png", "Ch 1/封底.png", "Ch 2/a.png"]);
         std::fs::remove_dir_all(&d).unwrap();
     }
 
