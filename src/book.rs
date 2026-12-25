@@ -2332,6 +2332,47 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(&d).unwrap();
     }
 
+    /// Spine items marked linear="no" (EPUB makers mark a cover page or an appendix so): read
+    /// in their place in the spine like the rest, as reading apps show them, so a cover marked
+    /// so is still the first page; a picture named again by a later one is not a page twice,
+    /// and one with no picture adds none.
+    #[test]
+    fn epub_items_off_the_linear_reading_order_stay_in_place() {
+        let d = tmpdir("epub-linear");
+        let container = br#"<container><rootfiles><rootfile full-path="c.opf"/></rootfiles></container>"#;
+        let opf = br#"<package><manifest>
+            <item id="cover" href="cover.xhtml" media-type="application/xhtml+xml"/>
+            <item id="p1" href="p1.xhtml" media-type="application/xhtml+xml"/>
+            <item id="p2" href="p2.xhtml" media-type="application/xhtml+xml"/>
+            <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml"/>
+            <item id="back" href="back.xhtml" media-type="application/xhtml+xml"/>
+            <item id="art" href="art.png" media-type="image/png"/>
+          </manifest><spine>
+            <itemref idref="cover" linear="no"/><itemref idref="p1"/><itemref idref="nav" linear = 'no'/>
+            <itemref idref="p2" linear="yes"/><itemref idref="back" linear="no"/><itemref idref="art" linear="no"/>
+          </spine></package>"#;
+        let z = zip(&[
+            ("META-INF/container.xml", container, false),
+            ("c.opf", opf, false),
+            ("cover.xhtml", br#"<html><img src="cover.jpg"/></html>"#, false),
+            ("p1.xhtml", br#"<html><img src="1.jpg"/></html>"#, false),
+            ("p2.xhtml", br#"<html><img src="2.jpg"/></html>"#, false),
+            ("nav.xhtml", b"<html><p>Contents</p></html>", false),
+            ("back.xhtml", br#"<html><img src="cover.jpg"/><img src="extra.jpg"/></html>"#, false),
+            ("cover.jpg", b"c", false),
+            ("1.jpg", b"1", false),
+            ("2.jpg", b"2", false),
+            ("extra.jpg", b"x", false),
+            ("art.png", b"a", false),
+        ]);
+        let p = d.join("book.epub");
+        std::fs::write(&p, &z).unwrap();
+        let read: Vec<Vec<u8>> =
+            open(&[p.to_string_lossy().into_owned()]).unwrap().iter().map(|p| p.read().unwrap()).collect();
+        assert_eq!(read, [&b"c"[..], b"1", b"2", b"x", b"a"]);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
     /// Fixed-layout pages as EPUB makers write them: the picture in an SVG with the svg prefix
     /// on its tags (`<svg:image>`), attributes on lines of their own, an `<IMG SRC>` in upper
     /// case, and a page whose picture is in both an `<svg>` and an `<img>` fallback (one page).
