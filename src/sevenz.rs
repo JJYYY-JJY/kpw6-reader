@@ -248,7 +248,7 @@ pub(crate) fn open_in(path: &Path, root: &Path) -> Result<(Arc<Book>, Vec<Entry>
             return Err(why.note());
         }
     }
-    pages.sort_by(|x, y| crate::book::natural_cmp(&x.name, &y.name));
+    pages.sort_by(|x, y| crate::book::page_cmp(&x.name, &y.name));
     // Every block that holds a page: decodable here, and not a bomb.
     let mut last: HashMap<usize, usize> = HashMap::new();
     for p in &pages {
