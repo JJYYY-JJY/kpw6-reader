@@ -1776,7 +1776,10 @@ pub(crate) mod tests {
     /// A whole series packed in one archive, 20000 pages: it opens with every page, in reading
     /// order across volumes, chapters and pages (written to the archive backwards), and opening
     /// it costs in step with its size: ten times the pages take nowhere near a hundred times as
-    /// long. (Measured: 0.24 s for 20000 pages on the armv7 build under qemu, 25 MB.)
+    /// long. The same for a TAR, which reads one header for each page. (Measured on the armv7
+    /// build under qemu: 0.24 s for 20000 pages, 25 MB, in #292. Again with a release build,
+    /// best of three: 0.13 s in a CBZ, stored or LZMA alike since only the central directory is
+    /// read; 0.22 s as a TAR; 0.16 s as a 7z, whose LZMA-packed header is decoded.)
     #[test]
     fn an_archive_of_thousands_of_pages_opens_whole_and_in_order() {
         let d = tmpdir("thousands");
@@ -1785,11 +1788,18 @@ pub(crate) mod tests {
                 .map(|i| format!("Series Vol {}/Chapter {} - t/page {}.jpg", i / 1000 + 1, i / 50 + 1, i % 50 + 1))
                 .collect()
         };
-        let open_timed = |n: usize| {
+        let open_timed = |n: usize, ext: &str| {
             let want = names(n);
-            let entries: Vec<(&str, &[u8], bool)> = want.iter().rev().map(|n| (n.as_str(), &b"x"[..], false)).collect();
-            let path = d.join(format!("{n}.cbz"));
-            std::fs::write(&path, zip(&entries)).unwrap();
+            let path = d.join(format!("{n}.{ext}"));
+            if ext == "cbt" {
+                let files: Vec<(&[u8], &[u8], u8)> =
+                    want.iter().rev().map(|n| (n.as_bytes(), &b"x"[..], b'0')).collect();
+                std::fs::write(&path, crate::tar::tests::tar(&files)).unwrap();
+            } else {
+                let entries: Vec<(&str, &[u8], bool)> =
+                    want.iter().rev().map(|n| (n.as_str(), &b"x"[..], false)).collect();
+                std::fs::write(&path, zip(&entries)).unwrap();
+            }
             let arg = [path.to_string_lossy().into_owned()];
             // The quickest of three, so a busy moment elsewhere counts for little.
             let mut best = std::time::Duration::MAX;
@@ -1803,10 +1813,14 @@ pub(crate) mod tests {
             }
             best
         };
-        let (small, big) = (open_timed(2000), open_timed(20000));
+        let (small, big) = (open_timed(2000, "cbz"), open_timed(20000, "cbz"));
         // (Below 2 ms the timer and the machine say more than the work.)
         let floor = small.max(std::time::Duration::from_millis(2));
         assert!(big < floor * 40, "2000 pages open in {small:?}, 20000 in {big:?}");
+        // The same as a TAR (one header read for each page).
+        let (small, big) = (open_timed(2000, "cbt"), open_timed(20000, "cbt"));
+        let floor = small.max(std::time::Duration::from_millis(2));
+        assert!(big < floor * 40, "TAR: 2000 pages open in {small:?}, 20000 in {big:?}");
         std::fs::remove_dir_all(&d).unwrap();
     }
 
