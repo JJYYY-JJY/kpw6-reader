@@ -2858,6 +2858,8 @@ impl App {
                             "EPUB"
                         } else if book::other_format(&it.path) == Some("7z") {
                             "CB7"
+                        } else if book::other_format(&it.path) == Some("TAR") {
+                            "CBT"
                         } else {
                             "CBZ"
                         };
@@ -6874,9 +6876,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Books copied over as RAR archives (CBR), a CBZ that is really a RAR inside, or a CB7 cut
-    /// short: listed on the shelf, said there not to open and why, and tapped, what to do. A
-    /// CBR that is a ZIP inside (common) opens as one, and a whole CB7 as a 7z.
+    /// Books copied over as RAR archives (CBR), a CBZ that is really a RAR inside, or a CB7 or
+    /// CBT cut short: listed on the shelf, said there not to open and why, and tapped, what to
+    /// do. A CBR that is a ZIP inside (common) opens as one, a whole CB7 as a 7z and a whole CBT
+    /// as a TAR.
     #[test]
     fn rar_and_broken_7z_books_on_the_shelf_say_they_cannot_be_read() {
         if Fonts::for_test().is_none() {
@@ -6892,6 +6895,11 @@ mod tests {
         std::fs::write(shelf.join("d.cbr"), crate::book::tests::zip(&[("1.png", b"png", false)])).unwrap();
         std::fs::write(shelf.join("e.cbz"), rar).unwrap();
         std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/7z/book.cb7"), shelf.join("f.cb7")).unwrap();
+        let t = crate::tar::tests::tar(&[(b"p2.png", b"png", b'0'), (b"p1.png", b"png", b'0')]);
+        std::fs::write(shelf.join("g.cbt"), t).unwrap();
+        let mut cut = crate::tar::tests::tar(&[(b"p1.png", &[1u8; 900], b'0')]);
+        cut.truncate(1000);
+        std::fs::write(shelf.join("h.cbt"), cut).unwrap();
         // A folder holding only RAR books is still a folder on the shelf.
         std::fs::write(shelf.join("Series").join("v1.rar"), rar).unwrap();
         let mut a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
@@ -6900,7 +6908,7 @@ mod tests {
         let Some(View::List(l)) = a.stack.last() else { panic!("no shelf") };
         let rows: Vec<(String, String)> = l.items.iter().map(|c| (c.title.clone(), c.author.clone())).collect();
         let names: Vec<&str> = rows.iter().map(|r| r.0.as_str()).collect();
-        assert_eq!(names, ["Series", "b", "c", "d", "e", "f"], "{rows:?}");
+        assert_eq!(names, ["Series", "b", "c", "d", "e", "f", "g", "h"], "{rows:?}");
         for (k, f) in [(1, "RAR"), (2, "7z"), (4, "RAR")] {
             assert!(rows[k].1.contains(&format!("{f} 格式")), "{rows:?}");
             let e = a.act(Act::Open(k)).err().unwrap();
@@ -6912,6 +6920,13 @@ mod tests {
         assert!(rows[5].1.starts_with("CB7 · 3 页"), "{rows:?}");
         let e = a.act(Act::Open(5)).err().unwrap();
         assert!(e.contains("没有屏幕"), "{e}");
+        // A TAR opens; one cut short says so.
+        assert!(rows[6].1.starts_with("CBT · 2 页"), "{rows:?}");
+        let e = a.act(Act::Open(6)).err().unwrap();
+        assert!(e.contains("没有屏幕"), "{e}");
+        assert!(rows[7].1.contains("TAR 格式"), "{rows:?}");
+        let e = a.act(Act::Open(7)).err().unwrap();
+        assert!(e.contains("TAR 文件不完整") && e.contains(".cbz"), "{e}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
