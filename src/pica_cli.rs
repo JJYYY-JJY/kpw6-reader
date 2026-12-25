@@ -1238,7 +1238,7 @@ fn cache_cmd(dir: &Path, rest: &[String]) -> Result<(), String> {
     );
     let read: u64 = all.iter().filter(|c| !c.kept).map(|c| c.bytes).sum();
     outln!("读过的（不是下载的）{}，上限 {}", human_bytes(read), CACHE_LIMITS[cache_limit(dir)].1);
-    outln!("7z 漫画解出来的图片 {}，上限同上", human_bytes(dir_bytes(&crate::sevenz::root_dir())));
+    outln!("7z 漫画解出来的图片 {}，上限同上", human_bytes(dir_bytes(&crate::sevenz::root_in(dir))));
     Ok(())
 }
 

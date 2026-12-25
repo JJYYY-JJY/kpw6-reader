@@ -137,6 +137,9 @@ enum Act {
     Replies(usize),
 }
 
+/// 已下载's row for the CB7 pages extracted (not a comic id: those are 24 hex digits).
+const SEVENZ_ROW: &str = "local-7z";
+
 #[derive(Clone, Debug)]
 enum Source {
     Fav,
@@ -2918,12 +2921,20 @@ impl App {
                     || self.dl_queue.iter().any(|q| q.0 == c.comic.id)
             })
             .collect();
-        let total: u64 = all.iter().map(|c| c.bytes).sum();
+        // CB7 pages extracted to read them (src/sevenz.rs): one row of their own, first.
+        let (books7, bytes7) = crate::sevenz::usage(&crate::sevenz::root_in(&self.dir));
+        let total: u64 = all.iter().map(|c| c.bytes).sum::<u64>() + bytes7;
         let free =
             pica_cli::free_bytes(&self.dir).map(|f| format!(" · 剩 {}", pica_cli::human_bytes(f))).unwrap_or_default();
-        let items: Vec<Comic> = all
+        let sevenz = (bytes7 > 0).then(|| Comic {
+            id: SEVENZ_ROW.into(),
+            title: "本地 7z 漫画解出来的图片".into(),
+            author: format!("{books7} 本 · {} · 删了再读时重新解，正在读的留着", pica_cli::human_bytes(bytes7)),
+            ..Comic::default()
+        });
+        let items: Vec<Comic> = sevenz
             .into_iter()
-            .map(|c| {
+            .chain(all.into_iter().map(|c| {
                 // Still coming in, or waiting to.
                 let state = if self.dl.as_ref().is_some_and(|d| d.id == c.comic.id) {
                     "下载中 · "
@@ -2935,7 +2946,7 @@ impl App {
                 let how = if c.kept || !state.is_empty() { "" } else { " · 读过的" };
                 let meta = format!("{state}完整 {}/{} 话 · {}{how}", c.done, c.eps, pica_cli::human_bytes(c.bytes));
                 Comic { id: c.comic.id, title: c.comic.title, thumb: c.comic.thumb, author: meta, ..Comic::default() }
-            })
+            }))
             .collect();
         let right = format!("共 {}{free}", pica_cli::human_bytes(total));
         ListView {
@@ -3353,6 +3364,10 @@ impl App {
                     Some(View::List(l)) => l.items.get(i).map(|c| c.id.clone()),
                     _ => None,
                 };
+                if id.as_deref() == Some(SEVENZ_ROW) {
+                    // Where those books are.
+                    return self.open_shelf(&shelf::root(), "本地漫画");
+                }
                 self.open_comic(&id.ok_or("列表已经变了")?)?;
                 Ok(Flow::Redraw(true))
             }
@@ -3838,6 +3853,13 @@ impl App {
                     return Ok(Flow::Redraw(false));
                 }
                 let id = l.items.get(i).map(|c| c.id.clone()).ok_or("列表已经变了")?;
+                if id == SEVENZ_ROW {
+                    self.busy("正在删除…");
+                    let (n, freed) = crate::sevenz::clear(&crate::sevenz::root_in(&self.dir));
+                    outln!("7z pages cleared: {n} books, {}", pica_cli::human_bytes(freed));
+                    self.refresh_cached();
+                    return Ok(Flow::Redraw(true));
+                }
                 self.dl_queue.retain(|q| q.0 != id);
                 self.stopping.retain(|d| !d.status().finished);
                 let stopped = self.stopping.iter().position(|d| d.id == id).map(|k| self.stopping.remove(k));
@@ -4376,7 +4398,7 @@ impl App {
             }
             // CB7 pages extracted (src/sevenz.rs): books gone or replaced, and past the same limit.
             let max = pica_cli::CACHE_LIMITS[pica_cli::cache_limit(&dir)].2;
-            let (n, freed) = crate::sevenz::sweep(&crate::sevenz::root_dir(), max);
+            let (n, freed) = crate::sevenz::sweep(&crate::sevenz::root_in(&dir), max);
             if n > 0 {
                 outln!("7z pages cleaned: {n} books, {}", pica_cli::human_bytes(freed));
             }
@@ -6810,6 +6832,45 @@ mod tests {
         a.refresh_shelf();
         let e = a.act(Act::Open(0)).err().unwrap();
         assert!(e.starts_with("「a」打不开") && e.contains("LZMA") && e.contains("重新打包"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 已下载 lists the space CB7 pages take in a row of its own, first, and that row's 删除
+    /// (two taps, as for a comic) frees it, but for the pages of a book open now.
+    #[test]
+    fn cached_shows_cb7_pages_and_deletes_them_but_the_open_books() {
+        if Fonts::for_test().is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("kpw6-cached-7z-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // One book read before and closed (its folder as the extraction leaves it), one open.
+        let root = crate::sevenz::root_in(&dir);
+        let closed = root.join("1-0123456789abcdef");
+        std::fs::create_dir_all(&closed).unwrap();
+        std::fs::write(closed.join("0"), vec![0u8; 5000]).unwrap();
+        let book = dir.join("open.cb7");
+        std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/7z/other2.cb7"), &book).unwrap();
+        let (b, pages) = crate::sevenz::open_in(&book, &root).unwrap();
+        b.read(&pages[0]).unwrap();
+        let open = b.dir().to_path_buf();
+        let mut a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
+        a.no_covers = true;
+        a.act(Act::Cached).unwrap();
+        let row = |a: &App| match a.stack.last() {
+            Some(View::List(l)) => l.items.first().filter(|c| c.id == SEVENZ_ROW).map(|c| c.author.clone()),
+            _ => None,
+        };
+        let meta = row(&a).expect("the 7z row first");
+        assert!(meta.contains(" 本 · ") && meta.contains("正在读的留着"), "{meta}");
+        a.act(Act::Delete(0)).unwrap();
+        assert!(closed.exists(), "one tap only asks");
+        a.act(Act::Delete(0)).unwrap();
+        assert!(!closed.exists(), "deleted");
+        assert!(open.exists(), "the open book's pages stay");
+        assert!(row(&a).is_some(), "and are still counted");
+        drop((b, pages));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
