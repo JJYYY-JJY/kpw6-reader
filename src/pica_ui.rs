@@ -2856,16 +2856,16 @@ impl App {
                         // broken (else tapping it says what it is packed with).
                         (_, Some("7z" | "TAR")) if !it.path.is_dir() => {
                             let why = book::unreadable(&it.path).unwrap_or_default();
-                            let broken = why == crate::sevenz::broken_note() || why == crate::tar::broken_note();
-                            (
-                                if broken {
-                                    "打不开（没拷完整或者坏了）"
-                                } else {
-                                    "打不开（点开看原因）"
-                                }
-                                .to_string(),
-                                String::new(),
-                            )
+                            let label = if why == crate::sevenz::broken_note() || why == crate::tar::broken_note() {
+                                "打不开（没拷完整或者坏了）"
+                            } else if why == book::LOCKED_NOTE {
+                                "打不开（有密码）"
+                            } else if why.starts_with(crate::sevenz::METHOD_NOTE_START) {
+                                "打不开（压缩方式读不了）"
+                            } else {
+                                "打不开（点开看原因）"
+                            };
+                            (label.to_string(), String::new())
                         }
                         (_, Some(f)) if !it.path.is_dir() => (format!("打不开（{f} 格式）"), String::new()),
                         _ => (
@@ -6931,6 +6931,44 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A CB7 that has a password, or pictures packed in a way not read here, says so on the shelf
+    /// as a CBZ does; one that is empty or no 7z at all is broken (7z is read here), on the shelf
+    /// and tapped, not "7z 格式这里读不了".
+    #[test]
+    fn locked_odd_and_broken_cb7s_say_why_on_the_shelf() {
+        if Fonts::for_test().is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("kpw6-shelf-cb7why-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let shelf = dir.join("comics");
+        std::fs::create_dir_all(&shelf).unwrap();
+        let td = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/7z");
+        std::fs::copy(td.join("locked.cb7"), shelf.join("a.cb7")).unwrap();
+        std::fs::copy(td.join("ppmd.cb7"), shelf.join("b.cb7")).unwrap();
+        std::fs::write(shelf.join("c.cb7"), b"").unwrap();
+        std::fs::write(shelf.join("d.cb7"), b"not a 7z at all").unwrap();
+        let mut a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
+        a.no_covers = true;
+        a.open_shelf(&shelf, "本地漫画").unwrap();
+        let Some(View::List(l)) = a.stack.last() else { panic!("no shelf") };
+        let rows: Vec<String> = l.items.iter().map(|c| c.author.clone()).collect();
+        assert_eq!(
+            rows,
+            [
+                "打不开（有密码）",
+                "打不开（压缩方式读不了）",
+                "打不开（没拷完整或者坏了）",
+                "打不开（没拷完整或者坏了）"
+            ]
+        );
+        for (k, t) in ["c", "d"].iter().enumerate() {
+            let e = a.act(Act::Open(k + 2)).err().unwrap();
+            assert_eq!(e, format!("「{t}」打不开：{}。", crate::sevenz::broken_note()));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// 已下载 lists the space CB7 pages take in a row of its own, first, and that row's 删除
     /// (two taps, as for a comic) frees it, but for the pages of a book open now.
     #[test]
@@ -7024,12 +7062,12 @@ mod tests {
         assert_eq!(rows[7].1, "打不开（没拷完整或者坏了）", "{rows:?}");
         let e = a.act(Act::Open(7)).err().unwrap();
         assert!(e.contains("TAR 文件不完整") && e.contains(".cbz"), "{e}");
-        // A whole 7z packed in a way it cannot read: not called broken; tapped, it says how.
+        // A whole 7z packed in a way it cannot read: not called broken.
         std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/7z/ppmd.cb7"), shelf.join("i.cb7")).unwrap();
         a.refresh_shelf();
         let Some(View::List(l)) = a.stack.last() else { panic!("no shelf") };
         let row = l.items.iter().find(|c| c.title == "i").unwrap();
-        assert_eq!(row.author, "打不开（点开看原因）");
+        assert_eq!(row.author, "打不开（压缩方式读不了）");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
