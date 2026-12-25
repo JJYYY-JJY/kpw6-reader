@@ -399,8 +399,8 @@ pub fn open(args: &[String]) -> Result<Vec<Page>, String> {
                 .filter(|f| is_image(&f.to_string_lossy()) && f.is_file())
                 .collect();
             if files.is_empty() {
-                if let Some(f) = unread_format(p) {
-                    return Err(format!("{a}: {}", unread_note(f)));
+                if let Some(why) = empty(p) {
+                    return Err(format!("{a}: {}", why.note()));
                 }
             }
             files.sort_by(|x, y| natural_cmp(&x.to_string_lossy(), &y.to_string_lossy()));
@@ -416,8 +416,8 @@ pub fn open(args: &[String]) -> Result<Vec<Page>, String> {
             }
             if other_format(p) == Some("TAR") {
                 let all = crate::tar::list(p).map_err(|e| format!("{a}: {e}"))?;
-                if let Some(f) = unread_in(all.iter().map(|e| e.name.as_str())) {
-                    return Err(format!("{a}: {}", unread_note(f)));
+                if let Some(why) = empty_in(all.iter().map(|e| e.name.as_str())) {
+                    return Err(format!("{a}: {}", why.note()));
                 }
                 let mut entries: Vec<crate::tar::Entry> = all.into_iter().filter(|e| is_image(&e.name)).collect();
                 entries.sort_by(|x, y| natural_cmp(&x.name, &y.name));
@@ -472,7 +472,7 @@ pub fn open(args: &[String]) -> Result<Vec<Page>, String> {
 fn unreadable_why(entries: &[Entry]) -> Option<String> {
     let pictures: Vec<&Entry> = entries.iter().filter(|e| is_image(&e.name)).collect();
     if pictures.is_empty() {
-        return unread_in(entries.iter().map(|e| e.name.as_str())).map(unread_note);
+        return empty_in(entries.iter().map(|e| e.name.as_str())).map(Empty::note);
     }
     if pictures.iter().any(|e| !e.locked && matches!(e.method, 0 | 8 | 14)) {
         return None;
@@ -487,7 +487,7 @@ fn unreadable_why(entries: &[Entry]) -> Option<String> {
 /// not opening does not.
 pub fn unreadable(path: &Path) -> Option<String> {
     if path.is_dir() {
-        return unread_format(path).map(unread_note);
+        return empty(path).map(Empty::note);
     }
     let name = path.to_string_lossy();
     if !has_ext(&name, &ARCHIVE_EXT) && !has_ext(&name, &OTHER_ARCHIVE_EXT) {
@@ -498,7 +498,7 @@ pub fn unreadable(path: &Path) -> Option<String> {
     }
     if other_format(path) == Some("TAR") {
         return match crate::tar::list(path) {
-            Ok(all) => unread_in(all.iter().map(|e| e.name.as_str())).map(unread_note),
+            Ok(all) => empty_in(all.iter().map(|e| e.name.as_str())).map(Empty::note),
             Err(e) => Some(e),
         };
     }
@@ -520,31 +520,63 @@ const UNREAD_IMAGE_EXT: [(&str, &str); 7] = [
     ("tiff", "TIFF"),
 ];
 
-/// When none of `names` (a book's files) is a picture read here and one is in a format read
-/// nowhere here ([`UNREAD_IMAGE_EXT`]), that format's name; dotfiles and macOS forks aside.
-pub(crate) fn unread_in<'a>(names: impl IntoIterator<Item = &'a str>) -> Option<&'static str> {
-    let mut found = None;
+/// Why a book with no picture read here has none, as its files show.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Empty {
+    /// Its pictures are in a format read nowhere here ([`UNREAD_IMAGE_EXT`]), named so.
+    Format(&'static str),
+    /// It holds this many other books (CBZ, CB7, EPUB and the like): a set packed together.
+    Books(usize),
+}
+
+impl Empty {
+    /// What to do, in plain words, for the note shown when it is tapped.
+    pub fn note(self) -> String {
+        match self {
+            Empty::Format(f) => {
+                format!("图片是 {f} 格式，这里读不了：在电脑上把图片转成 JPEG 或 PNG，再拷过来（打包成 .cbz 也行）")
+            }
+            Empty::Books(n) => {
+                format!("里面是 {n} 本书打包在一起，这里一次读一本：在电脑上解开，把里面的书拷进 comics（一套可以放进一个文件夹）")
+            }
+        }
+    }
+
+    /// What it is, short, for its line on the shelf.
+    pub fn label(self) -> String {
+        match self {
+            Empty::Format(f) => format!("图片是 {f} 格式"),
+            Empty::Books(n) => format!("里面是 {n} 本书"),
+        }
+    }
+}
+
+/// [`Empty`] from a book's files' `names`, when none of them is a picture read here; dotfiles
+/// and macOS forks aside. Pictures in an unread format come first.
+pub(crate) fn empty_in<'a>(names: impl IntoIterator<Item = &'a str>) -> Option<Empty> {
+    let (mut format, mut books) = (None, 0);
     for n in names {
         let n = n.replace('\\', "/");
         if is_image(&n) {
             return None;
         }
         let base = n.rsplit('/').next().unwrap_or(&n);
-        if found.is_none() && !base.starts_with('.') && !n.contains("__MACOSX/") {
-            found = UNREAD_IMAGE_EXT.iter().find(|(e, _)| has_ext(base, &[e])).map(|(_, f)| *f);
+        if base.starts_with('.') || n.contains("__MACOSX/") || n.ends_with('/') {
+            continue;
+        }
+        if format.is_none() {
+            format = UNREAD_IMAGE_EXT.iter().find(|(e, _)| has_ext(base, &[e])).map(|(_, f)| *f);
+        }
+        if has_ext(base, &ARCHIVE_EXT) || has_ext(base, &OTHER_ARCHIVE_EXT) {
+            books += 1;
         }
     }
-    found
+    format.map(Empty::Format).or((books > 0).then_some(Empty::Books(books)))
 }
 
-/// What to do with a book whose pictures are all in format `f` ([`unread_in`]).
-pub(crate) fn unread_note(f: &str) -> String {
-    format!("图片是 {f} 格式，这里读不了：在电脑上把图片转成 JPEG 或 PNG，再拷过来（打包成 .cbz 也行）")
-}
-
-/// [`unread_in`] for the book at `path` (a folder, ZIP/EPUB, 7z or TAR), for the shelf to say
+/// [`empty_in`] for the book at `path` (a folder, ZIP/EPUB, 7z or TAR), for the shelf to say
 /// what a book that does not open is made of.
-pub fn unread_format(path: &Path) -> Option<&'static str> {
+pub fn empty(path: &Path) -> Option<Empty> {
     if path.is_dir() {
         let names: Vec<String> = std::fs::read_dir(path)
             .ok()?
@@ -552,15 +584,15 @@ pub fn unread_format(path: &Path) -> Option<&'static str> {
             .filter(|e| e.path().is_file())
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
-        return unread_in(names.iter().map(String::as_str));
+        return empty_in(names.iter().map(String::as_str));
     }
     if is_7z_file(path) {
-        return unread_in(crate::sevenz::names(path).ok()?.iter().map(String::as_str));
+        return empty_in(crate::sevenz::names(path).ok()?.iter().map(String::as_str));
     }
     if other_format(path) == Some("TAR") {
-        return unread_in(crate::tar::list(path).ok()?.iter().map(|e| e.name.as_str()));
+        return empty_in(crate::tar::list(path).ok()?.iter().map(|e| e.name.as_str()));
     }
-    unread_in(read_central_directory(path).ok()?.iter().map(|e| e.name.as_str()))
+    empty_in(read_central_directory(path).ok()?.iter().map(|e| e.name.as_str()))
 }
 
 /// The file at `path` is a 7z (by its first bytes, whatever its name).
@@ -2613,20 +2645,23 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(&d).unwrap();
     }
 
-    /// A book's unread picture format is said only when it has no picture read here, whatever
-    /// the case of the name or a Windows path, and never for dotfiles or macOS forks.
+    /// A book's unread picture format, or the books packed in it, is said only when it has no
+    /// picture read here, whatever the case of the name or a Windows path, and never for
+    /// dotfiles, macOS forks or folders.
     #[test]
-    fn unread_formats_are_named_only_with_no_readable_picture() {
-        assert_eq!(unread_in(["ComicInfo.xml", "a\\b\\1.HEIF", "2.heic"]), Some("HEIF"));
-        assert_eq!(unread_in(["1.jxl"]), Some("JPEG XL"));
-        assert_eq!(unread_in(["1.bmp", "2.jpeg"]), None);
-        assert_eq!(unread_in(["__MACOSX/._1.png.avif", ".x.tiff", "readme.txt"]), None);
-        assert_eq!(unread_in([]), None);
+    fn why_a_book_is_empty_is_said_only_with_no_readable_picture() {
+        assert_eq!(empty_in(["ComicInfo.xml", "a\\b\\1.HEIF", "2.heic"]), Some(Empty::Format("HEIF")));
+        assert_eq!(empty_in(["1.jxl", "v1.cbz"]), Some(Empty::Format("JPEG XL")));
+        assert_eq!(empty_in(["1.bmp", "2.jpeg"]), None);
+        assert_eq!(empty_in(["v1.cbz", "v2.zip", "x/v3.epub", "notes.txt"]), Some(Empty::Books(3)));
+        assert_eq!(empty_in(["v1.cbz", "cover.jpg"]), None);
+        assert_eq!(empty_in(["__MACOSX/._1.png.avif", ".x.tiff", "._v1.cbz", "d.cbz/", "readme.txt"]), None);
+        assert_eq!(empty_in([]), None);
         let d = tmpdir("heic");
         std::fs::write(d.join("1.avif"), b"x").unwrap();
         let e = open(&[d.to_string_lossy().into_owned()]).unwrap_err();
         assert!(e.contains("图片是 AVIF 格式"), "{e}");
-        assert_eq!(unreadable(&d).as_deref(), Some(unread_note("AVIF").as_str()));
+        assert_eq!(unreadable(&d), Some(Empty::Format("AVIF").note()));
         std::fs::remove_dir_all(&d).unwrap();
     }
 

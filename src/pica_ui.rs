@@ -2847,8 +2847,8 @@ impl App {
                         format!("文件夹 · {n} 本"),
                         shelf::first_book(&it.path).map(|p| format!("local:{}", p.display())).unwrap_or_default(),
                     ),
-                    shelf::Kind::Book(0) => match (book::unread_format(&it.path), book::other_format(&it.path)) {
-                        (Some(f), _) => (format!("打不开（图片是 {f} 格式）"), String::new()),
+                    shelf::Kind::Book(0) => match (book::empty(&it.path), book::other_format(&it.path)) {
+                        (Some(why), _) => (format!("打不开（{}）", why.label()), String::new()),
                         (_, Some(f)) if !it.path.is_dir() => (format!("打不开（{f} 格式）"), String::new()),
                         _ => ("打不开（没有图片，或者不是 ZIP）".to_string(), String::new()),
                     },
@@ -7003,6 +7003,46 @@ mod tests {
             assert!(e.contains("JPEG 或 PNG"), "{e}");
         }
         assert!(rows[4].1.contains("1 页"), "{rows:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A ZIP, TAR or 7z that holds other books rather than pictures (a set of volumes packed
+    /// for download): listed with how many books are inside, and tapped, says to unpack it on a
+    /// computer and copy the books in one by one.
+    #[test]
+    fn a_pack_of_books_says_to_unpack_it() {
+        if Fonts::for_test().is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("kpw6-shelf-pack-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let shelf = dir.join("comics");
+        std::fs::create_dir_all(&shelf).unwrap();
+        let vol = crate::book::tests::zip(&[("1.png", b"png", false)]);
+        let pack = crate::book::tests::zip(&[
+            ("Set/v1.cbz", &vol, false),
+            ("Set/v2.CBZ", &vol, false),
+            ("Set/v3.cb7", b"7z", false),
+            ("Set/readme.txt", b"hi", false),
+        ]);
+        std::fs::write(shelf.join("a.zip"), pack).unwrap();
+        std::fs::write(
+            shelf.join("b.cbt"),
+            crate::tar::tests::tar(&[(b"v1.cbz", &vol, b'0'), (b"v2.zip", &vol, b'0')]),
+        )
+        .unwrap();
+        let mut a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
+        a.no_covers = true;
+        a.open_shelf(&shelf, "本地漫画").unwrap();
+        let Some(View::List(l)) = a.stack.last() else { panic!("no shelf") };
+        let rows: Vec<(String, String)> = l.items.iter().map(|c| (c.title.clone(), c.author.clone())).collect();
+        assert_eq!(rows.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), ["a", "b"], "{rows:?}");
+        for (k, n) in [(0, 3), (1, 2)] {
+            assert_eq!(rows[k].1, format!("打不开（里面是 {n} 本书）"), "{rows:?}");
+            let e = a.act(Act::Open(k)).err().unwrap();
+            assert!(e.starts_with(&format!("「{}」打不开：里面是 {n} 本书", rows[k].0)), "{e}");
+            assert!(e.contains("解开") && e.contains("comics"), "{e}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

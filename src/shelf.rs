@@ -130,7 +130,7 @@ fn dir_kind(p: &Path, depth: usize) -> Option<Kind> {
         Some(Kind::Book(images))
     } else if inner > 0 {
         Some(Kind::Folder(inner))
-    } else if book::unread_format(p).is_some() {
+    } else if book::empty(p).is_some() {
         // Pictures only in a format read nowhere here (HEIC and the like): a book that says so.
         Some(Kind::Book(0))
     } else {
