@@ -25,7 +25,8 @@ const MAX_CENTRAL_DIRECTORY: u64 = 16 << 20;
 const EPUB_TEXT_BUDGET: u64 = 32 << 20;
 
 /// Image types the decoder understands (by extension; the decoder checks the magic bytes).
-const IMAGE_EXT: [&str; 5] = ["jpg", "jpeg", "webp", "png", "gif"];
+/// .jfif is how Windows browsers often save a JPEG, .jpe an old JPEG name.
+const IMAGE_EXT: [&str; 7] = ["jpg", "jpeg", "jfif", "jpe", "webp", "png", "gif"];
 
 #[derive(Clone, Debug)]
 pub struct Entry {
@@ -2526,6 +2527,30 @@ pub(crate) mod tests {
         assert!(open(&[empty.to_string_lossy().into_owned()]).unwrap_err().contains("no JPEG"));
         std::fs::write(d.join("x.cbz"), b"not a zip at all, definitely not").unwrap();
         assert!(open(&[d.join("x.cbz").to_string_lossy().into_owned()]).unwrap_err().contains("not a ZIP"));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// JPEGs saved as .jfif (Windows browsers do) or .jpe are pages, in a folder, a ZIP and a
+    /// TAR alike, in natural order with the others.
+    #[test]
+    fn jfif_and_jpe_pictures_are_pages() {
+        let d = tmpdir("jfif");
+        let names = ["p1.jfif", "p2.JPE", "p3.jpg", "p10.Jfif"];
+        let folder = d.join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        for n in names {
+            std::fs::write(folder.join(n), n).unwrap();
+        }
+        let z = zip(&names.map(|n| (n, n.as_bytes(), false)));
+        std::fs::write(d.join("b.cbz"), z).unwrap();
+        let t = crate::tar::tests::tar(&names.map(|n| (n.as_bytes(), n.as_bytes(), b'0')));
+        std::fs::write(d.join("c.cbt"), t).unwrap();
+        for book in [folder, d.join("b.cbz"), d.join("c.cbt")] {
+            let pages = open(&[book.to_string_lossy().into_owned()]).unwrap();
+            let got: Vec<Vec<u8>> = pages.iter().map(|p| p.read().unwrap()).collect();
+            assert_eq!(got, names.map(|n| n.as_bytes().to_vec()), "{}", book.display());
+        }
+        assert!(is_image("a/b.jfif") && is_image("x.jpe") && !is_image("x.jfi"));
         std::fs::remove_dir_all(&d).unwrap();
     }
 }
