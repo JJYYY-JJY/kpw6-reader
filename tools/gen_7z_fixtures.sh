@@ -9,7 +9,7 @@ cd "$(dirname "$0")/.."
 out=testdata/7z
 src=$(mktemp -d)
 trap 'rm -rf "$src"' EXIT
-mkdir -p "$out" "$src/book" "$src/bomb" "$src/other1" "$src/other2"
+mkdir -p "$out" "$src/book" "$src/bomb" "$src/other1" "$src/other2" "$src/infolast"
 cp testdata/jpeg/gray.jpg "$src/book/p1.jpg"
 cp testdata/jpeg/rgb.jpg "$src/book/p2.jpg"
 cp testdata/jpeg/huff.jpg "$src/book/p10.jpg"
@@ -31,6 +31,11 @@ z other1.cb7 other1
 cp testdata/jpeg/rgb420.jpg "$src/other2/a.jpg"
 cp testdata/jpeg/rgb444.jpg "$src/other2/b.jpg"
 z other2.cb7 other2
+# ComicInfo.xml after the pages (names in digits sort first), saying left to right.
+cp testdata/jpeg/optgray.jpg "$src/infolast/001.jpg"
+cp testdata/jpeg/p12.jpg "$src/infolast/002.jpg"
+printf '<?xml version="1.0"?>\n<ComicInfo><Manga>No</Manga></ComicInfo>\n' >"$src/infolast/ComicInfo.xml"
+z infolast.cb7 infolast
 # A decompression bomb: 300 MiB of zeros (a few tens of KB packed) before the pages, in their block.
 cp testdata/jpeg/gray.jpg "$src/bomb/p1.jpg"
 cp testdata/jpeg/rgb.jpg "$src/bomb/p2.jpg"
