@@ -2850,6 +2850,7 @@ impl App {
                     ),
                     shelf::Kind::Book(0) => match (book::empty(&it.path), book::other_format(&it.path)) {
                         (Some(why), _) => (format!("打不开（{}）", why.label()), String::new()),
+                        _ if book::is_copy_protected(&it.path) => ("打不开（有版权保护）".to_string(), String::new()),
                         (_, Some(f)) if !it.path.is_dir() => (format!("打不开（{f} 格式）"), String::new()),
                         _ => ("打不开（没有图片，或者不是 ZIP）".to_string(), String::new()),
                     },
@@ -7045,6 +7046,29 @@ mod tests {
             assert!(e.starts_with(&format!("「{}」打不开：里面是 {n} 本书", rows[k].0)), "{e}");
             assert!(e.contains("解开") && e.contains("comics"), "{e}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An EPUB with copy protection (its pages encrypted): listed as such, and tapped, said so.
+    #[test]
+    fn a_copy_protected_epub_on_the_shelf_says_so() {
+        if Fonts::for_test().is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("kpw6-shelf-drm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let shelf = dir.join("comics");
+        std::fs::create_dir_all(&shelf).unwrap();
+        let enc = br#"<encryption><EncryptedData><EncryptionMethod Algorithm="http://www.w3.org/2001/04/xmlenc#aes128-cbc"/></EncryptedData></encryption>"#;
+        let z = crate::book::tests::zip(&[("META-INF/encryption.xml", enc, false), ("1.jpg", b"x", false)]);
+        std::fs::write(shelf.join("a.epub"), z).unwrap();
+        let mut a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
+        a.no_covers = true;
+        a.open_shelf(&shelf, "本地漫画").unwrap();
+        let Some(View::List(l)) = a.stack.last() else { panic!("no shelf") };
+        assert_eq!(l.items[0].author, "打不开（有版权保护）");
+        let e = a.act(Act::Open(0)).err().unwrap();
+        assert_eq!(e, format!("「a」打不开：{}。", crate::book::DRM_NOTE));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

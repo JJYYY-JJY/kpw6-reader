@@ -440,6 +440,9 @@ pub fn open(args: &[String]) -> Result<Vec<Page>, String> {
             if let Some(why) = unreadable_why(&all) {
                 return Err(format!("{a}: {why}"));
             }
+            if copy_protected(p, &all) {
+                return Err(format!("{a}: {DRM_NOTE}"));
+            }
             let all: Vec<Entry> = all.into_iter().filter(|e| !e.locked).collect();
             let spine = if has_ext(a, &["epub"]) { epub_order(p, &all) } else { None };
             let entries = match spine {
@@ -503,6 +506,7 @@ pub fn unreadable(path: &Path) -> Option<String> {
         };
     }
     match read_central_directory(path) {
+        Ok(all) if copy_protected(path, &all) => Some(DRM_NOTE.into()),
         Ok(all) => unreadable_why(&all),
         Err(_) => other_format(path).map(format_note),
     }
@@ -605,6 +609,30 @@ fn is_7z_file(path: &Path) -> bool {
 /// A PDF: the Kindle's own reader opens it from documents/ (comics/ is not looked in there).
 const PDF_NOTE: &str =
     "PDF 格式这里读不了：拷到 Kindle 的 documents 文件夹，用 Kindle 自带的阅读器看；或者在电脑上把每页存成图片，打包成 ZIP，扩展名改成 .cbz";
+
+/// Whether the ZIP at `path` (its `entries`) is an EPUB whose content is encrypted for copy
+/// protection: its META-INF/encryption.xml names an algorithm other than the two ways fonts
+/// are obfuscated (IDPF's and Adobe's), which EPUBs anyone may read use too. Its pages could
+/// only show as broken.
+fn copy_protected(path: &Path, entries: &[Entry]) -> bool {
+    const FONTS: [&str; 2] = ["http://www.idpf.org/2008/embedding", "http://ns.adobe.com/pdf/enc#RC"];
+    let Some(e) = entries.iter().find(|e| e.name == "META-INF/encryption.xml") else { return false };
+    if e.usize > 4 << 20 {
+        return true;
+    }
+    let Some(xml) = File::open(path).ok().and_then(|f| read_entry_from(&f, e).ok()) else { return false };
+    let xml = xml_text(&xml);
+    tags(&xml, "EncryptionMethod").into_iter().filter_map(|t| attr(t, "Algorithm")).any(|a| !FONTS.contains(&a.trim()))
+}
+
+/// [`copy_protected`] for the book file at `path`, for the shelf's line.
+pub fn is_copy_protected(path: &Path) -> bool {
+    has_ext(&path.to_string_lossy(), &ARCHIVE_EXT)
+        && read_central_directory(path).is_ok_and(|all| copy_protected(path, &all))
+}
+
+/// An EPUB whose pages are encrypted for copy protection ([`copy_protected`]).
+pub(crate) const DRM_NOTE: &str = "这本 EPUB 有版权保护（DRM），这里读不了";
 
 pub(crate) const LOCKED_NOTE: &str = "图片加了密码，这里读不了：在电脑上解压后重新打包，不要设密码";
 
@@ -2336,6 +2364,44 @@ pub(crate) mod tests {
         assert_eq!(join_href("OEBPS/Text", "../Images/a%20b.jpg#f"), "OEBPS/Images/a b.jpg");
         assert_eq!(join_href("", "/x/./y.png"), "x/y.png");
         assert_eq!(attr(r#" id="a" xlink:href='q&amp;r' href="h""#, "href").as_deref(), Some("h"));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// An EPUB whose pages are encrypted (copy protection: META-INF/encryption.xml naming
+    /// another algorithm than font obfuscation) says so, opened and on the shelf, instead of
+    /// showing every page as broken; one with only its fonts obfuscated (IDPF or Adobe's way,
+    /// common in EPUBs anyone can read) opens.
+    #[test]
+    fn an_epub_with_copy_protection_says_so() {
+        let d = tmpdir("drm");
+        let container = br#"<container><rootfiles><rootfile full-path="c.opf"/></rootfiles></container>"#;
+        let opf = br#"<package><manifest><item id="p" href="p.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="p"/></spine></package>"#;
+        let book = |enc: &[u8]| {
+            zip(&[
+                ("META-INF/container.xml", container, false),
+                ("META-INF/encryption.xml", enc, false),
+                ("c.opf", opf, false),
+                ("p.xhtml", br#"<html><img src="1.jpg"/></html>"#, false),
+                ("1.jpg", b"\x8f\x1a encrypted bytes", false),
+            ])
+        };
+        let aes = br#"<encryption xmlns="urn:oasis:names:tc:opendocument:xmlns:container" xmlns:enc="http://www.w3.org/2001/04/xmlenc#">
+            <enc:EncryptedData><enc:EncryptionMethod Algorithm="http://www.w3.org/2001/04/xmlenc#aes128-cbc"/>
+            <enc:CipherData><enc:CipherReference URI="1.jpg"/></enc:CipherData></enc:EncryptedData></encryption>"#;
+        let fonts = br#"<encryption><EncryptedData><EncryptionMethod Algorithm="http://www.idpf.org/2008/embedding"/>
+            <CipherData><CipherReference URI="f.otf"/></CipherData></EncryptedData>
+            <EncryptedData><EncryptionMethod Algorithm="http://ns.adobe.com/pdf/enc#RC"/>
+            <CipherData><CipherReference URI="g.ttf"/></CipherData></EncryptedData></encryption>"#;
+        let p = d.join("locked.epub");
+        std::fs::write(&p, book(aes)).unwrap();
+        let arg = [p.to_string_lossy().into_owned()];
+        let e = open(&arg).expect_err("does not open");
+        assert!(e.ends_with(DRM_NOTE), "{e}");
+        assert_eq!(unreadable(&p).as_deref(), Some(DRM_NOTE));
+        let q = d.join("fonts.epub");
+        std::fs::write(&q, book(fonts)).unwrap();
+        assert_eq!(open(&[q.to_string_lossy().into_owned()]).unwrap().len(), 1);
+        assert_eq!(unreadable(&q), None);
         std::fs::remove_dir_all(&d).unwrap();
     }
 
