@@ -65,6 +65,10 @@ pub fn identity(pages: &[Page]) -> String {
                 eat(&e.crc.to_le_bytes());
                 eat(&e.size.to_le_bytes());
             }
+            Page::Tar(_, e) => {
+                eat(e.name.as_bytes());
+                eat(&e.size.to_le_bytes());
+            }
             Page::Remote(_) => return String::new(),
         }
         eat(b"\0");
@@ -79,6 +83,8 @@ pub enum Page {
     Zip(Arc<PathBuf>, Arc<Entry>),
     /// A page of a 7z book (src/sevenz.rs).
     SevenZ(Arc<crate::sevenz::Book>, Arc<crate::sevenz::Entry>),
+    /// A page of a TAR book (src/tar.rs).
+    Tar(Arc<PathBuf>, Arc<crate::tar::Entry>),
     Remote(Arc<Remote>),
 }
 
@@ -347,6 +353,7 @@ impl Page {
             Page::File(p) => p.to_string_lossy().into_owned(),
             Page::Zip(z, e) => format!("{}:{}", z.to_string_lossy(), e.name),
             Page::SevenZ(b, e) => format!("{}:{}", b.path().to_string_lossy(), e.name),
+            Page::Tar(z, e) => format!("{}:{}", z.to_string_lossy(), e.name),
             Page::Remote(r) => r.name.clone(),
         }
     }
@@ -360,6 +367,7 @@ impl Page {
                 let z = b.path();
                 format!("{}:{}", z.file_name().unwrap_or(z.as_os_str()).to_string_lossy(), e.name)
             }
+            Page::Tar(z, e) => format!("{}:{}", z.file_name().unwrap_or(z.as_os_str()).to_string_lossy(), e.name),
             Page::Remote(r) => r.name.clone(),
         }
     }
@@ -370,6 +378,7 @@ impl Page {
             Page::File(p) => read_file(p),
             Page::Zip(z, e) => read_entry(z, e).map_err(|m| format!("{}: {m}", self.name())),
             Page::SevenZ(b, e) => b.read(e).map_err(|m| format!("{}: {m}", self.name())),
+            Page::Tar(z, e) => crate::tar::read(z, e).map_err(|m| format!("{}: {m}", self.name())),
             Page::Remote(r) => r.read(),
         }
     }
@@ -394,6 +403,17 @@ pub fn open(args: &[String]) -> Result<Vec<Page>, String> {
             if is_7z_file(p) {
                 let (book, entries) = crate::sevenz::open(p).map_err(|e| format!("{a}: {e}"))?;
                 pages.extend(entries.into_iter().map(|e| Page::SevenZ(book.clone(), Arc::new(e))));
+                if pages.len() == n0 {
+                    return Err(format!("{a}: no JPEG, WebP, PNG or GIF pages"));
+                }
+                continue;
+            }
+            if other_format(p) == Some("TAR") {
+                let all = crate::tar::list(p).map_err(|e| format!("{a}: {e}"))?;
+                let mut entries: Vec<crate::tar::Entry> = all.into_iter().filter(|e| is_image(&e.name)).collect();
+                entries.sort_by(|x, y| natural_cmp(&x.name, &y.name));
+                let z = Arc::new(p.to_path_buf());
+                pages.extend(entries.into_iter().map(|e| Page::Tar(z.clone(), Arc::new(e))));
                 if pages.len() == n0 {
                     return Err(format!("{a}: no JPEG, WebP, PNG or GIF pages"));
                 }
@@ -460,6 +480,9 @@ pub fn unreadable(path: &Path) -> Option<String> {
     }
     if is_7z_file(path) {
         return crate::sevenz::open(path).err();
+    }
+    if other_format(path) == Some("TAR") {
+        return crate::tar::list(path).err();
     }
     match read_central_directory(path) {
         Ok(all) => unreadable_why(&all),
@@ -531,16 +554,16 @@ pub fn give_way(stop: &std::sync::atomic::AtomicBool) {
 pub const ARCHIVE_EXT: [&str; 3] = ["cbz", "zip", "epub"];
 
 /// Archives named as RAR, 7-Zip or TAR (CBR, CB7, CBT). Listed on the shelf all the same: one
-/// that is a ZIP inside (often the case) opens as one, and so does a 7z (src/sevenz.rs); the
-/// others say why they do not.
+/// that is a ZIP inside (often the case) opens as one, and so do a 7z (src/sevenz.rs) and a TAR
+/// (src/tar.rs); a RAR says why it does not.
 pub const OTHER_ARCHIVE_EXT: [&str; 6] = ["cbr", "rar", "cb7", "7z", "cbt", "tar"];
 
 /// The format of an archive read nowhere here (RAR, 7z or TAR), by its first bytes; for one too
 /// short to tell, by its name. None for a ZIP, whatever its name.
 pub fn other_format(path: &Path) -> Option<&'static str> {
     use std::io::Read;
-    let mut head = [0u8; 262];
-    let n = std::fs::File::open(path).and_then(|f| f.take(262).read(&mut head)).unwrap_or(0);
+    let mut head = [0u8; 512];
+    let n = std::fs::File::open(path).and_then(|f| f.take(512).read(&mut head)).unwrap_or(0);
     let h = &head[..n];
     if h.starts_with(b"PK") {
         None
@@ -548,7 +571,7 @@ pub fn other_format(path: &Path) -> Option<&'static str> {
         Some("RAR")
     } else if h.starts_with(b"7z\xbc\xaf\x27\x1c") {
         Some("7z")
-    } else if h.len() == 262 && &h[257..262] == b"ustar" {
+    } else if crate::tar::is_tar(h) {
         Some("TAR")
     } else {
         let name = path.to_string_lossy();
@@ -576,6 +599,12 @@ pub fn direction(path: &Path) -> Option<bool> {
     let a = path.to_string_lossy();
     if is_7z_file(path) {
         return manga_direction(&crate::sevenz::comic_info(path)?);
+    }
+    if other_format(path) == Some("TAR") {
+        let e = crate::tar::list(path).ok()?.into_iter().find(|e| {
+            e.size <= 4 << 20 && e.name.rsplit('/').next().is_some_and(|b| b.eq_ignore_ascii_case("ComicInfo.xml"))
+        })?;
+        return manga_direction(&String::from_utf8_lossy(&crate::tar::read(path, &e).ok()?));
     }
     if !has_ext(&a, &ARCHIVE_EXT) {
         return None;
@@ -1203,7 +1232,7 @@ fn unicode_path(mut extra: &[u8], raw: &[u8]) -> Option<String> {
 
 /// GBK (code page 936) to text. A byte that starts no GBK character is kept as its own
 /// private-use character (U+F700 + byte), so different names stay different.
-fn gbk_decode(b: &[u8]) -> String {
+pub(crate) fn gbk_decode(b: &[u8]) -> String {
     static TABLE: &[u8] = include_bytes!("../assets/gbk.bin");
     let keep = |x: u8| char::from_u32(0xF700 + x as u32).unwrap_or('\u{FFFD}');
     let mut out = String::with_capacity(b.len() * 3 / 2);
@@ -2179,6 +2208,15 @@ pub(crate) mod tests {
             std::fs::copy(sz.join(from), &p).unwrap();
             assert_eq!(direction(&p), want, "{name}");
         }
+        // TAR books: ComicInfo.xml in a folder, saying right to left; none.
+        let t = crate::tar::tests::tar(&[
+            (b"1.jpg", b"x", b'0'),
+            (b"meta/ComicInfo.xml", b"<ComicInfo><Manga>YesAndRightToLeft</Manga></ComicInfo>", b'0'),
+        ]);
+        std::fs::write(d.join("d.cbt"), t).unwrap();
+        assert_eq!(direction(&d.join("d.cbt")), Some(false));
+        std::fs::write(d.join("e.tar"), crate::tar::tests::tar(&[(b"1.jpg", b"x", b'0')])).unwrap();
+        assert_eq!(direction(&d.join("e.tar")), None);
         std::fs::remove_dir_all(&d).unwrap();
     }
 

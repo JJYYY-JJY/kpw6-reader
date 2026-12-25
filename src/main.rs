@@ -102,6 +102,7 @@ mod progress;
 mod settings;
 mod sevenz;
 mod shelf;
+mod tar;
 mod ui;
 
 use std::path::Path;
