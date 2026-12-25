@@ -106,6 +106,22 @@ struct State {
     decodes: usize,
 }
 
+/// The folders of the books open now (one entry per open book): never trimmed or cleared.
+static IN_USE: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+fn in_use(dir: &Path) -> bool {
+    IN_USE.lock().unwrap_or_else(|p| p.into_inner()).iter().any(|d| d == dir)
+}
+
+impl Drop for Book {
+    fn drop(&mut self) {
+        let mut open = IN_USE.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(k) = open.iter().position(|d| *d == self.dir) {
+            open.swap_remove(k);
+        }
+    }
+}
+
 /// Only one block in the whole app is decoded at a time (each holds a dictionary of up to
 /// `MAX_DICT`).
 static DECODING: Mutex<()> = Mutex::new(());
@@ -115,7 +131,12 @@ fn root() -> PathBuf {
     #[cfg(test)]
     return std::env::temp_dir().join(format!("kpw6-7z-{}", std::process::id()));
     #[cfg(not(test))]
-    crate::pica_cli::data_dir().join("7z")
+    root_in(&crate::pica_cli::data_dir())
+}
+
+/// The folder extracted books go in, for the data directory `data`.
+pub fn root_in(data: &Path) -> PathBuf {
+    data.join("7z")
 }
 
 const REPACK: &str = "在电脑上解压后打包成 ZIP，扩展名改成 .cbz";
@@ -199,7 +220,7 @@ pub fn open(path: &Path) -> Result<(Arc<Book>, Vec<Entry>), String> {
     open_in(path, &root())
 }
 
-fn open_in(path: &Path, root: &Path) -> Result<(Arc<Book>, Vec<Entry>), String> {
+pub(crate) fn open_in(path: &Path, root: &Path) -> Result<(Arc<Book>, Vec<Entry>), String> {
     let mut f = File::open(path).map_err(|e| e.to_string())?;
     let archive = Archive::read_with_memory_limit(&mut f, &Password::empty(), HEADER_LIMIT_KB).map_err(|e| note(&e))?;
     if archive.files.len() > MAX_ENTRIES {
@@ -240,6 +261,7 @@ fn open_in(path: &Path, root: &Path) -> Result<(Arc<Book>, Vec<Entry>), String> 
             && archive.stream_map.file_block_index[i].is_some()
             && f.name.rsplit(['/', '\\']).next().is_some_and(|b| b.eq_ignore_ascii_case("ComicInfo.xml"))
     });
+    IN_USE.lock().unwrap_or_else(|p| p.into_inner()).push(dir.clone());
     let book = Arc::new(Book {
         path: path.to_path_buf(),
         dir,
@@ -266,6 +288,12 @@ fn id(pages: &[Entry]) -> String {
 impl Book {
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Where its pages are extracted.
+    #[cfg(test)]
+    pub fn dir(&self) -> &Path {
+        &self.dir
     }
 
     fn page_path(&self, e: &Entry) -> PathBuf {
@@ -564,9 +592,30 @@ pub fn sweep(root: &Path, max: u64) -> (usize, u64) {
     (n + m, freed + f)
 }
 
-/// The folder extracted books go in.
-pub fn root_dir() -> PathBuf {
-    root()
+/// Extracted books under `root`, and the space they take.
+pub fn usage(root: &Path) -> (usize, u64) {
+    let Ok(rd) = std::fs::read_dir(root) else { return (0, 0) };
+    rd.flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .fold((0, 0), |(n, b), e| (n + 1, b + crate::pica_cli::dir_bytes(&e.path())))
+}
+
+/// Delete every extracted book under `root` but those open now (已下载's 删除). Their books
+/// decode again when read. Folders deleted and bytes freed.
+pub fn clear(root: &Path) -> (usize, u64) {
+    let Ok(rd) = std::fs::read_dir(root) else { return (0, 0) };
+    let (mut n, mut freed) = (0, 0);
+    for e in rd.flatten() {
+        let dir = e.path();
+        if !e.file_type().is_ok_and(|t| t.is_dir()) || in_use(&dir) {
+            continue;
+        }
+        let size = crate::pica_cli::dir_bytes(&dir);
+        if std::fs::remove_dir_all(&dir).is_ok() {
+            (n, freed) = (n + 1, freed + size);
+        }
+    }
+    (n, freed)
 }
 
 /// Keep the extracted books under `root` other than `ours` within `max` (0: no limit) once
@@ -579,7 +628,7 @@ fn trim(root: &Path, ours: Option<&Path>, needed: u64, max: u64) -> (usize, u64)
     let Ok(rd) = std::fs::read_dir(root) else { return (0, 0) };
     let mut books: Vec<(std::time::SystemTime, u64, PathBuf)> = rd
         .flatten()
-        .filter(|e| Some(e.path().as_path()) != ours && e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter(|e| Some(e.path().as_path()) != ours && !in_use(&e.path()) && e.file_type().is_ok_and(|t| t.is_dir()))
         .filter_map(|e| {
             let at = e.metadata().ok()?.modified().ok()?;
             Some((crate::pica_cli::used_at(at), crate::pica_cli::dir_bytes(&e.path()), e.path()))
@@ -835,6 +884,31 @@ mod tests {
         let info = comic_info_in(&fixture("infolast.cb7"), &root, 0).expect("written beside the pages");
         assert_eq!(crate::book::manga_direction(&info), Some(true));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn clearing_keeps_the_books_open_now() {
+        let root = scratch("clear");
+        let shelf = scratch("clear-shelf");
+        let closed = extracted(&root, "other1.cb7", &shelf.join("closed.cb7"));
+        std::fs::copy(fixture("book.cb7"), shelf.join("open.cb7")).unwrap();
+        let (book, pages) = open_in(&shelf.join("open.cb7"), &root).unwrap();
+        book.read(&pages[0]).unwrap();
+        book.decodes();
+        let (n, bytes) = usage(&root);
+        assert_eq!(n, 2);
+        assert!(bytes > 0);
+        assert_eq!(clear(&root).0, 1);
+        assert!(!closed.exists() && book.dir.exists(), "the open book's pages stay");
+        // Trimming skips it too.
+        assert_eq!(trim(&root, None, u64::MAX / 2, 1), (0, 0));
+        let dir = book.dir.clone();
+        drop((book, pages));
+        assert_eq!(clear(&root).0, 1, "closed now");
+        assert!(!dir.exists());
+        assert_eq!(usage(&root), (0, 0));
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&shelf);
     }
 
     #[test]
