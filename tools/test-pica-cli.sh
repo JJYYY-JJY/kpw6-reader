@@ -12,7 +12,9 @@ GEN=$ROOT/testdata/generated
 [ -x "$BIN" ] || { echo "no $BIN: cargo build first" >&2; exit 2; }
 [ -f "$GEN/page_tall.jpg" ] || { echo "no $GEN: run python3 tools/gen_testpages.py first" >&2; exit 2; }
 T=$(mktemp -d)
-PORT=$((20000 + $$ % 20000))
+# The server's port: any free one the first time (it says which), the same one after a restart,
+# since the pages it served name it.
+PORT=0
 FAILS=0
 SERVER=
 trap 'kill "$SERVER" 2>/dev/null; rm -rf "$T"' EXIT
@@ -20,11 +22,18 @@ start_server() {   # $1 = image bytes per second
     python3 -I "$ROOT/tools/fake_pica.py" --port "$PORT" --rate "$1" >"$T/server.log" 2>&1 &
     SERVER=$!
     i=0; until grep -q "fake PicACG on" "$T/server.log"; do
-        i=$((i + 1)); [ $i -gt 100 ] && { echo "fake server did not start:"; cat "$T/server.log"; exit 1; }; sleep 0.1
+        i=$((i + 1))
+        if [ $i -gt 100 ] || ! kill -0 "$SERVER" 2>/dev/null; then
+            echo "fake server did not start:"; cat "$T/server.log"; exit 1
+        fi
+        sleep 0.1
     done
+    PORT=$(sed -n 's|^fake PicACG on http://127\.0\.0\.1:\([0-9]*\)/$|\1|p' "$T/server.log")
+    [ -n "$PORT" ] || { echo "fake server said no port:"; cat "$T/server.log"; exit 1; }
+    export KPW6_PICA_API="http://127.0.0.1:$PORT/"
 }
 start_server 100000000
-export KPW6_PICA_DIR="$T/data" KPW6_PICA_API="http://127.0.0.1:$PORT/"
+export KPW6_PICA_DIR="$T/data"
 mkdir "$T/data"
 
 fail() { echo "FAIL [$*]"; sed 's/^/    /' "$T/out"; FAILS=$((FAILS + 1)); }
