@@ -508,7 +508,7 @@ pub fn unreadable(path: &Path) -> Option<String> {
     match read_central_directory(path) {
         Ok(all) if copy_protected(path, &all) => Some(DRM_NOTE.into()),
         Ok(all) => unreadable_why(&all),
-        Err(_) => other_format(path).map(format_note),
+        Err(_) => other_format(path).map(format_note).or_else(|| is_cut_short(path).then(|| CUT_NOTE.into())),
     }
 }
 
@@ -638,6 +638,18 @@ pub(crate) const DRM_NOTE: &str = "这本 EPUB 有版权保护（DRM），这里
 /// opens it from documents/.
 const KINDLE_NOTE: &str =
     "Kindle 格式（MOBI、AZW3、KFX）这里读不了：拷到 Kindle 的 documents 文件夹，用 Kindle 自带的阅读器看";
+
+/// Whether the file at `path` is a ZIP cut short (a copy stopped part way): it starts as a
+/// ZIP does, with a file's header, but its directory at the end cannot be read.
+pub fn is_cut_short(path: &Path) -> bool {
+    use std::io::Read;
+    let mut head = [0u8; 4];
+    let zip_start = File::open(path).and_then(|mut f| f.read_exact(&mut head)).is_ok() && head == *b"PK\x03\x04";
+    zip_start && read_central_directory(path).is_err()
+}
+
+/// A ZIP cut short, as when a copy stops part way ([`is_cut_short`]).
+pub(crate) const CUT_NOTE: &str = "文件不完整，可能没拷完：在电脑上重新拷一次";
 
 pub(crate) const LOCKED_NOTE: &str = "图片加了密码，这里读不了：在电脑上解压后重新打包，不要设密码";
 

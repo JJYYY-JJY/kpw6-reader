@@ -2851,6 +2851,7 @@ impl App {
                     shelf::Kind::Book(0) => match (book::empty(&it.path), book::other_format(&it.path)) {
                         (Some(why), _) => (format!("打不开（{}）", why.label()), String::new()),
                         _ if book::is_copy_protected(&it.path) => ("打不开（有版权保护）".to_string(), String::new()),
+                        _ if book::is_cut_short(&it.path) => ("打不开（没拷完整）".to_string(), String::new()),
                         (_, Some(f)) if !it.path.is_dir() => (format!("打不开（{f} 格式）"), String::new()),
                         _ => ("打不开（没有图片，或者不是 ZIP）".to_string(), String::new()),
                     },
@@ -6838,6 +6839,33 @@ mod tests {
         a.refresh_shelf();
         let e = a.act(Act::Open(0)).err().unwrap();
         assert!(e.starts_with("「a」打不开") && e.contains("bzip2") && e.contains("重新打包"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A CBZ cut short while it was copied (a ZIP from its start, its directory at the end
+    /// missing): listed as not copied whole, and tapped, said so, with what to do; a file that is
+    /// no ZIP at all keeps the plain line.
+    #[test]
+    fn a_half_copied_cbz_says_it_was_not_copied_whole() {
+        if Fonts::for_test().is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("kpw6-shelf-cut-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let shelf = dir.join("comics");
+        std::fs::create_dir_all(&shelf).unwrap();
+        let mut z = crate::book::tests::zip(&[("1.png", &[7u8; 400], false), ("2.png", &[8u8; 400], false)]);
+        z.truncate(z.len() / 2);
+        std::fs::write(shelf.join("a.cbz"), &z).unwrap();
+        std::fs::write(shelf.join("b.cbz"), b"not a zip at all").unwrap();
+        let mut a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
+        a.no_covers = true;
+        a.open_shelf(&shelf, "本地漫画").unwrap();
+        let Some(View::List(l)) = a.stack.last() else { panic!("no shelf") };
+        let rows: Vec<String> = l.items.iter().map(|c| c.author.clone()).collect();
+        assert_eq!(rows, ["打不开（没拷完整）", "打不开（没有图片，或者不是 ZIP）"]);
+        let e = a.act(Act::Open(0)).err().unwrap();
+        assert_eq!(e, format!("「a」打不开：{}。", crate::book::CUT_NOTE));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
