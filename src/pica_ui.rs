@@ -2868,7 +2868,15 @@ impl App {
                             )
                         }
                         (_, Some(f)) if !it.path.is_dir() => (format!("打不开（{f} 格式）"), String::new()),
-                        _ => ("打不开（没有图片，或者不是 ZIP）".to_string(), String::new()),
+                        _ => (
+                            match book::unreadable(&it.path) {
+                                Some(why) if why == book::LOCKED_NOTE => "打不开（有密码）",
+                                Some(why) if why.starts_with(book::METHOD_NOTE_START) => "打不开（压缩方式读不了）",
+                                _ => "打不开（没有图片，或者不是 ZIP）",
+                            }
+                            .to_string(),
+                            String::new(),
+                        ),
                     },
                     shelf::Kind::Book(n) => {
                         let what = if it.path.is_dir() {
@@ -6881,6 +6889,45 @@ mod tests {
         assert_eq!(rows, ["打不开（没拷完整）", "打不开（没有图片，或者不是 ZIP）"]);
         let e = a.act(Act::Open(0)).err().unwrap();
         assert_eq!(e, format!("「a」打不开：{}。", crate::book::CUT_NOTE));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A CBZ whose pictures carry a password, or are packed in a way not read here, says so on
+    /// the shelf; tapped, it says what to do.
+    #[test]
+    fn a_locked_or_oddly_packed_cbz_says_why_on_the_shelf() {
+        if Fonts::for_test().is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("kpw6-shelf-locked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let shelf = dir.join("comics");
+        std::fs::create_dir_all(&shelf).unwrap();
+        let locked = crate::book::tests::zip_raw(&[
+            (b"1.png", &[7u8; 400], false, 1, &[]),
+            (b"2.png", &[8u8; 400], false, 1, &[]),
+        ]);
+        std::fs::write(shelf.join("a.cbz"), &locked).unwrap();
+        // Stored pictures marked as BZip2 (12), in the local headers and the central directory.
+        let mut bz = crate::book::tests::zip(&[("1.png", &[7u8; 400], false), ("2.png", &[8u8; 400], false)]);
+        for i in 0..bz.len() - 4 {
+            match &bz[i..i + 4] {
+                b"PK\x03\x04" => bz[i + 8] = 12,
+                b"PK\x01\x02" => bz[i + 10] = 12,
+                _ => {}
+            }
+        }
+        std::fs::write(shelf.join("b.cbz"), &bz).unwrap();
+        let mut a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
+        a.no_covers = true;
+        a.open_shelf(&shelf, "本地漫画").unwrap();
+        let Some(View::List(l)) = a.stack.last() else { panic!("no shelf") };
+        let rows: Vec<String> = l.items.iter().map(|c| c.author.clone()).collect();
+        assert_eq!(rows, ["打不开（有密码）", "打不开（压缩方式读不了）"]);
+        let e = a.act(Act::Open(0)).err().unwrap();
+        assert_eq!(e, format!("「a」打不开：{}。", crate::book::LOCKED_NOTE));
+        let e = a.act(Act::Open(1)).err().unwrap();
+        assert!(e.starts_with("「b」打不开：图片用 ") && e.contains("压缩"), "{e}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
