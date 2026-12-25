@@ -634,6 +634,11 @@ pub fn is_copy_protected(path: &Path) -> bool {
 /// An EPUB whose pages are encrypted for copy protection ([`copy_protected`]).
 pub(crate) const DRM_NOTE: &str = "这本 EPUB 有版权保护（DRM），这里读不了";
 
+/// A book in Kindle's own formats (MOBI, AZW3, KFX, as KCC makes them): the Kindle's own reader
+/// opens it from documents/.
+const KINDLE_NOTE: &str =
+    "Kindle 格式（MOBI、AZW3、KFX）这里读不了：拷到 Kindle 的 documents 文件夹，用 Kindle 自带的阅读器看";
+
 pub(crate) const LOCKED_NOTE: &str = "图片加了密码，这里读不了：在电脑上解压后重新打包，不要设密码";
 
 /// A page packed with compression method `m` (not stored or deflate), and what to do.
@@ -690,12 +695,13 @@ pub fn give_way(stop: &std::sync::atomic::AtomicBool) {
 /// Archives read as books.
 pub const ARCHIVE_EXT: [&str; 3] = ["cbz", "zip", "epub"];
 
-/// Archives named as RAR, 7-Zip or TAR (CBR, CB7, CBT), and PDFs. Listed on the shelf all the
+/// Archives named as RAR, 7-Zip or TAR (CBR, CB7, CBT), and PDFs and Kindle books. Listed on the shelf all the
 /// same: one that is a ZIP inside (often the case) opens as one, and so do a 7z (src/sevenz.rs)
 /// and a TAR (src/tar.rs); a RAR or a PDF says why it does not, and where it can be read.
-pub const OTHER_ARCHIVE_EXT: [&str; 7] = ["cbr", "rar", "cb7", "7z", "cbt", "tar", "pdf"];
+pub const OTHER_ARCHIVE_EXT: [&str; 11] =
+    ["cbr", "rar", "cb7", "7z", "cbt", "tar", "pdf", "mobi", "azw3", "azw", "kfx"];
 
-/// The format of an archive read nowhere here (RAR, 7z, TAR or PDF), by its first bytes; for one too
+/// The format of an archive read nowhere here (RAR, 7z, TAR, PDF or Kindle's), by its first bytes; for one too
 /// short to tell, by its name. None for a ZIP, whatever its name.
 pub fn other_format(path: &Path) -> Option<&'static str> {
     use std::io::Read;
@@ -712,6 +718,9 @@ pub fn other_format(path: &Path) -> Option<&'static str> {
         Some("TAR")
     } else if h.starts_with(b"%PDF-") {
         Some("PDF")
+    } else if h.get(60..68) == Some(b"BOOKMOBI") || h.starts_with(b"\xeaDRMION\xee") {
+        // MOBI, AZW, AZW3 (a PalmDB of type BOOKMOBI), KFX (Amazon's ION container).
+        Some("Kindle")
     } else {
         let name = path.to_string_lossy();
         if has_ext(&name, &["cbr", "rar"]) {
@@ -722,6 +731,8 @@ pub fn other_format(path: &Path) -> Option<&'static str> {
             Some("TAR")
         } else if has_ext(&name, &["pdf"]) {
             Some("PDF")
+        } else if has_ext(&name, &["mobi", "azw3", "azw", "kfx"]) {
+            Some("Kindle")
         } else {
             None
         }
@@ -732,6 +743,9 @@ pub fn other_format(path: &Path) -> Option<&'static str> {
 fn format_note(f: &str) -> String {
     if f == "PDF" {
         return PDF_NOTE.into();
+    }
+    if f == "Kindle" {
+        return KINDLE_NOTE.into();
     }
     format!("{f} 格式这里读不了：在电脑上解压后打包成 ZIP，扩展名改成 .cbz")
 }
