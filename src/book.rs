@@ -847,29 +847,35 @@ fn tags<'a>(xml: &'a str, name: &str) -> Vec<&'a str> {
     tags_at(xml, name).into_iter().map(|t| t.1).collect()
 }
 
-/// As [`tags`], with the byte offset where each tag starts.
+/// As [`tags`], with the byte offset where each tag starts. The name is matched in any case and
+/// with any namespace prefix (`<svg:image>`, `<opf:item>`, `<IMG>`), as EPUB makers write them.
 fn tags_at<'a>(xml: &'a str, name: &str) -> Vec<(usize, &'a str)> {
-    let open = format!("<{name}");
     let mut out = Vec::new();
     let mut at = 0;
-    while let Some(i) = xml[at..].find(&open) {
-        let s = at + i + open.len();
-        at = s;
+    while let Some(i) = xml[at..].find('<') {
+        let start = at + i;
+        let s = start + 1;
         // The whole name: `<item` is not `<itemref`.
-        if !xml[s..].starts_with(|c: char| c.is_whitespace() || c == '/' || c == '>') {
+        let len = xml[s..].find(|c: char| c.is_whitespace() || c == '/' || c == '>').unwrap_or(xml.len() - s);
+        let tag = &xml[s..s + len];
+        let local = tag.rsplit(':').next().unwrap_or(tag);
+        at = s + len;
+        if len == 0 || !local.eq_ignore_ascii_case(name) {
             continue;
         }
-        let Some(e) = xml[s..].find('>') else { break };
-        out.push((s - open.len(), &xml[s..s + e]));
-        at = s + e;
+        let Some(e) = xml[at..].find('>') else { break };
+        out.push((start, &xml[at..at + e]));
+        at += e;
     }
     out
 }
 
-/// The value of attribute `name` in a tag's inside, unescaped (either quote).
+/// The value of attribute `name` in a tag's inside, unescaped (either quote), its name in any case.
 fn attr(tag: &str, name: &str) -> Option<String> {
+    // Names in any case (`SRC`); ASCII lowering keeps every byte where it was.
+    let (lower, name) = (tag.to_ascii_lowercase(), name.to_ascii_lowercase());
     let mut at = 0;
-    while let Some(i) = tag[at..].find(name) {
+    while let Some(i) = lower[at..].find(&name) {
         let s = at + i;
         at = s + name.len();
         let before_ok = s == 0 || tag[..s].ends_with(|c: char| c.is_whitespace());
@@ -2279,6 +2285,53 @@ pub(crate) mod tests {
         assert_eq!(join_href("OEBPS/Text", "../Images/a%20b.jpg#f"), "OEBPS/Images/a b.jpg");
         assert_eq!(join_href("", "/x/./y.png"), "x/y.png");
         assert_eq!(attr(r#" id="a" xlink:href='q&amp;r' href="h""#, "href").as_deref(), Some("h"));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Fixed-layout pages as EPUB makers write them: the picture in an SVG with the svg prefix
+    /// on its tags (`<svg:image>`), attributes on lines of their own, an `<IMG SRC>` in upper
+    /// case, and a page whose picture is in both an `<svg>` and an `<img>` fallback (one page).
+    #[test]
+    fn epub_fixed_layout_pages_are_found_however_their_tags_are_written() {
+        let d = tmpdir("epub-svg");
+        let container = br#"<container><rootfiles><rootfile full-path="OEBPS/c.opf"/></rootfiles></container>"#;
+        let opf = br#"<package><manifest>
+            <item id="a" href="Text/a.xhtml" media-type="application/xhtml+xml"/>
+            <item id="b" href="Text/b.xhtml" media-type="application/xhtml+xml"/>
+            <item id="c" href="Text/c.xhtml" media-type="application/xhtml+xml"/>
+            <item id="e" href="Text/e.xhtml" media-type="application/xhtml+xml"/>
+          </manifest><spine><itemref idref="a"/><itemref idref="b"/><itemref idref="c"/><itemref idref="e"/></spine></package>"#;
+        let z = zip(&[
+            ("META-INF/container.xml", container, false),
+            ("OEBPS/c.opf", opf, false),
+            (
+                "OEBPS/Text/a.xhtml",
+                br#"<html xmlns:svg="http://www.w3.org/2000/svg"><body><svg:svg viewBox="0 0 10 10">
+                <svg:image width="10" height="10" xlink:href="../Images/1.jpg"/></svg:svg></body></html>"#,
+                false,
+            ),
+            (
+                "OEBPS/Text/b.xhtml",
+                b"<html><body><svg>\n  <image\n    width=\"10\"\n    xlink:href = \"../Images/2.jpg\"\n  /></svg></body></html>",
+                false,
+            ),
+            ("OEBPS/Text/c.xhtml", br#"<HTML><BODY><IMG SRC="../Images/3.jpg" ALT=""></BODY></HTML>"#, false),
+            (
+                "OEBPS/Text/e.xhtml",
+                br#"<html><body><svg><image xlink:href="../Images/4.jpg"/></svg><img src="../Images/4.jpg"/></body></html>"#,
+                false,
+            ),
+            ("OEBPS/Images/1.jpg", b"1", false),
+            ("OEBPS/Images/2.jpg", b"2", false),
+            ("OEBPS/Images/3.jpg", b"3", false),
+            ("OEBPS/Images/4.jpg", b"4", false),
+            ("OEBPS/Images/0cover.jpg", b"0", false),
+        ]);
+        let p = d.join("book.epub");
+        std::fs::write(&p, &z).unwrap();
+        let read: Vec<Vec<u8>> =
+            open(&[p.to_string_lossy().into_owned()]).unwrap().iter().map(|p| p.read().unwrap()).collect();
+        assert_eq!(read, [&b"1"[..], b"2", b"3", b"4"]);
         std::fs::remove_dir_all(&d).unwrap();
     }
 
