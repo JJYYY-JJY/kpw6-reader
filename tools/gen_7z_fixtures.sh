@@ -41,4 +41,11 @@ cp testdata/jpeg/gray.jpg "$src/bomb/p1.jpg"
 cp testdata/jpeg/rgb.jpg "$src/bomb/p2.jpg"
 head -c 314572800 /dev/zero >"$src/bomb/0.bin"
 z bomb.cb7 bomb
-ls -l "$out"
+# CBZs (ZIP) whose pages 7-Zip packed with LZMA, one also with a stored page, in testdata/zip.
+zout=testdata/zip
+touch -d "2026-01-01 00:00:00" "$src"/book/*   # a ZIP keeps each file's time
+zipz() { rm -f "$zout/$1"; name=$1; shift; (cd "$src/book" && 7z a -bd -bso0 -tzip -mtc=off "$@" "$OLDPWD/$zout/$name" p1.jpg p2.jpg p10.jpg ComicInfo.xml); }
+zipz lzma.cbz -mm=LZMA
+rm -f "$zout/mixed.cbz"
+(cd "$src/book" && 7z a -bd -bso0 -tzip -mtc=off -mm=LZMA "$OLDPWD/$zout/mixed.cbz" p1.jpg p10.jpg && 7z a -bd -bso0 -tzip -mtc=off -mm=Copy "$OLDPWD/$zout/mixed.cbz" p2.jpg)
+ls -l "$out" "$zout"

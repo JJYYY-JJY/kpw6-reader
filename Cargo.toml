@@ -34,6 +34,8 @@ miniz_oxide = { version = "=0.9.1", default-features = false, features = ["with-
 # 7-Zip books (CB7), pure Rust (Apache-2.0; LZMA/LZMA2 from lzma-rust2, Apache-2.0). No default
 # features: no AES, BZip2, PPMd or encoder; those books say why they do not open (src/sevenz.rs).
 sevenz-rust2 = { version = "=0.29.0", default-features = false }
+# Its LZMA decoder, for ZIP entries packed with LZMA (method 14): the features sevenz-rust2 asks for.
+lzma-rust2 = { version = "=0.26.1", default-features = false, features = ["std", "optimization"] }
 
 # The Kindle build's allocator (MIT, C, built with cc): musl's own (mallocng) does not reuse
 # what the reader frees, so a long reading session grew without end (see main.rs). "override":

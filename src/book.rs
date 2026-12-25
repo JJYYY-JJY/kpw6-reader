@@ -457,12 +457,12 @@ pub fn open(args: &[String]) -> Result<Vec<Page>, String> {
 }
 
 /// Why none of an archive's pictures can be read here, in plain words with what to do: they are
-/// packed with a compression other than stored or deflate (7-Zip's LZMA and the like), or have
-/// a password. None when some picture can be read, or there is no picture at all (the shelf
+/// packed with a compression other than stored, deflate or LZMA (Deflate64, BZip2, PPMd and the
+/// like), or have a password. None when some picture can be read, or there is no picture at all (the shelf
 /// says that itself).
 fn unreadable_why(entries: &[Entry]) -> Option<String> {
     let pictures: Vec<&Entry> = entries.iter().filter(|e| is_image(&e.name)).collect();
-    if pictures.is_empty() || pictures.iter().any(|e| !e.locked && matches!(e.method, 0 | 8)) {
+    if pictures.is_empty() || pictures.iter().any(|e| !e.locked && matches!(e.method, 0 | 8 | 14)) {
         return None;
     }
     Some(match pictures.iter().find(|e| !e.locked) {
@@ -1308,12 +1308,33 @@ fn read_entry_from(f: &File, e: &Entry) -> Result<Vec<u8>, String> {
             }
             out
         }
+        14 => lzma_entry(&comp, e.usize)?,
         m => return Err(method_note(m)),
     };
     if crc32(&data) != e.crc {
         return Err("CRC mismatch (corrupt archive)".into());
     }
     Ok(data)
+}
+
+/// A ZIP entry packed with LZMA (method 14): a 2-byte version, a 2-byte properties size (5),
+/// the properties (lc/lp/pb, dictionary size), then the raw stream, `size` bytes once decoded.
+/// The decoder's window grows only with what it writes, so it never takes more than the page
+/// (capped at MAX_PAGE_BYTES) whatever dictionary the entry names: it is cut to the page's size.
+fn lzma_entry(comp: &[u8], size: u64) -> Result<Vec<u8>, String> {
+    if comp.len() < 9 || u16le(comp, 2) != 5 {
+        return Err("corrupt LZMA entry (bad header)".into());
+    }
+    let dict = u32le(comp, 5).min(size.max(4096).min(u32::MAX as u64) as u32);
+    let mut r = lzma_rust2::LzmaReader::new_with_props(&comp[9..], size, comp[4], dict, None)
+        .map_err(|e| format!("LZMA: {e}"))?;
+    let mut out = Vec::with_capacity(size as usize);
+    std::io::Read::read_to_end(&mut std::io::Read::take(&mut r, size + 1), &mut out)
+        .map_err(|e| format!("LZMA: {e}"))?;
+    if out.len() as u64 != size {
+        return Err(format!("LZMA decoded to {} bytes, expected {size}", out.len()));
+    }
+    Ok(out)
 }
 
 unsafe extern "C" {
@@ -1830,7 +1851,7 @@ pub(crate) mod tests {
         z
     }
 
-    /// An archive whose pictures cannot be read here (7-Zip's LZMA and the like, or a password)
+    /// An archive whose pictures cannot be read here (BZip2, Deflate64 and the like, or a password)
     /// says why in plain words and how to pack it again; with some pages readable it opens,
     /// and an unreadable page says the same.
     #[test]
@@ -1838,7 +1859,7 @@ pub(crate) mod tests {
         let d = tmpdir("method");
         let p = d.join("book.cbz");
         let arg = [p.to_string_lossy().into_owned()];
-        for (m, name) in [(14, "LZMA"), (12, "bzip2"), (9, "Deflate64"), (93, "Zstandard"), (98, "PPMd"), (77, "77")] {
+        for (m, name) in [(12, "bzip2"), (9, "Deflate64"), (93, "Zstandard"), (95, "XZ"), (98, "PPMd"), (77, "77")] {
             std::fs::write(&p, with_method(zip(&[("1.jpg", b"one", false), ("2.jpg", b"two", false)]), m)).unwrap();
             let e = open(&arg).err().unwrap_or_else(|| panic!("method {m} opened"));
             assert!(e.contains(name) && e.contains("重新打包"), "{m}: {e}");
@@ -1856,8 +1877,8 @@ pub(crate) mod tests {
         assert!(open(&arg).is_err() && unreadable(&p).is_none());
         std::fs::write(&p, zip(&[("a.txt", b"x", false)])).unwrap();
         assert!(open(&arg).is_err() && unreadable(&p).is_none());
-        // One page packed with LZMA among readable ones: the book opens, that page says why.
-        // Only the second entry (both its headers) set to LZMA.
+        // One page packed with BZip2 among readable ones: the book opens, that page says why.
+        // Only the second entry (both its headers) set to BZip2.
         let mut z2 = zip(&[("1.jpg", b"one", false), ("2.jpg", b"two", false)]);
         let mut seen = (0, 0);
         for i in 0..z2.len() - 4 {
@@ -1865,13 +1886,13 @@ pub(crate) mod tests {
                 0x0403_4b50 => {
                     seen.0 += 1;
                     if seen.0 == 2 {
-                        z2[i + 8..i + 10].copy_from_slice(&14u16.to_le_bytes());
+                        z2[i + 8..i + 10].copy_from_slice(&12u16.to_le_bytes());
                     }
                 }
                 0x0201_4b50 => {
                     seen.1 += 1;
                     if seen.1 == 2 {
-                        z2[i + 10..i + 12].copy_from_slice(&14u16.to_le_bytes());
+                        z2[i + 10..i + 12].copy_from_slice(&12u16.to_le_bytes());
                     }
                 }
                 _ => {}
@@ -1882,9 +1903,58 @@ pub(crate) mod tests {
         assert_eq!(pages.len(), 2);
         assert_eq!(pages[0].read().unwrap(), b"one");
         let e = pages[1].read().unwrap_err();
-        assert!(e.contains("LZMA") && e.contains("重新打包"), "{e}");
+        assert!(e.contains("bzip2") && e.contains("重新打包"), "{e}");
         assert!(unreadable(&p).is_none());
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// CBZs whose pages 7-Zip packed with LZMA (method 14), all or some: read whole
+    /// (tools/gen_7z_fixtures.sh).
+    #[test]
+    fn zip_entries_packed_with_lzma_read() {
+        let zdir = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/zip");
+        let jpeg =
+            |n: &str| std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/jpeg").join(n)).unwrap();
+        let want = [jpeg("gray.jpg"), jpeg("rgb.jpg"), jpeg("huff.jpg")];
+        for f in ["lzma.cbz", "mixed.cbz"] {
+            let pages = open(&[zdir.join(f).to_string_lossy().into_owned()]).unwrap();
+            let got: Vec<Vec<u8>> = pages.iter().map(|p| p.read().unwrap()).collect();
+            assert_eq!(got, want, "{f}");
+            assert!(unreadable(&zdir.join(f)).is_none(), "{f}");
+        }
+        assert_eq!(direction(&zdir.join("lzma.cbz")), Some(false));
+    }
+
+    /// An LZMA entry naming the largest dictionary decodes all the same (the window is cut to
+    /// the page), and one cut short or damaged fails, never panics.
+    #[test]
+    fn lzma_entries_with_odd_headers_or_data() {
+        let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/zip/lzma.cbz");
+        let all = read_central_directory(&p).unwrap();
+        let e = all.iter().find(|e| e.name == "p2.jpg").unwrap();
+        let f = File::open(&p).unwrap();
+        let mut lh = [0u8; 30];
+        f.read_exact_at(&mut lh, e.local_offset).unwrap();
+        let mut comp = vec![0u8; e.csize as usize];
+        f.read_exact_at(&mut comp, e.local_offset + 30 + u16le(&lh, 26) as u64 + u16le(&lh, 28) as u64).unwrap();
+        let page = lzma_entry(&comp, e.usize).unwrap();
+        assert_eq!(crc32(&page), e.crc);
+        let mut huge = comp.clone();
+        huge[5..9].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(lzma_entry(&huge, e.usize).unwrap(), page);
+        assert!(lzma_entry(&comp[..comp.len() / 2], e.usize).is_err());
+        assert!(lzma_entry(&comp[..6], e.usize).is_err());
+        let mut bad = comp.clone();
+        bad[2] = 9;
+        assert!(lzma_entry(&bad, e.usize).is_err());
+        for i in (9..comp.len()).step_by(7) {
+            let mut c = comp.clone();
+            c[i] ^= 0x5a;
+            // Wrong bytes out, or an error: the CRC check after it catches the first.
+            if let Ok(out) = lzma_entry(&c, e.usize) {
+                assert_eq!(out.len() as u64, e.usize);
+            }
+        }
     }
 
     /// ZIP64 records, as `zip -fz` (or zip reading from a pipe) writes them even for a small
