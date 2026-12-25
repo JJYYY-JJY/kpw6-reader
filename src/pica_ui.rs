@@ -2821,7 +2821,8 @@ impl App {
 
     /// A folder of the local shelf as a listing (the shelf's root may not exist yet: then empty).
     fn shelf_view(&self, dir: &Path, title: &str) -> Result<ListView, String> {
-        let mut local = match shelf::scan_with_counts(dir, &self.dir.join("shelf-pages.tsv")) {
+        let mut kept = shelf::Kept::load(&self.dir.join("shelf-pages.tsv"));
+        let mut local = match shelf::scan_kept(dir, &mut kept) {
             Ok(v) => v,
             Err(_) if dir == shelf::root() => Vec::new(),
             Err(e) => return Err(e),
@@ -2864,7 +2865,7 @@ impl App {
                         } else {
                             "CBZ"
                         };
-                        let at = it.progress_in(&table).map(|(p, _)| format!(" · 读到 {p}")).unwrap_or_default();
+                        let at = kept.progress(it, &table).map(|(p, _)| format!(" · 读到 {p}")).unwrap_or_default();
                         (format!("{what} · {n} 页{at}"), format!("local:{}", it.arg()))
                     }
                 };
@@ -2877,6 +2878,7 @@ impl App {
                 }
             })
             .collect();
+        kept.save();
         let total = items.len();
         Ok(ListView {
             title: title.into(),
