@@ -10,8 +10,10 @@ on the Kindle, both removed at the end (--keep keeps them): the real account, bo
 reading positions and bookmarks are never touched. The front light and Wi-Fi are put back as
 they were, and the Kindle's own screen too, whatever happens.
 
-    python3 -I tools/e2e.py [--build] [--manual] [--keep] [--bin ...] [--out DIR]
+    python3 -I tools/e2e.py [--build | --from-ci] [--manual] [--keep] [--bin ...] [--out DIR]
+    (on Windows: py -3 -I tools/e2e.py ...; forward slashes work there too)
     --build   build the Kindle binary first (cargo kbuild)
+    --from-ci the binary main's CI built instead (GitHub CLI `gh`, signed in)
     --manual  also the checks that need a person (prompts on this computer)
     KINDLE_LOCK=/path/to/lockfile serialises ssh with other device users (flock).
 
@@ -24,6 +26,7 @@ import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -40,6 +43,62 @@ W, H = 1272, 1696
 
 class Fail(Exception):
     pass
+
+
+def setup_console():
+    """Print the Chinese summary wherever it goes: a console takes it as it is (Python writes
+    Unicode to the Windows console); a pipe or a file gets UTF-8 (on Windows it would get the
+    ANSI code page, which has no ✓). Anything still not printable comes out as "?", never as an
+    error at the end of a run."""
+    for f in (sys.stdout, sys.stderr):
+        if not hasattr(f, "reconfigure"):
+            continue
+        if f.isatty():
+            f.reconfigure(errors="replace")
+        else:
+            f.reconfigure(encoding="utf-8", errors="replace")
+
+
+REPO = "JJYYY-JJY/kpw6-reader"
+
+
+def build():
+    """`cargo kbuild`. Its zig is the one on PATH, else the one pip installed (ziglang): where
+    no `python3 -m ziglang` works (Windows has `py` and `python`), cargo-zigbuild is told where
+    it is."""
+    env = dict(os.environ)
+    if not shutil.which("zig") and "CARGO_ZIGBUILD_ZIG_PATH" not in env:
+        try:
+            import ziglang
+            zig = os.path.join(os.path.dirname(ziglang.__file__), "zig.exe" if os.name == "nt" else "zig")
+            if os.path.exists(zig):
+                env["CARGO_ZIGBUILD_ZIG_PATH"] = zig
+        except ImportError:
+            pass
+    subprocess.run(["cargo", "kbuild"], cwd=ROOT, env=env, check=True)
+
+
+def ci_binary(dest):
+    """The Kindle binary of main's latest passing CI run (its kindle-build artifact), into
+    `dest`: for a computer that cannot build it (or would rather not)."""
+    gh = shutil.which("gh")
+    if not gh:
+        raise Fail("没装 GitHub CLI（gh）：装好并 gh auth login 后再用 --from-ci，或者用 --build 自己编")
+    run = subprocess.run([gh, "run", "list", "--repo", REPO, "--workflow", "CI", "--branch", "main", "--status", "success",
+                          "--limit", "1", "--json", "databaseId,headSha"], capture_output=True, text=True)
+    runs = json.loads(run.stdout or "[]") if run.returncode == 0 else []
+    if not runs:
+        raise Fail(f"没找到 main 上通过的 CI：{run.stderr.strip() or '（gh 没装或没登录？）'}")
+    run_id, sha = str(runs[0]["databaseId"]), runs[0]["headSha"]
+    os.makedirs(dest, exist_ok=True)
+    path = os.path.join(dest, "kpw6")
+    if os.path.exists(path):
+        os.remove(path)
+    got = subprocess.run([gh, "run", "download", run_id, "--repo", REPO, "--name", "kpw6-armv7", "--dir", dest], capture_output=True, text=True)
+    if got.returncode != 0 or not os.path.exists(path):
+        raise Fail(f"下载 CI 编好的程序失败：{got.stderr.strip()}")
+    print(f"      CI 编好的程序：main {sha[:7]}", flush=True)
+    return path
 
 
 # What each step is called in the summary.
@@ -270,12 +329,23 @@ def main(argv=None):
     ap.add_argument("--out", default=os.path.join(ROOT, "target", "e2e"))
     ap.add_argument("--only", choices=["idle", "start", "queue", "resume"], help="idle: with --secs 60, a slow download keeps the app up past it (about 4 min); start: start and quit (startup timing); queue: queued downloads move on while reading; resume: downloads left at quit go on at the next start")
     ap.add_argument("--build", action="store_true", help="build the Kindle binary first (cargo kbuild)")
+    ap.add_argument("--from-ci", action="store_true", help="use the binary main's CI built (needs the GitHub CLI, signed in)")
     ap.add_argument("--manual", action="store_true", help="also the checks that need a person's hands")
     ap.add_argument("--keep", action="store_true", help="keep the test folder and binary on the Kindle")
     ap.add_argument("--turns", type=int, default=200, help="page turns of the long reading check")
     a = ap.parse_args(argv)
+    setup_console()
     if a.build:
-        subprocess.run(["cargo", "kbuild"], cwd=ROOT, check=True)
+        build()
+    if a.from_ci:
+        try:
+            a.bin = ci_binary(os.path.join(ROOT, "target", "ci-kpw6"))
+        except Fail as e:
+            print(e, flush=True)
+            sys.exit(1)
+    if not os.path.exists(a.bin):
+        print(f"没有 Kindle 版程序：{a.bin}（加 --build 先编，或者 --from-ci 用 CI 编好的）", flush=True)
+        sys.exit(1)
     os.makedirs(a.out, exist_ok=True)
     for f in os.listdir(a.out):
         if f.endswith(".png"):
@@ -1433,13 +1503,15 @@ def main(argv=None):
         server.wait(timeout=10)
         server.stdout.close()
         log = App(a.out).log()
-        open(os.path.join(a.out, "ui.log"), "w").write(log)
+        with open(os.path.join(a.out, "ui.log"), "w", encoding="utf-8") as f:
+            f.write(log)
         ssh(f"rm -f {FIFO}")
         if not a.keep:
             ssh(f"rm -rf {DEV_DIR} {DEV_BIN} {DEV_BIN}.tmp")
     for name, ok, info in results:
         print(f"{'PASS' if ok else 'FAIL'}  {name:18} {info}")
-    peak = max([int(m) for m in re.findall(r"rss=(\d+)KB", open(os.path.join(a.out, "ui.log")).read())] or [0])
+    with open(os.path.join(a.out, "ui.log"), encoding="utf-8") as f:
+        peak = max([int(m) for m in re.findall(r"rss=(\d+)KB", f.read())] or [0])
     if peak:
         numbers["阅读时最高内存"] = f"{peak // 1024} MB"
     print(summary(results, steps, numbers, manual_done, a.out), flush=True)

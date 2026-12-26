@@ -1,0 +1,59 @@
+name: Windows
+
+# The device check (tools/e2e.py) as it runs from a Windows PC: its own tests, and the Kindle
+# binary cross-built there (`--build`). Not a required check: it tells whether the Windows path
+# still works, it does not hold up a merge.
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows:
+    name: windows device check
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      # Python as the README's Windows command starts it (the py launcher).
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: py -3 -m pip install pillow ziglang==0.17.1
+      - run: py -3 -I tools/gen_testpages.py
+      # Its stdout a pipe, as on a PC whose console is not UTF-8: the summary still prints.
+      - run: py -3 -I tools/test_e2e.py
+        shell: cmd
+      - run: py -3 -I tools/e2e.py --help
+        shell: cmd
+      # `--build` on Windows: the same tools as the kindle-build job.
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: armv7-unknown-linux-musleabihf
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild@0.25.0
+      # As `e2e.py --build` does it (it finds the zig that pip installed).
+      - run: py -3 -c "import sys; sys.path.insert(0, 'tools'); import e2e; e2e.build()"
+      - name: The binary is the Kindle's
+        shell: bash
+        run: |
+          bin=target/armv7-unknown-linux-musleabihf/release/kpw6
+          ls -l "$bin"
+          head -c 20 "$bin" | od -An -tx1
+          # ELF, 32-bit, little-endian, ARM (e_machine 0x28).
+          [ "$(head -c 4 "$bin" | od -An -tx1 | tr -d ' ')" = 7f454c46 ]
+          [ "$(dd if="$bin" bs=1 skip=18 count=1 2>/dev/null | od -An -tx1 | tr -d ' ')" = 28 ]
