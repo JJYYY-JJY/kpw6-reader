@@ -1742,6 +1742,10 @@ fn flip_loop(d: &mut Display, t: &mut TouchDevice, o: &Opts, bm: &Bookmark, ctx:
     };
     bm.save(o, cur);
     let marks = bm.marks(o);
+    // A book moved or renamed: its bookmarks follow it now, for the shelf to count where it is.
+    if let Some(Err(e)) = marks.as_ref().map(marks::Marks::adopt) {
+        elog!("bookmarks not moved: {e}");
+    }
     let idle = Duration::from_secs(o.secs.max(30));
     let mut last_input = Instant::now();
     let mut down_at: Option<(usize, usize, Duration)> = None;
