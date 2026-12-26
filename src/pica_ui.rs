@@ -3318,6 +3318,7 @@ impl App {
         loop {
             let b = &books[i];
             let mut o = self.o.clone();
+            o.crops = Some(crate::steady::beside(Path::new(&self.state)));
             o.files = vec![b.arg()];
             o.pages = book::open(&o.files)?;
             o.from_start = from_start;
@@ -4576,6 +4577,7 @@ impl App {
             }
             pica_cli::touch_chapter(&self.dir, id, order);
             let mut o = self.o.clone();
+            o.crops = Some(crate::steady::beside(Path::new(&self.state)));
             o.files = vec![format!("pica:{id}:{order}")];
             o.pages = pica_cli::remote_pages(&self.dir, id, order, &list, self.fetch.clone());
             o.from_start = from_start;

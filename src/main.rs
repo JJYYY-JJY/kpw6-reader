@@ -103,6 +103,7 @@ mod progress;
 mod settings;
 mod sevenz;
 mod shelf;
+mod steady;
 mod tar;
 mod ui;
 
@@ -178,6 +179,9 @@ struct Opts {
     hold_place: bool,
     /// render: output directory.
     out: Option<String>,
+    /// Where the typical content box of a comic's or a folder's pages is kept (`steady`), so
+    /// cropped pages are shown at one scale; None: each page cropped on its own.
+    crops: Option<std::path::PathBuf>,
 }
 
 /// Where `flip` remembers reading positions (under /mnt/us: the only place the app writes).
@@ -215,6 +219,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         from_start: false,
         hold_place: false,
         out: None,
+        crops: None,
     };
     let mut it = args.iter();
     let val = |it: &mut std::slice::Iter<String>, k: &str| it.next().cloned().ok_or(format!("{k} needs a value"));
@@ -627,6 +632,24 @@ fn chunk_from_rows(
     Ok(Some(Made { first, total, screens, plan: Some(p.clone()) }))
 }
 
+/// What of `part` of `page` (decoded as `g`) is shown on a (`w`, `h`) screen: its content
+/// without the white margins (with `crop`), widened to its book's typical box (`steady`).
+fn content_box(g: &Gray, part: pipeline::Rect, page: &book::Page, o: &Opts, w: usize, h: usize) -> pipeline::Rect {
+    if !o.crop {
+        return part;
+    }
+    let own = pipeline::autocrop_in(g, part, 235, 5, 12);
+    let Some(file) = &o.crops else { return own };
+    let strip = is_strip(own, w, h, o);
+    let book = progress::key(&o.files);
+    // A comic's chapters together; a book on the Kindle with the others in its folder.
+    let owner = match o.files.first().and_then(|f| f.strip_prefix("pica:")) {
+        Some(rest) if o.files.len() == 1 => format!("pica:{}", rest.split(':').next().unwrap_or_default()),
+        _ => book.rsplit_once('/').map_or(book.clone(), |(dir, _)| dir.to_owned()),
+    };
+    steady::content(file, &owner, &book, &page.key(), &steady::class(part, strip), part, own, strip)
+}
+
 /// The screens of `page`: all of them, or for a long strip of more than `STRIP_CHUNK` screens
 /// the chunk that holds screen `want` (`usize::MAX`: the last).
 fn prepare_from(page: &book::Page, w: usize, h: usize, o: &Opts, t: &mut Timings, want: usize) -> Result<Made, String> {
@@ -639,13 +662,10 @@ fn prepare_from(page: &book::Page, w: usize, h: usize, o: &Opts, t: &mut Timings
     let finish = |s: Gray, levels: (u8, u8), t: &mut Timings, lap: &mut Instant| finish_screen(s, levels, o, t, lap);
     let parts_n = parts.len();
     for part in parts {
-        let r = if o.crop {
-            let r = pipeline::autocrop_in(&g, part, 235, 5, 12);
+        let r = content_box(&g, part, page, o, w, h);
+        if o.crop {
             t.lap("crop", &mut lap);
-            r
-        } else {
-            part
-        };
+        }
         // A long strip at the screen's width would be more than ~2 screens tall: one screen at a
         // time, all with the same levels (taken from the whole strip).
         let scale = w as f64 / r.w.max(1) as f64;
@@ -742,10 +762,8 @@ impl Zoom {
         let mut t = Timings::default();
         let mut lap = Instant::now();
         let (src, colour, _) = decode_source(&o.pages[file], o, &mut t, &mut lap)?;
-        let rects: Vec<pipeline::Rect> = page_parts(&src, o)
-            .into_iter()
-            .map(|p| if o.crop { pipeline::autocrop_in(&src, p, 235, 5, 12) } else { p })
-            .collect();
+        let rects: Vec<pipeline::Rect> =
+            page_parts(&src, o).into_iter().map(|p| content_box(&src, p, &o.pages[file], o, w, h)).collect();
         if let [r] = rects[..] {
             if is_strip(r, w, h, o) {
                 // The screen's rows, cut as when it was made; only they are kept (not the whole
@@ -1647,7 +1665,11 @@ fn cmd_flip(o: &Opts) -> Result<(), String> {
     let mut d = Display::open(false)?;
     let mut t = open_touch(o)?;
     // Only on the Kindle by default: never drop state files into a host's /mnt/us.
-    let bm = Bookmark::new(o, Path::new("/mnt/us/kpw6").is_dir().then_some(DEFAULT_STATE));
+    let default = Path::new("/mnt/us/kpw6").is_dir().then_some(DEFAULT_STATE);
+    let bm = Bookmark::new(o, default);
+    let mut o = o.clone();
+    o.crops = o.state.as_deref().or(default).map(|s| steady::beside(Path::new(s)));
+    let o = &o;
     let title = o
         .files
         .iter()
@@ -1758,6 +1780,8 @@ fn gesture(dx: i64, dy: i64, at: (usize, usize), size: (usize, usize), held: Dur
 
 fn flip_loop(d: &mut Display, t: &mut TouchDevice, o: &Opts, bm: &Bookmark, ctx: &ReadCtx) -> Result<Outcome, String> {
     let (w, h) = (d.w(), d.h());
+    // Its pages keep the scale they were first shown at while it is open.
+    let _steady = steady::Hold(progress::key(&o.files));
     let mut r = Reader::new(o, w, h);
     let mut heading = true; // last page turn was forward
                             // The page the book opens at could not be shown (a broken picture where it was left):
@@ -3092,6 +3116,113 @@ mod tests {
             }
             let want: Vec<usize> = if fwd { (0..n).collect() } else { (0..n).rev().collect() };
             assert_eq!(seen, want);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Cropped pages of a series are shown at one scale once its typical box is known: a page
+    /// number under the frame or a short last panel no longer makes a page larger or smaller
+    /// than the one before it. Facing pages with mirrored margins, the halves of a spread and a
+    /// zoom go by the same box; a cover or a page to the edge keeps its own, smaller, and the
+    /// pages around it are not changed by it. While a book is open its pages stay as first shown
+    /// (forward and back alike); each page is made from itself alone.
+    #[test]
+    fn cropped_pages_are_shown_at_one_scale() {
+        use steady::tests::sample_page;
+        let dir = std::env::temp_dir().join(format!("kpw6-steady-crop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (odd, even) = ((75, 80, 55, 85), (55, 80, 75, 85));
+        let pages = [
+            sample_page(900, 1280, odd, false, Some('a'), 0),
+            sample_page(900, 1280, odd, false, None, 0),
+            sample_page(900, 1280, even, false, None, 0),
+            sample_page(900, 1280, odd, true, None, 0),
+            sample_page(900, 1280, even, false, None, 120),
+            sample_page(900, 1280, odd, false, None, 0),
+            sample_page(900, 1280, even, true, None, 0),
+            sample_page(900, 1280, odd, false, Some('b'), 0),
+            sample_page(900, 1280, even, true, None, 0),
+        ];
+        // A spread of two pages side by side.
+        let (l, r) = (sample_page(900, 1280, even, true, None, 0), sample_page(900, 1280, odd, true, None, 0));
+        let mut spread = pipeline::Gray::new(1800, 1280, 255);
+        for y in 0..1280 {
+            spread.px[y * 1800..y * 1800 + 900].copy_from_slice(l.row(y));
+            spread.px[y * 1800 + 900..(y + 1) * 1800].copy_from_slice(r.row(y));
+        }
+        for vol in ["vol1", "vol2"] {
+            std::fs::create_dir_all(dir.join(vol)).unwrap();
+            for (i, g) in pages.iter().enumerate() {
+                ui::write_png(g, dir.join(vol).join(format!("p{i:02}.png")).to_str().unwrap()).unwrap();
+            }
+            ui::write_png(&spread, dir.join(vol).join("p09.png").to_str().unwrap()).unwrap();
+        }
+        let open = |vol: &str| {
+            let mut o = parse(&[dir.join(vol).to_str().unwrap().to_string()]).unwrap();
+            o.crops = Some(dir.join("crops.tsv"));
+            o
+        };
+        let (w, h) = (1272, 1696);
+        // The width on screen of a page's first panel (its black frame, a third of the way down
+        // the panel row) and of each screen of the spread.
+        let frame = |g: &pipeline::Gray| {
+            let first = (0..g.h).find(|&y| g.row(y).iter().filter(|&&v| v < 64).count() > g.w / 2).unwrap();
+            let row = g.row(first + 40);
+            let ink: Vec<usize> = (0..g.w).filter(|&x| row[x] < 64).collect();
+            ink.last().unwrap() - ink[0]
+        };
+        let widths = |o: &Opts, order: &mut dyn Iterator<Item = usize>| {
+            let mut v = vec![Vec::new(); o.pages.len()];
+            for i in order {
+                v[i] = prepare(&o.pages[i], w, h, o, &mut Timings::default()).unwrap().iter().map(frame).collect();
+            }
+            v
+        };
+        let o = open("vol1");
+        let key = progress::key(&o.files);
+        let (first, back) = {
+            let _open = steady::Hold(key.clone());
+            (widths(&o, &mut (0..10)), widths(&o, &mut (0..10).rev()))
+        };
+        // Before the box is known: as each page is cropped on its own, the same back and forth.
+        assert_eq!(first, back);
+        assert!(first[3][0] + 20 < first[1][0] && first[4][0] > first[1][0] + 20, "{first:?}");
+        assert!(dir.join("crops.tsv").exists());
+        // Opened again, and the next volume from its first page: one scale.
+        for vol in ["vol1", "vol2"] {
+            let o = open(vol);
+            let _open = steady::Hold(progress::key(&o.files));
+            let mine = || {
+                let at = dir.to_string_lossy().into_owned();
+                DECODED_WHOLE
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter()
+                    .filter(|k| k.starts_with(&at))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            };
+            let before = mine().len();
+            let one = widths(&o, &mut [4].into_iter());
+            assert_eq!(mine()[before..], [o.pages[4].key()], "made from itself alone");
+            let v = widths(&o, &mut (0..10));
+            assert_eq!(one[4], v[4]);
+            assert_eq!(v, widths(&o, &mut (0..10).rev()));
+            let plain = v[1][0];
+            for (i, s) in v.iter().enumerate().filter(|&(i, _)| ![0, 7].contains(&i)) {
+                assert!(s.iter().all(|&x| x.abs_diff(plain) <= 2), "page {i}: {s:?} vs {plain} ({v:?})");
+            }
+            // The cover (its frame is the whole page) and the page to its lower edge: their own
+            // crop, at a smaller scale.
+            assert!(v[0][0] as f64 / 900.0 < plain as f64 / 770.0 && v[7][0] < plain, "{v:?}");
+            // A zoom of the page with its number: the same box as shown.
+            let z = Zoom::new(&o, 3, 0, 0.5, 0.5, w, h, None).unwrap();
+            let shown = pipeline::fit(z.rect.w, z.rect.h, w, h).0 as f64 / z.rect.w as f64;
+            let plain_z = Zoom::new(&o, 1, 0, 0.5, 0.5, w, h, None).unwrap();
+            assert!(
+                (shown - pipeline::fit(plain_z.rect.w, plain_z.rect.h, w, h).0 as f64 / plain_z.rect.w as f64).abs()
+                    < 0.002
+            );
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
