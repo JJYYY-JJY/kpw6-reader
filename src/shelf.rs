@@ -423,52 +423,99 @@ fn fold(s: &str) -> String {
         .collect()
 }
 
-/// Whether `word` (letters and digits) is in `name` (folded) as the first letters of its
-/// characters' pinyin, any reading of each, its letters and digits standing for themselves, and
-/// spaces and signs passed over ("hyrz" in 火影 忍者).
-fn initials_hit(name: &str, word: &str) -> bool {
-    if word.is_empty() || !word.bytes().all(|b| b.is_ascii_alphanumeric()) {
-        return false;
-    }
-    // Each character as what it may stand for: bits 0-25 letters, 26-35 digits.
-    let bit = |b: u8| -> u64 {
-        match b {
-            b'a'..=b'z' => 1 << (b - b'a'),
-            b'0'..=b'9' => 1 << (26 + b - b'0'),
-            _ => 0,
-        }
-    };
-    let seq: Vec<u64> = name
-        .chars()
-        .filter_map(|c| match c {
-            c if c.is_ascii_alphanumeric() => Some(bit(c as u8)),
-            c => Some(crate::pinyin::initials(c) as u64).filter(|&m| m != 0),
-        })
-        .collect();
-    let w: Vec<u64> = word.bytes().map(bit).collect();
-    seq.windows(w.len()).any(|win| win.iter().zip(&w).all(|(m, b)| m & b != 0))
+/// How well a title matched a search word: as written, by whole pinyin syllables (the last may
+/// be unfinished, and initials may stand among them), or by the initials of its characters only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Hit {
+    Written,
+    Pinyin,
+    Initials,
 }
 
-/// How `name` (folded) holds every one of `words`: Some(true) each as it is written, Some(false)
-/// some as pinyin initials ([`initials_hit`]), None not.
-fn name_hit(name: &str, words: &[String]) -> Option<bool> {
-    let mut plain = true;
-    for w in words {
-        if !name.contains(w.as_str()) {
-            if !initials_hit(name, w) {
-                return None;
-            }
-            plain = false;
-        }
+/// Title characters looked at for pinyin: a long title past these is not.
+const PINYIN_CHARS: usize = 120;
+
+/// How `word` (letters and digits) is in `name` (folded) as pinyin: each of some characters in a
+/// row as the start of one of its readings, one letter or more (火影忍者: huoying, huoy, hyrz,
+/// huoyrz), its letters and digits standing for themselves, spaces and signs passed over.
+/// [`Hit::Pinyin`] when some character takes two letters or more, [`Hit::Initials`] when each
+/// takes one. The work is the title's characters times the word's letters times the readings
+/// tried: a long title does not make it slow.
+fn pinyin_hit(name: &str, word: &str) -> Option<Hit> {
+    let w = word.as_bytes();
+    if w.is_empty() || w.len() > 60 || !w.iter().all(u8::is_ascii_alphanumeric) {
+        return None;
     }
-    Some(plain)
+    // What each character may stand for: itself (a letter or digit), or its readings.
+    enum Ch {
+        Lit(u8),
+        Han(&'static [&'static str]),
+    }
+    let chars: Vec<Ch> = name
+        .chars()
+        .filter_map(|c| {
+            if c.is_ascii_alphanumeric() {
+                Some(Ch::Lit(c as u8))
+            } else {
+                let r = crate::pinyin::readings(c);
+                (!r.is_empty()).then_some(Ch::Han(r))
+            }
+        })
+        .take(PINYIN_CHARS)
+        .collect();
+    // at[j]: bit 0 when w[..j] is matched by the characters just before, ending here with
+    // initials only; bit 1, with some character taking more. A match may start at any character.
+    let m = w.len();
+    let mut at = vec![0u8; m + 1];
+    let mut best: Option<Hit> = None;
+    for c in &chars {
+        let mut next = vec![0u8; m + 1];
+        at[0] |= 1;
+        for j in 0..m {
+            if at[j] == 0 {
+                continue;
+            }
+            match c {
+                Ch::Lit(b) if *b == w[j] => next[j + 1] |= at[j],
+                Ch::Lit(_) => {}
+                Ch::Han(readings) => {
+                    for r in readings.iter().map(|r| r.as_bytes()) {
+                        // The longest start of this reading that is the word's next letters.
+                        let k = r.iter().zip(&w[j..]).take_while(|(a, b)| a == b).count();
+                        for len in 1..=k {
+                            next[j + len] |= if len > 1 { 2 } else { at[j] };
+                        }
+                    }
+                }
+            }
+        }
+        if next[m] & 2 != 0 {
+            return Some(Hit::Pinyin);
+        }
+        if next[m] & 1 != 0 {
+            best = Some(Hit::Initials);
+        }
+        at = next;
+    }
+    best
+}
+
+/// How `name` (folded) holds every one of `words`: the weakest way any of them is in it (as
+/// written, by pinyin, by initials), None if one is not.
+fn name_hit(name: &str, words: &[String]) -> Option<Hit> {
+    let mut worst = Hit::Written;
+    for w in words {
+        let hit = if name.contains(w.as_str()) { Hit::Written } else { pinyin_hit(name, w)? };
+        worst = worst.max(hit);
+    }
+    Some(worst)
 }
 
 /// Books and folders found by name under the shelf folder `dir`, a search: every word of
-/// `query` in the name (in any case, full-width or half-width), or as the pinyin initials of
-/// its characters ("hyrz": 火影忍者). Those with every word as written first, then those with
-/// initials; in each, folders first, then as the folders list them (by name, a folder's finds
-/// where it stands). Subfolders are looked in, to FIND_DEPTH; FIND_MAX are listed at most. A
+/// `query` in the name (in any case, full-width or half-width), or as its characters' pinyin
+/// ("huoying", "huoy", "hyrz": 火影忍者). Those with every word as written first, then by whole
+/// pinyin, then by initials ([`Hit`]); in each, folders first, then as the folders list them (by
+/// name, a folder's finds where it stands). Subfolders are looked in, to FIND_DEPTH; FIND_MAX are listed at most. A
 /// file book's page count is from `kept`.
 pub fn find(dir: &Path, query: &str, kept: &mut Kept) -> Vec<Item> {
     let words: Vec<String> = fold(query).split_whitespace().map(String::from).collect();
@@ -476,14 +523,14 @@ pub fn find(dir: &Path, query: &str, kept: &mut Kept) -> Vec<Item> {
     if !words.is_empty() {
         find_in(dir, &words, kept, 0, &mut out);
     }
-    out.sort_by_key(|(i, plain)| (!plain, !matches!(i.kind, Kind::Folder(_))));
+    out.sort_by_key(|(i, hit)| (*hit, !matches!(i.kind, Kind::Folder(_))));
     out.into_iter().map(|(i, _)| i).collect()
 }
 
 const FIND_DEPTH: usize = 6;
 const FIND_MAX: usize = 300;
 
-fn find_in(dir: &Path, words: &[String], kept: &mut Kept, depth: usize, out: &mut Vec<(Item, bool)>) {
+fn find_in(dir: &Path, words: &[String], kept: &mut Kept, depth: usize, out: &mut Vec<(Item, Hit)>) {
     let Ok(entries) = list(dir) else { return };
     for e in entries {
         if out.len() >= FIND_MAX {
@@ -491,15 +538,15 @@ fn find_in(dir: &Path, words: &[String], kept: &mut Kept, depth: usize, out: &mu
         }
         let hit = name_hit(&fold(&e.name), words);
         if e.file {
-            if let Some(plain) = hit {
-                out.push((Item { kind: Kind::Book(kept.pages(&e.path)), path: e.path, name: e.name }, plain));
+            if let Some(hit) = hit {
+                out.push((Item { kind: Kind::Book(kept.pages(&e.path)), path: e.path, name: e.name }, hit));
             }
             continue;
         }
         let kind = hit.and_then(|_| dir_kind(&e.path, 0));
         let book = matches!(kind, Some(Kind::Book(_)));
-        if let Some(kind) = kind {
-            out.push((Item { path: e.path.clone(), name: e.name.clone(), kind }, hit == Some(true)));
+        if let (Some(kind), Some(hit)) = (kind, hit) {
+            out.push((Item { path: e.path.clone(), name: e.name.clone(), kind }, hit));
         }
         // A folder of pictures is a book: nothing in it to find.
         if !book && depth + 1 < FIND_DEPTH {
@@ -1015,6 +1062,37 @@ mod tests {
         // A title that has the letters themselves comes before one that has them as initials.
         assert_eq!(names("ly", &mut kept), ["ly 合集", "樂園"]);
         assert!(names("hzwx", &mut kept).is_empty());
+    }
+
+    #[test]
+    fn books_are_found_by_full_pinyin_between_plain_and_initials_matches() {
+        let d = std::env::temp_dir().join(format!("kpw6-shelf-pinyin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let shelf = d.join("comics");
+        let one = book::tests::zip(&[("1.png", b"a", false)]);
+        for p in ["火影忍者.cbz", "是韩爱你.cbz", "山海经.cbz", "shan 合集.cbz", "长".repeat(80).as_str()]
+        {
+            let f = shelf.join(if p.ends_with(".cbz") { p.to_string() } else { format!("{p}.cbz") });
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, &one).unwrap();
+        }
+        let mut kept = Kept::load(&d.join("kept.tsv"));
+        let names =
+            |q: &str, kept: &mut Kept| -> Vec<String> { find(&shelf, q, kept).into_iter().map(|i| i.name).collect() };
+        // Whole syllables, the last one unfinished, and whole syllables mixed with initials.
+        for q in ["huoying", "huoyingrenzhe", "huoy", "huoyrz", "yingren", "HuoYing"] {
+            assert_eq!(names(q, &mut kept), ["火影忍者"], "{q}");
+        }
+        // Any reading of each character (者: zhe, zhu).
+        assert_eq!(names("renzhu", &mut kept), ["火影忍者"]);
+        assert!(names("huoyingx", &mut kept).is_empty());
+        // As written first, then by whole pinyin, then by initials only.
+        assert_eq!(names("shan", &mut kept), ["shan 合集", "山海经", "是韩爱你"]);
+        // A long title of characters read more than one way: still found, and quickly.
+        let t = std::time::Instant::now();
+        assert_eq!(names(&"zhang".repeat(8), &mut kept).len(), 1);
+        assert!(names(&format!("{}x", "chang".repeat(8)), &mut kept).is_empty());
+        assert!(t.elapsed() < std::time::Duration::from_secs(1));
     }
 
     #[test]
