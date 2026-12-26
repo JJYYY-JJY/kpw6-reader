@@ -1395,8 +1395,9 @@ impl App {
             self.button(Rect::new(w - PAD - 260, y, 260, 120), "登录", T_BTN, Some(Act::Login), true);
             y += 120 + 30;
         }
-        if let Some((dir, b)) = self.last_local() {
-            // A book of the local shelf was read last: that one.
+        if let Some((dir, b, next)) = self.continue_local_in(&shelf::root()) {
+            // A book of the local shelf was read last: that one (the next one, when it was
+            // finished).
             let r = Rect::new(PAD, y, bw, 200);
             ui::fill(&mut self.canvas, r, BLACK);
             let cr = Rect::new(r.x + 20, r.y + 20, 120, 160);
@@ -1404,6 +1405,7 @@ impl App {
             self.cover(&id, &id, cr);
             let tx = cr.x + cr.w + 30;
             let label = match b.progress(Path::new(&self.state)) {
+                _ if next => "继续阅读 · 本地 · 下一本".to_string(),
                 Some((p, n)) => format!("继续阅读 · 本地 · {p}/{n}"),
                 None => "继续阅读 · 本地".to_string(),
             };
@@ -2637,12 +2639,32 @@ impl App {
 
     /// The book of the local shelf read last that is still there, when it was read after any
     /// comic: its folder and itself.
-    fn last_local(&self) -> Option<(PathBuf, shelf::Item)> {
-        let path = shelf::last_read(Path::new(&self.state), &shelf::root())?;
+    fn last_local_in(&self, root: &Path) -> Option<(PathBuf, shelf::Item)> {
+        let path = shelf::last_read(Path::new(&self.state), root)?;
         let dir = path.parent()?.to_path_buf();
         let n = book::open(&[path.to_string_lossy().into_owned()]).ok()?.len();
         let name = path.file_name()?.to_string_lossy().into_owned();
         (n > 0).then_some((dir, shelf::Item { path, name, kind: shelf::Kind::Book(n) }))
+    }
+
+    /// What 继续阅读 goes on with on the shelf at `root`: the book read last, where it was left;
+    /// or, when it was read to the end (`progress::finished`), the next book of its folder (as
+    /// reading on from its last page would), with true. The last book of a folder finished:
+    /// that book still.
+    fn continue_local_in(&self, root: &Path) -> Option<(PathBuf, shelf::Item, bool)> {
+        let (dir, b) = self.last_local_in(root)?;
+        let done = b.progress(Path::new(&self.state)).is_some_and(|(p, n)| crate::progress::finished(p - 1, n));
+        if done {
+            let mut kept = shelf::Kept::load(&self.dir.join("shelf-pages.tsv"));
+            let books = shelf::reading_order(&shelf::scan_kept(&dir, &mut kept).unwrap_or_default());
+            kept.save();
+            let real = |p: &Path| std::fs::canonicalize(p).ok();
+            let at = books.iter().position(|it| real(&it.path) == real(&b.path));
+            if let Some(next) = at.and_then(|i| books.get(i + 1)) {
+                return Some((dir, next.clone(), true));
+            }
+        }
+        Some((dir, b, false))
     }
 
     /// "继续阅读 · 第 3 话 · 12/30 页": where comic `id` was left (its chapter `order`), with the
@@ -3544,8 +3566,9 @@ impl App {
                 Ok(Flow::Redraw(true))
             }
             Act::Continue => {
-                // A local book: its folder of the shelf, and on from where it was left.
-                if let Some((dir, b)) = self.last_local() {
+                // A local book: its folder of the shelf, and on from where it was left (the next
+                // book, when it was finished).
+                if let Some((dir, b, _)) = self.continue_local_in(&shelf::root()) {
                     let root = std::fs::canonicalize(shelf::root()).ok();
                     let title = if Some(dir.as_path()) == root.as_deref() {
                         "本地漫画".to_string()
@@ -7195,6 +7218,39 @@ mod tests {
         save("c", 1, "2.png");
         save("b", 1, "2.png");
         assert_eq!(line(&mut a), "文件夹 · 3 本 · 读完 3 本");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 继续阅读, with the book read last finished: the next book of its folder, from its start;
+    /// with the folder's last book finished, or a book not finished, that book.
+    #[test]
+    fn continue_goes_on_to_the_next_book_when_the_last_was_finished() {
+        let dir = std::env::temp_dir().join(format!("kpw6-continue-next-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let shelf = dir.join("comics");
+        let series = shelf.join("S");
+        std::fs::create_dir_all(&series).unwrap();
+        let z = crate::book::tests::zip(&[("1.png", &b"x"[..], false), ("2.png", &b"y"[..], false)]);
+        for b in ["v1", "v2", "v10"] {
+            std::fs::write(series.join(format!("{b}.cbz")), &z).unwrap();
+        }
+        let a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
+        let save = |b: &str, file: usize| {
+            let arg = series.join(format!("{b}.cbz")).to_string_lossy().into_owned();
+            crate::progress::Progress::new(Path::new(&a.state), &[arg])
+                .save(file, 0, &format!("{b}.cbz:{}.png", file + 1))
+                .unwrap();
+        };
+        let goes = |a: &App| a.continue_local_in(&shelf).map(|(_, b, next)| (b.name, next));
+        save("v1", 0);
+        assert_eq!(goes(&a), Some(("v1.cbz".into(), false)));
+        save("v1", 1);
+        assert_eq!(goes(&a), Some(("v2".into(), true)));
+        // In reading order (v2 before v10), the last one finished: itself.
+        save("v2", 1);
+        assert_eq!(goes(&a), Some(("v10".into(), true)));
+        save("v10", 1);
+        assert_eq!(goes(&a), Some(("v10.cbz".into(), false)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
