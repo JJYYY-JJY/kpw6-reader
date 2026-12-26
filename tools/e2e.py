@@ -416,12 +416,18 @@ def main(argv=None):
             results.append((name, False, str(e)))
             raise
 
+    # The screen taken over by this check's app (kpw6-run.sh started): only then is the rescue
+    # at the end this check's to run.
+    took = []
     try:
         if out("lipc-get-prop com.lab126.powerd state").strip() != "active":
             raise Fail("Kindle 没醒：先点亮屏幕再跑")
         # Downloads wait for the Kindle's Wi-Fi (the fake server is reached over USB all the same).
         if out("cat /sys/class/net/wlan0/operstate 2>/dev/null || echo none").strip() != "up":
             raise Fail("Kindle 的 Wi-Fi 没连上：先连上 Wi-Fi 再跑")
+        # The user's own kpw6 up (reading): left alone, as the rescue at the end would close it.
+        if "lock" in out("ls /var/tmp/kpw6/ 2>/dev/null || true").split():
+            raise Fail("kpw6 正在运行：先在 Kindle 上退出阅读器再跑")
         light0 = out("lipc-get-prop com.lab126.powerd flIntensity").strip()
         wifi0 = out("lipc-get-prop com.lab126.cmd wirelessEnable").strip()
         upload(a.bin)
@@ -433,6 +439,7 @@ def main(argv=None):
         secs = 60 if a.only == "idle" else 600
 
         def launch(log=">"):
+            took.append(True)
             out(f"cd / && {env} setsid sh /mnt/us/kpw6/kpw6-run.sh {DEV_BIN} pica ui --state {DEV_DIR}/progress.txt --secs {secs} {log} {DEV_DIR}/ui.log 2>&1 < /dev/null &")
 
         launch()
@@ -1566,7 +1573,7 @@ def main(argv=None):
             numbers["没法接着跑"] = str(e).splitlines()[0]
     finally:
         # Never leave the screen taken over.
-        if "lock" in out("ls /var/tmp/kpw6/ 2>/dev/null || true").split():
+        if took and "lock" in out("ls /var/tmp/kpw6/ 2>/dev/null || true").split():
             ssh("sh /var/tmp/kpw6/rescue.sh")
         if "light0" in locals() and light0.isdigit():
             ssh(f"lipc-set-prop -i com.lab126.powerd flIntensity {light0}")
