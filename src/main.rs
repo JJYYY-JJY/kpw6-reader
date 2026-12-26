@@ -313,7 +313,9 @@ fn parse(args: &[String]) -> Result<Opts, String> {
 /// A page file read, decoded and made gray; and whether it was in colour.
 /// A page file read, decoded and made gray: whether it was in colour, and the weights its colour
 /// was turned to gray with (img::color; None for plain luma).
-type Source = (Gray, bool, Option<(i32, i32)>);
+/// A decoded page: its gray, whether it is in colour, the weights colour was turned to gray
+/// with, and whether it was turned a quarter turn (a spread, `Opts::rotate`).
+type Source = (Gray, bool, Option<(i32, i32)>, bool);
 
 /// Pages `decode_source` decoded whole (tests count them).
 #[cfg(test)]
@@ -378,11 +380,12 @@ fn decode_source(page: &book::Page, o: &Opts, t: &mut Timings, lap: &mut Instant
         drop(chroma);
         t.lap("color", lap);
     }
-    if o.rotate && pipeline::is_spread(g.w, g.h) {
+    let turned = o.rotate && pipeline::is_spread(g.w, g.h);
+    if turned {
         g = pipeline::rotate_ccw(&g);
         t.lap("rotate", lap);
     }
-    Ok((g, colour, weights))
+    Ok((g, colour, weights, turned))
 }
 
 /// The halves of a spread in reading order, or the whole page.
@@ -435,6 +438,8 @@ struct Made<S = Gray> {
     screens: Vec<S>,
     /// For a long strip, how its screens were made (zoom makes one again from only its rows).
     plan: Option<Arc<StripPlan>>,
+    /// Made from a spread turned a quarter turn (read with the Kindle turned right).
+    turned: bool,
 }
 
 /// How the screens of a long strip are made from its page: what the zoom of one needs to make
@@ -468,13 +473,13 @@ impl Bytes for pipeline::Packed {
 
 impl Made {
     fn all(screens: Vec<Gray>) -> Made {
-        Made { first: 0, total: screens.len(), screens, plan: None }
+        Made { first: 0, total: screens.len(), screens, plan: None, turned: false }
     }
 
     /// Packed for keeping (half the memory).
     fn pack(self) -> Made<pipeline::Packed> {
         let screens = self.screens.iter().map(pipeline::Packed::new).collect();
-        Made { first: self.first, total: self.total, screens, plan: self.plan }
+        Made { first: self.first, total: self.total, screens, plan: self.plan, turned: self.turned }
     }
 }
 
@@ -634,7 +639,7 @@ fn chunk_from_rows(
         t.lap("resample", &mut lap);
         screens.push(finish_screen(s, p.levels, o, t, &mut lap));
     }
-    Ok(Some(Made { first, total, screens, plan: Some(p.clone()) }))
+    Ok(Some(Made { first, total, screens, plan: Some(p.clone()), turned: false }))
 }
 
 /// What of `part` of `page` (decoded as `g`) is shown on a (`w`, `h`) screen: its content
@@ -662,7 +667,7 @@ fn content_box(g: &Gray, part: pipeline::Rect, page: &book::Page, o: &Opts, w: u
 /// the chunk that holds screen `want` (`usize::MAX`: the last).
 fn prepare_from(page: &book::Page, w: usize, h: usize, o: &Opts, t: &mut Timings, want: usize) -> Result<Made, String> {
     let mut lap = Instant::now();
-    let (g, colour, weights) = decode_source(page, o, t, &mut lap)?;
+    let (g, colour, weights, turned) = decode_source(page, o, t, &mut lap)?;
     let parts = page_parts(&g, o);
     let mut pages = Vec::with_capacity(parts.len());
     let mut chunk = None;
@@ -711,10 +716,10 @@ fn prepare_from(page: &book::Page, w: usize, h: usize, o: &Opts, t: &mut Timings
         pages.push(finish(s, levels, t, &mut lap));
     }
     let mut m = match chunk {
-        Some((first, total)) => Made { first, total, screens: pages, plan: None },
+        Some((first, total)) => Made { first, total, screens: pages, plan: None, turned },
         None => Made::all(pages),
     };
-    m.plan = plan;
+    (m.plan, m.turned) = (plan, turned);
     Ok(m)
 }
 
@@ -771,7 +776,7 @@ impl Zoom {
         }
         let mut t = Timings::default();
         let mut lap = Instant::now();
-        let (src, colour, _) = decode_source(&o.pages[file], o, &mut t, &mut lap)?;
+        let (src, colour, _, _) = decode_source(&o.pages[file], o, &mut t, &mut lap)?;
         let rects: Vec<pipeline::Rect> =
             page_parts(&src, o).into_iter().map(|p| content_box(&src, p, &o.pages[file], o, w, h)).collect();
         if let [r] = rects[..] {
@@ -1569,7 +1574,11 @@ impl<'a> Reader<'a> {
             }
             if let Some(f) = &self.fonts {
                 let label = page_label(p.0, o.pages.len());
-                stamp_corner(&mut self.shown, f, &label);
+                if pages.turned {
+                    stamp_corner_turned(&mut self.shown, f, &label);
+                } else {
+                    stamp_corner(&mut self.shown, f, &label);
+                }
                 // Under test (the device check), what the corner says.
                 if std::env::var_os("KPW6_TAP_FIFO").is_some() {
                     outln!("page number {label}");
@@ -2087,6 +2096,25 @@ fn stamp_corner(g: &mut Gray, f: &ui::Fonts, text: &str) {
     let r = ui::Rect::new(g.w - bw, g.h - bh, bw, bh);
     ui::fill(g, r, 255);
     f.draw(g, r.x + pad, r.y + pad / 2 + 2, size, 0, text, r);
+}
+
+/// `stamp_corner` for a screen made from a spread turned a quarter turn: the box turned with
+/// the picture, at the bottom right as it is read with the Kindle turned right (the screen's
+/// top right).
+fn stamp_corner_turned(g: &mut Gray, f: &ui::Fonts, text: &str) {
+    let mut label = Gray::new(g.h.min(400), g.w.min(200), 128);
+    stamp_corner(&mut label, f, text);
+    // Only the box (bottom right of `label`), turned: its top goes to the left.
+    let turned = pipeline::rotate_ccw(&label);
+    let (bw, bh) = (
+        (0..turned.w).rev().take_while(|&x| turned.px[x] != 128).count(),
+        (0..turned.h).take_while(|&y| turned.px[y * turned.w + turned.w - 1] != 128).count(),
+    );
+    for y in 0..bh.min(g.h) {
+        for x in 0..bw.min(g.w) {
+            g.px[y * g.w + g.w - bw + x] = turned.px[y * turned.w + turned.w - bw + x];
+        }
+    }
 }
 
 /// Page file `file` (0-based) has to be downloaded first: a small box at the bottom says so (DU,
@@ -3137,6 +3165,43 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A spread turned a quarter turn (设置 → 横向跨页 → 转 90°): held so that it is upright
+    /// (the Kindle turned right), the page number reads that way up too, at the bottom right as
+    /// the reader sees it: the screen's top right corner, turned with the picture.
+    #[test]
+    fn the_page_number_turns_with_a_turned_spread() {
+        let dir = std::env::temp_dir().join(format!("kpw6-pagenum-turned-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("spread.png");
+        ui::write_png(&Gray { w: 1600, h: 1100, px: vec![128; 1600 * 1100] }, f.to_str().unwrap()).unwrap();
+        let args: Vec<String> =
+            [f.to_str().unwrap(), "--rotate-spreads", "--page-number", "--no-crop", "--dither", "none"]
+                .map(String::from)
+                .to_vec();
+        let o = parse(&args).unwrap();
+        struct Seen(Gray);
+        impl Screen for Seen {
+            fn present(&mut self, g: &Gray, _: u8, _: bool, _: bool) -> Result<f64, String> {
+                self.0 = g.clone();
+                Ok(0.0)
+            }
+        }
+        let d = &mut Seen(Gray { w: 0, h: 0, px: Vec::new() });
+        Reader::new(&o, 1272, 1696).show(d, (0, 0), true, false).unwrap();
+        let g = &d.0;
+        assert!(g.h > g.w, "turned: {}x{}", g.w, g.h);
+        // The white box: where, and its shape (the text runs down the screen).
+        let white: Vec<(usize, usize)> =
+            (0..g.h).flat_map(|y| (0..g.w).map(move |x| (x, y))).filter(|&(x, y)| g.px[y * g.w + x] > 240).collect();
+        assert!(!white.is_empty(), "no page number");
+        let (x0, x1) = (white.iter().map(|p| p.0).min().unwrap(), white.iter().map(|p| p.0).max().unwrap());
+        let (y0, y1) = (white.iter().map(|p| p.1).min().unwrap(), white.iter().map(|p| p.1).max().unwrap());
+        assert_eq!((x1, y0), (g.w - 1, 0), "box at {x0}..{x1} x {y0}..{y1}");
+        assert!(y1 - y0 > x1 - x0, "box {}x{}: not turned", x1 - x0 + 1, y1 - y0 + 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     fn strip_file(dir: &Path, name: &str, w: usize, h: usize, lo: usize, paper: u8) -> std::path::PathBuf {
         let px = (0..w * h)
             .map(|i| {
@@ -3163,6 +3228,7 @@ mod tests {
             total: 40,
             screens: (first..first + n).map(g).collect(),
             plan: None,
+            turned: false,
         };
         let ids = |m: &Made| (m.first, m.screens.iter().map(|s| s.px[0] as usize).collect::<Vec<_>>());
         let c = STRIP_CHUNK;
