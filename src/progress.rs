@@ -197,6 +197,14 @@ pub fn keys(path: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Whether a book of `files` page files left on file `file` (0-based) was read to its end:
+/// its place is its last file (either half of a last page that is a spread split in two, as the
+/// reader shows it; the reader goes on to the next book from there). One rule for the shelf's
+/// 读完 and its count of finished books.
+pub fn finished(file: usize, files: usize) -> bool {
+    files > 0 && file + 1 >= files
+}
+
 /// Where a saved position lands in the current list of page names: the same index if the name
 /// still matches, else wherever that name moved to, else nowhere.
 pub fn resolve(saved: &Saved, names: &[String]) -> Option<(usize, usize)> {
