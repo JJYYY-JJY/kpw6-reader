@@ -64,6 +64,9 @@ jobs:
       # so the generated pages do not change what those test.
       - run: sudo apt-get install -y -q --no-install-recommends python3-pil && python3 tools/gen_testpages.py >/dev/null
       - run: cargo build --locked && sh tools/test-pica-cli.sh
+      # The on-device test itself, as far as it can run without a Kindle: the log lines and
+      # buttons it uses exist, and a failed run puts the Kindle back as it was.
+      - run: python3 -I tools/test_e2e.py
 
   # The scripts that run on the Kindle (busybox sh, so POSIX sh only), and kpw6-run.sh's behaviour.
   shellcheck:
