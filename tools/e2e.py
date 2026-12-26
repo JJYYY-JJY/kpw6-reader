@@ -62,6 +62,11 @@ def setup_console():
 REPO = "JJYYY-JJY/kpw6-reader"
 
 
+def slurp(path):
+    with open(path, "rb") as f:
+        return f.read()
+
+
 def build():
     """`cargo kbuild`. Its zig is the one on PATH, else the one pip installed (ziglang): where
     no `python3 -m ziglang` works (Windows has `py` and `python`), cargo-zigbuild is told where
@@ -121,6 +126,7 @@ NAMES = {
     "login screen": "登录界面",
     "quit": "退出",
     "kindle ui back": "Kindle 界面恢复",
+    "crop pages": "裁边、黑边、跨页中缝",
     "touch by hand": "手指点按和滑动",
 }
 
@@ -130,8 +136,48 @@ MANUAL = [
     ("下载时插 USB", "测完后拔掉 USB，在哔咔里开始下载一部漫画，再插上电脑选“传输文件”，过一会儿拔掉",
      "插着时不死机，拔掉后下载接着走，已下载里能看"),
     ("看截图", "打开输出文件夹里的截图",
-     "shelf-finished：第 10 卷标着“读完”；kindle-home：是 Kindle 自己的主页；page-*：没有残影、白边裁得对"),
+     "shelf-finished：第 10 卷标着“读完”；kindle-home：是 Kindle 自己的主页；page-*：没有残影、白边裁得对；"
+     "crop-*：前 9 页画面一样大、第 9 页左边没有黑条、最后两张各是跨页的完整一半"),
 ]
+
+
+# The crop book (tools/gen_testpages.py crop_pages): where its spread's pages meet.
+CROP_FOLD = 1860
+CROP_PAGES = [f"crop{k:02d}.png" for k in range(1, 11)]
+
+
+def crops(text):
+    """The "crop NAME PART/PARTS: X Y W H of W H" lines of a run: (name, part) → (x, y, w, h)."""
+    got = {}
+    for m in re.finditer(r"^crop (\S+) (\d+)/\d+: (\d+) (\d+) (\d+) (\d+) of \d+ \d+$", text, re.M):
+        got[(m.group(1), int(m.group(2)))] = tuple(int(m.group(k)) for k in range(3, 7))
+    return got
+
+
+def crop_check(first, second):
+    """The crop book read twice (`kpw6 sim`, the same --state): (ok, what was seen). The second
+    time its 9 pages share one size (the typical box learned the first time; a page number or a
+    short last row no longer changes it), page 9's dark scan edge is cut, and the spread is
+    split at its gap (60 px right of its middle), each half a whole page."""
+    a, b = crops(first), crops(second)
+    pages = [(n, 1) for n in CROP_PAGES[:9]]
+    if any(p not in a or p not in b for p in pages) or (CROP_PAGES[9], 2) not in b:
+        return False, f"不是每页都有裁剪记录：第一次 {len(a)} 个，第二次 {len(b)} 个"
+    sizes = [b[p][2:] for p in pages]
+    w0, h0 = sizes[0]
+    if any(abs(w - w0) > 2 or abs(h - h0) > 2 for w, h in sizes):
+        return False, "第二次各页大小不一样：" + "、".join(f"{w}×{h}" for w, h in sizes)
+    if len({s[1] for s in (a[p][2:] for p in pages)}) < 2:
+        return False, "第一次各页就一样大：样页里的页码没起作用"
+    x9 = b[(CROP_PAGES[8], 1)][0]
+    if x9 < 40:
+        return False, f"第 9 页的扫描黑边没裁掉（从 x={x9} 起）"
+    halves = [b[(CROP_PAGES[9], k)] for k in (1, 2)]
+    right = next((r for r in halves if r[0] >= CROP_FOLD - 5), None)
+    left = next((r for r in halves if r[0] < CROP_FOLD - 5), None)
+    if not right or not left or right[0] > CROP_FOLD + 10 or left[0] + left[2] < CROP_FOLD - 10:
+        return False, f"跨页没拆在中缝（{CROP_FOLD}）：{halves}"
+    return True, f"9 页都是 {w0}×{h0}，黑边页从 x={x9} 起，跨页拆在 {right[0]}"
 
 
 def summary(results, steps, numbers, manual_done, out_dir):
@@ -193,13 +239,13 @@ def shelf_tar(gen):
                     zf.write(os.path.join(gen, p), f"{k + 1:03d}.{p.rsplit('.', 1)[1]}")
             add(f"系列 A/{vol}.cbz", z.getvalue())
         for k, p in enumerate(["page_tall.jpg", "strip.jpg", "dark.jpg"]):
-            add(f"图片书 第1话/{k + 1:02d}.{p.rsplit('.', 1)[1]}", open(os.path.join(gen, p), "rb").read())
+            add(f"图片书 第1话/{k + 1:02d}.{p.rsplit('.', 1)[1]}", slurp(os.path.join(gen, p)))
         add("坏的.cbz", b"not a zip")
     return buf.getvalue()
 
 
 def upload(path):
-    data = open(path, "rb").read()
+    data = slurp(path)
     want = hashlib.md5(data).hexdigest()
     have = out(f"md5sum {DEV_BIN} 2>/dev/null || true").split(" ")[0]
     if have != want:
@@ -317,7 +363,8 @@ class App:
         rc, png, e = ssh(f"{DEV_BIN} fbshot /var/tmp/kpw6-e2e.png && cat /var/tmp/kpw6-e2e.png; rm -f /var/tmp/kpw6-e2e.png")
         if rc != 0 or not png.startswith(b"\x89PNG"):
             raise Fail(f"fbshot: {e.strip()}")
-        open(dest, "wb").write(png)
+        with open(dest, "wb") as f:
+            f.write(png)
         return dest
 
 
@@ -350,7 +397,7 @@ def main(argv=None):
     for f in os.listdir(a.out):
         if f.endswith(".png"):
             os.remove(os.path.join(a.out, f))
-    if not os.path.exists(os.path.join(ROOT, "testdata/generated/page_tall.jpg")):
+    if not all(os.path.exists(os.path.join(ROOT, "testdata", "generated", f)) for f in ("page_tall.jpg", "crop10.png")):
         subprocess.run([sys.executable, "-I", os.path.join(ROOT, "tools/gen_testpages.py")], check=True)
     server = subprocess.Popen([sys.executable, "-I", os.path.join(ROOT, "tools/fake_pica.py"), "--host", a.host, "--port", str(a.port)], stdout=subprocess.PIPE)
     server.stdout.readline()
@@ -1462,6 +1509,32 @@ def main(argv=None):
                 raise Fail("kpw6-run.sh's lock left behind")
             app.shot("kindle-home")
 
+        def crop_pages():
+            # The crop book (no screen: `kpw6 sim`), read twice with its own places: one size
+            # for its pages the second time, the dark edge cut, the spread split at its gap.
+            # Then made as the reader shows it (`kpw6 render`), for a person to look at.
+            gen = os.path.join(ROOT, "testdata", "generated")
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode="w") as t:
+                for name in CROP_PAGES:
+                    t.add(os.path.join(gen, name), f"crop-book/{name}")
+            rc, _, e = ssh(f"rm -rf {DEV_DIR}/crop && mkdir -p {DEV_DIR}/crop && tar -C {DEV_DIR}/crop -xf -", data=buf.getvalue(), timeout=300)
+            if rc != 0:
+                raise Fail(f"crop book upload: {e.strip()}")
+            book, state = f"{DEV_DIR}/crop/crop-book", f"{DEV_DIR}/crop/state.txt"
+            runs = [out(f"{DEV_BIN} sim {book} --state {state} --from-start --script {'f' * 11} --pause-ms 0 --refresh-ms 1 2>&1", timeout=300)
+                    for _ in range(2)]
+            ok, info = crop_check(*runs)
+            numbers["裁边"] = info
+            if not ok:
+                raise Fail(info)
+            out(f"{DEV_BIN} render {book} --state {state} --out {DEV_DIR}/crop/shots 2>&1", timeout=300)
+            for name in out(f"ls {DEV_DIR}/crop/shots").split():
+                rc, png, _ = ssh(f"cat {DEV_DIR}/crop/shots/{name}")
+                if rc == 0 and png.startswith(b"\x89PNG"):
+                    with open(os.path.join(a.out, f"crop-{name}"), "wb") as f:
+                        f.write(png)
+
         def just_quit():
             app.tap_act("Quit")
             end = time.time() + 20
@@ -1483,7 +1556,7 @@ def main(argv=None):
                          ("next chapter", next_chapter), ("continue", resume), ("categories", categories), ("local shelf", local_shelf),
                          ("shelf search + finished + journal", shelf_more), ("long reading", long_reading), ("settings", settings),
                          ("downloads", downloads), ("wifi off and on", wifi_off_and_on), ("search", search), ("login screen", login), ("quit", quit_),
-                         ("kindle ui back", kindle_ui_back)]
+                         ("crop pages", crop_pages), ("kindle ui back", kindle_ui_back)]
 
         for name, fn in steps:
             step(name, fn)

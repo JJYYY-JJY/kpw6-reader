@@ -10,6 +10,11 @@ Writes to testdata/generated/:
                                           paper (~232) and gray ink (~40) (auto-levels)
   color.jpg                               1200x1704 colour page: isoluminant red/green, skin,
                                           sky, coloured line art and text (colour-to-gray)
+  crop01.png .. crop10.png                a book for the crop (device check): pages with
+                                          mirrored white margins, most with a page number under
+                                          the art, one with a shorter last row, one with a
+                                          scanner's dark edge down its left, and a spread whose
+                                          narrow gap between the pages is 60 px right of its middle
 Each page has: panel borders, screentone (halftone dots at 45°, several densities and
 line frequencies), smooth gradients, fine hatching, solid black, and text.
 """
@@ -90,6 +95,39 @@ def page(w, h, label, dark=False):
     d.ellipse((w * 0.35, h * 0.30, w * 0.65, h * 0.40), fill=paper, outline=ink, width=max(2, round(4 * s)))
     d.text((w * 0.40, h * 0.34), label, fill=ink, font=font(round(40 * s)))
     return img
+
+
+# The crop book's spread: where its pages meet (60 px right of the middle of 3600).
+CROP_FOLD = 1860
+
+
+def crop_pages():
+    """The crop book: (name, image). Pages of 1800x2560 with the art (1560 wide) 140 px in from
+    the outer side and 100 from the inner one, alternating as facing pages do."""
+    out = []
+    for k in range(1, 10):
+        odd = k % 2 == 1
+        short = 220 if k == 4 else 0
+        art = page(1560, 2320 - short, f"crop {k}")
+        img = Image.new("L", (1800, 2560), 255)
+        img.paste(art, (140 if odd else 100, 120))
+        d = ImageDraw.Draw(img)
+        if k in (2, 3, 5, 6, 7, 8):
+            # A page number under the art.
+            d.text((880, 2470), str(k + 10), fill=0, font=font(48))
+        if k == 9:
+            # The scanner's lid down the left side, white paper inside it.
+            d.rectangle((0, 0, 39, 2559), fill=25)
+        out.append((f"crop{k:02d}.png", img))
+    # The pages' panels 6 px either side of the fold: split in the middle, the left page would
+    # lose 54 px of its art to the right half.
+    spread = Image.new("L", (3600, 2560), 255)
+    left = page(1800, 2320, "crop spread L").crop((0, 0, 1800 - 1800 // 30, 2320))
+    right = page(1794, 2320, "crop spread R").crop((1794 // 30, 0, 1794, 2320))
+    spread.paste(left, (CROP_FOLD - 6 - left.width, 120))
+    spread.paste(right, (CROP_FOLD + 6, 120))
+    out.append(("crop10.png", spread))
+    return out
 
 
 def scan_like(img, paper=232, ink=40, noise=5, seed=1):
@@ -178,6 +216,8 @@ def main():
     for k in range(5):
         strip.paste(page(800, 1300, f"strip {k + 1}/5"), (0, k * 1380))
     strip.convert("RGB").save(OUT / "strip.jpg", quality=85, subsampling=2)
+    for name, img in crop_pages():
+        img.save(OUT / name)
     for p in sorted(OUT.iterdir()):
         print(f"{p.name}: {p.stat().st_size // 1024} KiB")
 
