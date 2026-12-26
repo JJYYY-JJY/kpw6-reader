@@ -1652,8 +1652,11 @@ impl Bookmark {
 
     fn save(&self, o: &Opts, p: Pos) {
         if let (Some(b), Some(page)) = (&self.0, o.pages.get(p.0)) {
-            if let Err(e) = b.save(p.0, p.1, &page.name()) {
-                elog!("progress not saved: {e}");
+            let t = Instant::now();
+            match b.save(p.0, p.1, &page.name()) {
+                Err(e) => elog!("progress not saved: {e}"),
+                // For the device test: what a page turn's write costs on the Kindle's flash.
+                Ok(()) => outln!("progress saved {:.1}ms", t.elapsed().as_secs_f64() * 1e3),
             }
         }
     }

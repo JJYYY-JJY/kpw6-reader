@@ -107,6 +107,24 @@ Kindle Paperwhite 6（Bellatrix4 / MTK HWTCON）上的独立漫画阅读引擎�
 - JPEG 解码用 libjpeg-turbo 3.2.1（build.rs 直接编译解码部分 + Arm Neon，不需要 CMake），
   色度只做熵解码（不做 IDCT/上采样）；没有别的解码在跑时，大页由两个核各解一段
 
+## 真机检查
+
+改完代码后，在电脑上（Kindle 用 USB 网络连着，`ssh kindle` 能登进去，屏幕亮着，Wi-Fi 连着）跑一条命令：
+
+```
+python3 -I tools/e2e.py --build --manual
+```
+
+- 它先编好 Kindle 版，拷到 Kindle 上自己的测试文件夹（`/mnt/us/kpw6/e2e`），用电脑上的假哔咔服务器，
+  模拟点按把各个功能走一遍并截图：阅读、放大、书签、书架搜索、读完标记、翻页时存进度的耗时、
+  翻 200 页后的内存、下载、Wi-Fi 关了再开、退出后 Kindle 自己的界面回来。
+- 你的书、账号、进度和书签都不碰。跑完（哪怕中途出错）会还原前光、Wi-Fi 和 Kindle 的界面，
+  删掉测试文件夹；想留着看就加 `--keep`。
+- `--manual` 会在中途提示你用手指点一下、滑一下；不加就跳过这项。
+- 最后打一段中文小结：自动检查哪些过了、哪些没过，几个数字，还有要你自己看或动手的几件事
+  （下载时插 USB、看几张截图）。截图和日志在 `target/e2e`。
+- 不连 Kindle 时，`python3 -I tools/test_e2e.py` 检查这个脚本本身（CI 里也跑）。
+
 ## 第三方代码
 
 - rustls + ring（Apache-2.0/ISC/MIT）、ureq、serde_json、png、ab_glyph（MIT/Apache-2.0）、webpki-roots（Mozilla 根证书，CDLA-Permissive-2.0）

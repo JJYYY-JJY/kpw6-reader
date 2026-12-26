@@ -1,0 +1,224 @@
+#!/usr/bin/env python3
+"""What of tools/e2e.py can be checked without a Kindle (run in CI):
+
+1. Every log line it waits for is one the app can print: the start of each pattern is the start
+   of an outln!/elog! format in src/ (a renamed or reworded line would make the device run time
+   out instead of failing here).
+2. Every button it taps is one the app has: the name before "(" is a variant of the app's Act,
+   or of the menu's Hit or TocHit.
+3. A run on a "Kindle" that never shows the app (ssh answered here) fails cleanly: the summary
+   is in Chinese and says what did not run, and the light, the Wi-Fi, the screen and the test
+   folder are put back; nothing outside the test folder, its binary and /var/tmp is removed or
+   written.
+4. A Kindle without Wi-Fi is told so before anything runs.
+
+    python3 -I tools/test_e2e.py
+"""
+import contextlib
+import hashlib
+import io
+import os
+import re
+import socket
+import sys
+import tempfile
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "tools"))
+import e2e  # noqa: E402
+
+SRC = os.path.join(ROOT, "src")
+def read(path, mode="r"):
+    with open(path, mode, **({} if "b" in mode else {"encoding": "utf-8"})) as f:
+        return f.read()
+
+
+E2E = read(os.path.join(ROOT, "tools", "e2e.py"))
+
+
+def rust_sources():
+    for d, _, files in os.walk(SRC):
+        for f in files:
+            if f.endswith(".rs"):
+                yield read(os.path.join(d, f))
+
+
+def literal_prefix(s, fmt=False):
+    """The text a pattern (or a format string) starts with, up to its first special part."""
+    s = s[1:] if s.startswith("^") else s
+    stop = "{" if fmt else "\\([.*+?{$|"
+    for i, c in enumerate(s):
+        if c in stop:
+            return s[:i]
+    return s
+
+
+def could_start(fmt, text):
+    """Whether a line printed by Rust format `fmt` can start with `text`: its literal parts
+    match, and each {...} takes any run of characters."""
+    parts = re.split(r"(\{[^{}]*\})", fmt.replace("{{", "\0").replace("}}", "\1"))
+    parts = [p.replace("\0", "{").replace("\1", "}") for p in parts if p]
+
+    def go(i, t):
+        if not t:
+            return True
+        if i == len(parts):
+            return False
+        p = parts[i]
+        if p.startswith("{") and p.endswith("}") and len(p) >= 2:
+            return any(go(i + 1, t[k:]) for k in range(len(t) + 1))
+        if t.startswith(p):
+            return go(i + 1, t[len(p):])
+        return p.startswith(t)
+
+    return go(0, text)
+
+
+class Patterns(unittest.TestCase):
+    def test_waited_lines_are_printed_by_the_app(self):
+        formats = set()
+        for text in rust_sources():
+            for m in re.finditer(r'\b(?:outln|elog)!\(\s*"((?:[^"\\]|\\.)*)"', text):
+                # A format that starts with a value could print anything: it tells nothing.
+                if len(literal_prefix(m.group(1), fmt=True)) >= 3:
+                    formats.add(m.group(1).replace('\\"', '"'))
+        waited = re.findall(r'wait\(\s*r?f?r?"((?:[^"\\]|\\.)*)"', E2E) + re.findall(r"wait\(\s*r?f?r?'((?:[^'\\]|\\.)*)'", E2E)
+        # And the lines it looks for in the log itself (re.findall/re.search on "^...").
+        waited += re.findall(r're\.(?:findall|search)\(\s*rf?"(\^(?:[^"\\]|\\.)*)"', E2E)
+        self.assertGreater(len(waited), 100)
+        missing = []
+        for w in waited:
+            p = literal_prefix(w)
+            if len(p) < 3:
+                continue
+            if not any(could_start(f, p) for f in formats):
+                missing.append(w)
+        self.assertEqual(missing, [], "lines e2e.py waits for that the app never prints")
+
+    def test_tapped_buttons_exist(self):
+        variants = set()
+        for text in rust_sources():
+            for m in re.finditer(r"\benum (?:Act|Hit|TocHit) \{(.*?)\n\}", text, re.S):
+                variants.update(re.findall(r"^\s+([A-Z][A-Za-z0-9]*)\b", m.group(1), re.M))
+        self.assertIn("ShelfSearch", variants)
+        names = re.findall(r'tap_(?:act|menu|toc)\(\s*f?\'([^\']+)\'', E2E) + re.findall(r'tap_(?:act|menu|toc)\(\s*f?"([^"]+)"', E2E)
+        names += re.findall(r'"(\w+\(\d+\))" (?:not )?in app\.\w+\(\)', E2E)
+        self.assertGreater(len(names), 50)
+        unknown = sorted({n for n in names if re.match(r"[A-Za-z]\w*", n) and re.match(r"\w+", n).group(0) not in variants})
+        self.assertEqual(unknown, [], "buttons e2e.py taps that the app does not have")
+
+
+class FakeKindle:
+    """ssh answered here: a Kindle that is awake with its Wi-Fi up, on which the app never
+    shows its first screen."""
+
+    def __init__(self, binary, wifi="up"):
+        self.md5 = hashlib.md5(read(binary, "rb")).hexdigest()
+        self.wifi = wifi
+        self.calls = []
+
+    def ssh(self, cmd, data=None, timeout=120):
+        self.calls.append(cmd)
+        answers = {
+            "lipc-get-prop com.lab126.powerd state": "active",
+            "lipc-get-prop com.lab126.powerd flIntensity": "12",
+            "lipc-get-prop com.lab126.cmd wirelessEnable": "1",
+        }
+        if cmd in answers:
+            return 0, (answers[cmd] + "\n").encode(), ""
+        if cmd.startswith("md5sum "):
+            return 0, f"{self.md5}  x\n".encode(), ""
+        if "operstate" in cmd:
+            return 0, (self.wifi + "\n").encode(), ""
+        return 0, b"", ""
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+class Run(unittest.TestCase):
+    def run_e2e(self, kindle, out_dir, binary):
+        never = lambda self, pattern, timeout=30, after=0: (_ for _ in ()).throw(e2e.Fail(f"timed out waiting for /{pattern}/"))
+        old = (e2e.ssh, e2e.App.wait)
+        e2e.ssh, e2e.App.wait = kindle.ssh, never
+        printed = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(printed), self.assertRaises(SystemExit) as done:
+                e2e.main(["--host", "127.0.0.1", "--port", str(free_port()), "--bin", binary, "--out", out_dir])
+        finally:
+            e2e.ssh, e2e.App.wait = old
+        return done.exception.code, printed.getvalue()
+
+    def check_safe(self, calls):
+        allowed = (e2e.DEV_DIR, e2e.DEV_BIN, "/var/tmp/")
+        for c in calls:
+            for m in re.finditer(r"(?:rm -r?f|mv -f|mv|cat >|>|mkfifo|tar -C) +((?:\S+ ?)+)", c):
+                for path in m.group(1).split():
+                    if path.startswith("/") and path != "/dev/null":
+                        self.assertTrue(path.startswith(allowed), f"{c!r} touches {path}")
+
+    def test_a_failed_run_puts_everything_back(self):
+        with tempfile.TemporaryDirectory() as t:
+            binary = os.path.join(t, "kpw6")
+            with open(binary, "wb") as f:
+                f.write(b"\x7fELF test")
+            kindle = FakeKindle(binary)
+            code, text = self.run_e2e(kindle, os.path.join(t, "out"), binary)
+        self.assertEqual(code, 1)
+        self.assertIn("== kpw6 真机检查 ==", text)
+        self.assertIn("✗ 启动", text)
+        self.assertIn("Kindle 界面恢复：没跑", text)
+        self.assertIn("需要人看或动手：", text)
+        self.assertIn("下载时插 USB", text)
+        calls = kindle.calls
+        put_back = [
+            "sh /var/tmp/kpw6/rescue.sh",
+            "lipc-set-prop -i com.lab126.powerd flIntensity 12",
+            "lipc-set-prop com.lab126.cmd wirelessEnable 1",
+            f"rm -f {e2e.FIFO}",
+            f"rm -rf {e2e.DEV_DIR} {e2e.DEV_BIN} {e2e.DEV_BIN}.tmp",
+        ]
+        # (The rescue runs only while kpw6-run.sh's lock is there: here it never was.)
+        for c in put_back[1:]:
+            self.assertIn(c, calls)
+        self.check_safe(calls)
+        # The app ran with its own folder for every state file.
+        launch = next(c for c in calls if "kpw6-run.sh" in c)
+        self.assertIn(f"KPW6_PICA_DIR={e2e.DEV_DIR}", launch)
+        self.assertIn(f"--state {e2e.DEV_DIR}/progress.txt", launch)
+        self.assertIn(f"KPW6_SHELF={e2e.DEV_DIR}/shelf", launch)
+
+    def test_no_wifi_is_said_first(self):
+        with tempfile.TemporaryDirectory() as t:
+            binary = os.path.join(t, "kpw6")
+            with open(binary, "wb") as f:
+                f.write(b"\x7fELF test")
+            kindle = FakeKindle(binary, wifi="down")
+            code, text = self.run_e2e(kindle, os.path.join(t, "out"), binary)
+        self.assertEqual(code, 1)
+        self.assertIn("Wi-Fi 没连上", text)
+        self.assertNotIn("✓", text)
+        self.check_safe(kindle.calls)
+
+
+class Summary(unittest.TestCase):
+    def test_summary_reads_in_chinese(self):
+        steps = [("start", None), ("long reading", None), ("quit", None)]
+        results = [("start", True, "3.1s"), ("long reading", False, "memory grew from 1 KB to 40000 KB\nmore")]
+        text = e2e.summary(results, steps, {"长时间阅读": "翻 200 页"}, {"手指点按和滑动"}, "/tmp/x")
+        self.assertIn("自动检查：3 项，通过 1 项，没过 2 项", text)
+        self.assertIn("✓ 启动（3.1s）", text)
+        self.assertIn("✗ 长时间阅读的内存：memory grew from 1 KB to 40000 KB", text)
+        self.assertNotIn("more", text)
+        self.assertIn("- 退出：没跑", text)
+        self.assertIn("长时间阅读：翻 200 页", text)
+        self.assertNotIn("手指点按和滑动：", text)
+        self.assertIn("1. 下载时插 USB", text)
+
+
+if __name__ == "__main__":
+    unittest.main()

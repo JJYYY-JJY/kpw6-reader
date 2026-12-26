@@ -3,13 +3,20 @@
 tools/fake_pica.py from this computer, driven by synthetic taps (KPW6_TAP_FIFO: they reach only
 the app, never the Kindle's own UI), with screenshots (`kpw6 fbshot`) saved for review.
 
-Needs `ssh kindle` over USB networking (this computer at --host), the Kindle awake and no
-device passcode. It draws on the Kindle (through dist/kpw6-run.sh, which gives the screen back).
-Uses its own data directory on the Kindle: the real account, cache and reading positions are
-never touched.
+Needs `ssh kindle` over USB networking (this computer at --host), the Kindle awake, its
+Wi-Fi able to come on (a network it knows) and no device passcode. It draws on the Kindle
+(through dist/kpw6-run.sh, which gives the screen back). Uses its own data directory and binary
+on the Kindle, both removed at the end (--keep keeps them): the real account, books, cache,
+reading positions and bookmarks are never touched. The front light and Wi-Fi are put back as
+they were, and the Kindle's own screen too, whatever happens.
 
-    python3 -I tools/e2e.py [--bin target/armv7-unknown-linux-musleabihf/release/kpw6] [--out DIR]
+    python3 -I tools/e2e.py [--build] [--manual] [--keep] [--bin ...] [--out DIR]
+    --build   build the Kindle binary first (cargo kbuild)
+    --manual  also the checks that need a person (prompts on this computer)
     KINDLE_LOCK=/path/to/lockfile serialises ssh with other device users (flock).
+
+It ends with a short summary in Chinese: the automatic checks, and what a person still has to
+look at or do.
 """
 import argparse
 import hashlib
@@ -33,6 +40,64 @@ W, H = 1272, 1696
 
 class Fail(Exception):
     pass
+
+
+# What each step is called in the summary.
+NAMES = {
+    "start": "启动",
+    "ranking + swipe": "排行榜和滑动翻页",
+    "comic": "漫画详情和评论",
+    "fav, author, tag, download": "收藏、作者、标签、下载",
+    "read + back": "阅读、放大、书签、跳页",
+    "next chapter": "下一话",
+    "continue": "继续阅读",
+    "categories": "分类",
+    "local shelf": "本地书架",
+    "shelf search + finished + journal": "书架搜索、读完标记、进度日志",
+    "long reading": "长时间阅读的内存",
+    "settings": "设置",
+    "downloads": "下载",
+    "wifi off and on": "Wi-Fi 关了再开",
+    "search": "哔咔搜索",
+    "login screen": "登录界面",
+    "quit": "退出",
+    "kindle ui back": "Kindle 界面恢复",
+    "touch by hand": "手指点按和滑动",
+}
+
+# What only a person can check: (name, what to do, how to know it is right).
+MANUAL = [
+    ("手指点按和滑动", "跑的时候加 --manual，按电脑上的提示用手指点一下、滑一下", "脚本会看到翻页并记成通过"),
+    ("下载时插 USB", "测完后拔掉 USB，在哔咔里开始下载一部漫画，再插上电脑选“传输文件”，过一会儿拔掉",
+     "插着时不死机，拔掉后下载接着走，已下载里能看"),
+    ("看截图", "打开输出文件夹里的截图",
+     "shelf-finished：第 10 卷标着“读完”；kindle-home：是 Kindle 自己的主页；page-*：没有残影、白边裁得对"),
+]
+
+
+def summary(results, steps, numbers, manual_done, out_dir):
+    """The summary in Chinese: automatic checks (passed, failed, not run), the numbers worth
+    knowing, then what a person still has to look at or do."""
+    lines = ["", "== kpw6 真机检查 =="]
+    ran = {name for name, _, _ in results}
+    ok = sum(1 for _, good, _ in results if good)
+    lines.append(f"自动检查：{len(steps)} 项，通过 {ok} 项" + ("" if ok == len(steps) else f"，没过 {len(steps) - ok} 项"))
+    for name, good, info in results:
+        label = NAMES.get(name, name)
+        lines.append(f"  {'✓' if good else '✗'} {label}" + (f"（{info}）" if good else f"：{info.splitlines()[0] if info else ''}"))
+    for name, _ in steps:
+        if name not in ran:
+            lines.append(f"  - {NAMES.get(name, name)}：没跑（前面一项没过）")
+    if numbers:
+        lines.append("数字：")
+        lines.extend(f"  {k}：{v}" for k, v in numbers.items())
+    left = [m for m in MANUAL if m[0] not in manual_done]
+    if left:
+        lines.append("需要人看或动手：")
+        for i, (name, do, right) in enumerate(left, 1):
+            lines.append(f"  {i}. {name}：{do}。对的话：{right}。")
+    lines.append(f"截图和日志在 {out_dir}")
+    return "\n".join(lines)
 
 
 def ssh(cmd, data=None, timeout=120):
@@ -197,14 +262,20 @@ class App:
         return dest
 
 
-def main():
+def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--bin", default=os.path.join(ROOT, "target/armv7-unknown-linux-musleabihf/release/kpw6"))
     ap.add_argument("--host", default="192.168.15.201")
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--out", default=os.path.join(ROOT, "target", "e2e"))
     ap.add_argument("--only", choices=["idle", "start", "queue", "resume"], help="idle: with --secs 60, a slow download keeps the app up past it (about 4 min); start: start and quit (startup timing); queue: queued downloads move on while reading; resume: downloads left at quit go on at the next start")
-    a = ap.parse_args()
+    ap.add_argument("--build", action="store_true", help="build the Kindle binary first (cargo kbuild)")
+    ap.add_argument("--manual", action="store_true", help="also the checks that need a person's hands")
+    ap.add_argument("--keep", action="store_true", help="keep the test folder and binary on the Kindle")
+    ap.add_argument("--turns", type=int, default=200, help="page turns of the long reading check")
+    a = ap.parse_args(argv)
+    if a.build:
+        subprocess.run(["cargo", "kbuild"], cwd=ROOT, check=True)
     os.makedirs(a.out, exist_ok=True)
     for f in os.listdir(a.out):
         if f.endswith(".png"):
@@ -215,6 +286,8 @@ def main():
     server.stdout.readline()
     results = []
     steps = []
+    numbers = {}
+    manual_done = set()
     app = App(a.out)
 
     def step(name, fn):
@@ -228,9 +301,13 @@ def main():
 
     try:
         if out("lipc-get-prop com.lab126.powerd state").strip() != "active":
-            raise Fail("Kindle is not awake")
-        upload(a.bin)
+            raise Fail("Kindle 没醒：先点亮屏幕再跑")
+        # Downloads wait for the Kindle's Wi-Fi (the fake server is reached over USB all the same).
+        if out("cat /sys/class/net/wlan0/operstate 2>/dev/null || echo none").strip() != "up":
+            raise Fail("Kindle 的 Wi-Fi 没连上：先连上 Wi-Fi 再跑")
         light0 = out("lipc-get-prop com.lab126.powerd flIntensity").strip()
+        wifi0 = out("lipc-get-prop com.lab126.cmd wirelessEnable").strip()
+        upload(a.bin)
         out(f"rm -rf {DEV_DIR} && mkdir -p {DEV_DIR}/shelf && printf TOKEN > {DEV_DIR}/token && rm -f {FIFO} && mkfifo {FIFO}")
         rc, _, e = ssh(f"tar -C {DEV_DIR}/shelf -xf -", data=shelf_tar(os.path.join(ROOT, "testdata", "generated")), timeout=300)
         if rc != 0:
@@ -1176,6 +1253,145 @@ def main():
             if "downloads.tsv" in left:
                 raise Fail("downloads.tsv still there with nothing downloading")
 
+        def wifi_state():
+            return out("cat /sys/class/net/wlan0/operstate 2>/dev/null || echo none").strip()
+
+        def wifi(on, timeout=90):
+            out(f"lipc-set-prop com.lab126.cmd wirelessEnable {1 if on else 0}")
+            end = time.time() + timeout
+            while (wifi_state() == "up") != on:
+                if time.time() > end:
+                    raise Fail(f"Wi-Fi did not come {'on' if on else 'off'} in {timeout} s (wlan0 {wifi_state()})")
+                time.sleep(1)
+
+        def saves(text):
+            return [float(x) for x in re.findall(r"^progress saved (\d+\.\d)ms$", text, re.M)]
+
+        def shelf_more():
+            # The shelf's search: "xl", the initials of 系列 A.
+            app.tap_act("Shelf", "list")
+            app.tap_act("ShelfSearch", "search")
+            app.tap_act("ClearText", "search")
+            app.tap_act("ToggleCn", "search")
+            for c in "xl":
+                app.tap_act(f"Key('{c}')", "search")
+            app.wait(r'^search text "xl" py ""$')
+            at = app.mark()
+            app.tap_act("DoSearch", "list")
+            text, end = app.wait(r"^shelf search xl: (\d+) found$", after=at)
+            found = int(re.findall(r"^shelf search xl: (\d+) found$", text[at:end], re.M)[-1])
+            app.shot("shelf-search")
+            if found < 1 or "Open(0)" not in app.hits():
+                raise Fail(f"shelf search xl found {found}")
+            app.tap_act("Back", "search")
+            app.tap_act("Back", "list")
+            # 第 10 卷 read to its last page: 读完 on the shelf, and the page turns went to the
+            # journal, folded into the file once the book closed.
+            app.tap_act("Open(0)", "list")
+            at = app.mark()
+            app.tap_act("Open(2)")
+            _, pos = app.wait(r"^reading local 第 10 卷 \(3 files\)$", after=at)
+            app.wait(r"^page 1/3 ", after=pos)
+            for want in ("2", "3"):
+                t = app.mark()
+                app.tap(150, 900)
+                app.wait(rf"^page {want}(\.\d)?/3 ", after=t)
+            time.sleep(0.5)
+            journal = out(f"cat {DEV_DIR}/progress.txt.journal 2>/dev/null || true")
+            if "第 10 卷.cbz" not in journal:
+                raise Fail("the page turns are not in the journal")
+            app.open_menu()
+            t = app.mark()
+            app.tap_menu("Quit")
+            app.wait(r"^screen list$", after=t)
+            time.sleep(1)
+            app.shot("shelf-finished")
+            left = out(f"ls {DEV_DIR}").split()
+            prog = out(f"cat {DEV_DIR}/progress.txt")
+            line = next((l for l in prog.splitlines() if "第 10 卷.cbz" in l), "")
+            if "progress.txt.journal" in left or line.split("\t")[1:2] != ["2"]:
+                raise Fail(f"after closing: journal still there: {'progress.txt.journal' in left}, place: {line!r}")
+            ms = saves(app.log()[at:])
+            if not ms:
+                raise Fail("no progress saved while reading")
+            numbers["翻页存进度"] = f"中位 {sorted(ms)[len(ms) // 2]:.1f} 毫秒，最长 {max(ms):.1f} 毫秒（{len(ms)} 次）"
+            app.tap_act("Back", "list")
+            app.tap_act("Back", "home")
+
+        def long_reading():
+            # Volume 1 back and forth, a.turns page turns: how much memory the app holds before
+            # and after, and how long each turn takes.
+            app.tap_act("Shelf", "list")
+            app.tap_act("Open(0)", "list")
+            at = app.mark()
+            app.tap_act("Open(0)")
+            _, pos = app.wait(r"^reading local 第 1 卷 \(6 files\)$", after=at)
+            app.wait(r"^page \d+(\.\d)?/6 ", after=pos)
+            for k in range(a.turns):
+                t = app.mark()
+                # Five on, five back: never past the volume's ends.
+                app.tap(150 if (k // 5) % 2 == 0 else W - 150, 900)
+                app.wait(r"^page \d+(\.\d)?/6 ", after=t)
+            text = app.log()[pos:]
+            rss = [int(m) for m in re.findall(r"^page .* rss=(\d+)KB$", text, re.M)]
+            total = [float(m) for m in re.findall(r"^page .* total=(\d+\.\d)ms ", text, re.M)]
+            if len(rss) < 20:
+                raise Fail(f"only {len(rss)} pages logged")
+            first, last = sum(rss[:10]) // 10, sum(rss[-10:]) // 10
+            numbers["长时间阅读"] = f"翻 {a.turns} 页，内存从 {first // 1024} MB 到 {last // 1024} MB，每页中位 {sorted(total)[len(total) // 2]:.0f} 毫秒"
+            if last - first > 30 * 1024:
+                raise Fail(f"memory grew from {first} KB to {last} KB over {a.turns} turns")
+            if a.manual:
+                # The finger on the real touch screen (no synthetic taps): one tap, one swipe.
+                print("\n>>> 请在 Kindle 上用手指点一下屏幕左半边（翻到下一页），然后从左往右滑一下（翻回来）。60 秒内。", flush=True)
+                t = app.mark()
+                try:
+                    _, e1 = app.wait(r"^page \d+(\.\d)?/6 ", after=t, timeout=60)
+                    app.wait(r"^page \d+(\.\d)?/6 ", after=e1, timeout=60)
+                    results.append(("touch by hand", True, "看到两次翻页"))
+                except Fail:
+                    results.append(("touch by hand", False, "60 秒内没看到两次翻页"))
+                manual_done.add("手指点按和滑动")
+            app.open_menu()
+            t = app.mark()
+            app.tap_menu("Quit")
+            app.wait(r"^screen list$", after=t)
+            app.tap_act("Back", "list")
+            app.tap_act("Back", "home")
+
+        def wifi_off_and_on():
+            # Wi-Fi off, then a download: it waits for Wi-Fi rather than failing; on again, it
+            # goes on to the end by itself.
+            app.tap_act('Rank("H24")', "list")
+            app.tap_act("Open(4)", "comic")
+            wifi(False)
+            try:
+                at = app.mark()
+                app.tap_act("Download", "comic")
+                app.wait(r"^download waiting for Wi-Fi$", after=at, timeout=30)
+                time.sleep(3)
+                if re.search(r"^download c0+5 .*done$", app.log()[at:], re.M):
+                    raise Fail("the download went on with Wi-Fi off")
+                app.shot("download-no-wifi")
+            finally:
+                wifi(True)
+            app.wait(r"^download c0+5 .*done$", after=at, timeout=180)
+            app.tap_act("Back", "list")
+            app.tap_act("Back", "home")
+
+        def kindle_ui_back():
+            # After the app: the Kindle's own processes go on again (none left stopped) and its
+            # home screen is up.
+            time.sleep(3)
+            states = out("for n in awesome volumd; do for d in /proc/[0-9]*; do [ \"$(cat $d/comm 2>/dev/null)\" = $n ] && "
+                         "echo $n $(cut -d' ' -f3 $d/stat); done; done").split("\n")
+            stopped = [l for l in states if l.strip().endswith(" T")]
+            if stopped:
+                raise Fail(f"left stopped: {stopped}")
+            if "lock" in out("ls /var/tmp/kpw6/ 2>/dev/null || true").split():
+                raise Fail("kpw6-run.sh's lock left behind")
+            app.shot("kindle-home")
+
         def just_quit():
             app.tap_act("Quit")
             end = time.time() + 20
@@ -1194,27 +1410,42 @@ def main():
             steps = [("start", start), ("idle waits for a download", idle_download)]
         else:
             steps = [("start", start), ("ranking + swipe", ranking), ("comic", comic_page), ("fav, author, tag, download", comic_extras), ("read + back", read),
-                         ("next chapter", next_chapter), ("continue", resume), ("categories", categories), ("local shelf", local_shelf), ("settings", settings),
-                         ("downloads", downloads), ("search", search), ("login screen", login), ("quit", quit_)]
+                         ("next chapter", next_chapter), ("continue", resume), ("categories", categories), ("local shelf", local_shelf),
+                         ("shelf search + finished + journal", shelf_more), ("long reading", long_reading), ("settings", settings),
+                         ("downloads", downloads), ("wifi off and on", wifi_off_and_on), ("search", search), ("login screen", login), ("quit", quit_),
+                         ("kindle ui back", kindle_ui_back)]
+
         for name, fn in steps:
             step(name, fn)
-    except Fail:
-        pass
+    except Fail as e:
+        if not results or results[-1][1]:
+            # Before any step (or between them): why it could not go on.
+            numbers["没法接着跑"] = str(e).splitlines()[0]
     finally:
         # Never leave the screen taken over.
         if "lock" in out("ls /var/tmp/kpw6/ 2>/dev/null || true").split():
             ssh("sh /var/tmp/kpw6/rescue.sh")
         if "light0" in locals() and light0.isdigit():
             ssh(f"lipc-set-prop -i com.lab126.powerd flIntensity {light0}")
+        if "wifi0" in locals() and wifi0 in ("0", "1"):
+            ssh(f"lipc-set-prop com.lab126.cmd wirelessEnable {wifi0}")
         server.terminate()
+        server.wait(timeout=10)
+        server.stdout.close()
         log = App(a.out).log()
         open(os.path.join(a.out, "ui.log"), "w").write(log)
         ssh(f"rm -f {FIFO}")
+        if not a.keep:
+            ssh(f"rm -rf {DEV_DIR} {DEV_BIN} {DEV_BIN}.tmp")
     for name, ok, info in results:
         print(f"{'PASS' if ok else 'FAIL'}  {name:18} {info}")
     peak = max([int(m) for m in re.findall(r"rss=(\d+)KB", open(os.path.join(a.out, "ui.log")).read())] or [0])
-    print(f"peak RSS while reading: {peak} KB; screenshots and ui.log in {a.out}")
-    sys.exit(0 if results and all(ok for _, ok, _ in results) and len(results) == len(steps) else 1)
+    if peak:
+        numbers["阅读时最高内存"] = f"{peak // 1024} MB"
+    print(summary(results, steps, numbers, manual_done, a.out), flush=True)
+    passed = [name for name, ok, _ in results if ok]
+    whole = steps and "没法接着跑" not in numbers and all(name in passed for name, _ in steps)
+    sys.exit(0 if whole and all(ok for _, ok, _ in results) else 1)
 
 
 if __name__ == "__main__":
