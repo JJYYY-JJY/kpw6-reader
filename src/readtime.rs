@@ -193,6 +193,12 @@ impl Recorder {
 
 impl Drop for Recorder {
     fn drop(&mut self) {
+        // The last page, up to now (capped like any gap).
+        if let (Some(last), true) = (self.last, self.path.is_some()) {
+            if let Some((day, since)) = today() {
+                self.new.add(day, since, Instant::now().saturating_duration_since(last).as_secs());
+            }
+        }
         self.flush();
     }
 }
@@ -296,6 +302,17 @@ mod tests {
         }
         let t = Tally::load(&f);
         assert_eq!((t.secs(D26), t.secs((2026, 12, 27))), (80, 20));
+        // The last page, up to when reading ends (capped like any gap), counts too.
+        let (today, _) = today().unwrap();
+        if let Some(before) = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(40)) {
+            let had = Tally::load(&f).secs(today);
+            {
+                let mut r = Recorder::new(Some(f.clone()));
+                r.shown_at(before, today, 50_000);
+            }
+            let got = Tally::load(&f).secs(today) - had;
+            assert!((40..=42).contains(&got), "{got}");
+        }
         // Nowhere to keep it: nothing written.
         let mut r = Recorder::new(None);
         r.shown_at(t0, D26, 50_000);
