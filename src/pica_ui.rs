@@ -348,13 +348,16 @@ fn updated_label(when: Option<(i32, u32, u32)>, now: Option<(i32, u32, u32)>) ->
 
 /// A list row's second line: author · how far it was read (or how many chapters) · new chapters
 /// since it was last read · pages · 完结 · likes. `read`: the chapter it was left at; `seen`:
-/// how many chapters it had then.
-fn row_meta(c: &Comic, read: Option<u64>, seen: Option<u64>) -> String {
+/// how many chapters it had then; `done`: that chapter was read to its last page. The last
+/// chapter there read to its end: 读完 when the comic is complete, else 已追到最新 (until a new
+/// chapter comes, which 追更 lists).
+fn row_meta(c: &Comic, read: Option<u64>, seen: Option<u64>, done: bool) -> String {
     let mut meta = Vec::new();
     if !c.author.is_empty() {
         meta.push(c.author.clone());
     }
     match read {
+        Some(o) if c.eps > 0 && o >= c.eps && done => meta.push(if c.finished { "读完" } else { "已追到最新" }.into()),
         Some(o) if c.eps > 0 => meta.push(format!("读到第 {o}/{} 话", c.eps)),
         Some(o) => meta.push(format!("读到第 {o} 话")),
         None if c.eps > 0 => meta.push(format!("{} 话", c.eps)),
@@ -2072,7 +2075,14 @@ impl App {
             let tx = cr.x + cr.w + 30;
             let tw = r.w.min(w - PAD) - tx;
             self.para(tx, r.y + 22, T_TITLE, BLACK, &c.title, tw, 2);
-            let meta = row_meta(c, read.get(&c.id).copied(), seen.get(&c.id).copied());
+            let last = read.get(&c.id).copied();
+            // Its last chapter read to the end (only looked at when it is the last one there).
+            let done = last.is_some_and(|o| {
+                c.eps > 0
+                    && o >= c.eps
+                    && matches!(self.chapter_place(&c.id, o), (Some(at), pages) if crate::progress::finished(at, pages))
+            });
+            let meta = row_meta(c, last, seen.get(&c.id).copied(), done);
             if let Some(&was) = seen.get(&c.id).filter(|&&s| s > 0 && c.eps > s) {
                 if std::env::var_os("KPW6_TAP_FIFO").is_some() {
                     outln!("new chapters {} +{}", c.id, c.eps - was);
@@ -5202,12 +5212,22 @@ mod tests {
     #[test]
     fn rows_say_how_far_and_what_is_new() {
         let c = pica::Comic { author: "作者".into(), eps: 12, pages: 240, likes: 7, ..comic(1) };
-        assert_eq!(row_meta(&c, None, None), "作者 · 12 话 · 240 页 · ♥7");
-        assert_eq!(row_meta(&c, Some(9), Some(9)), "作者 · 读到第 9/12 话 · 更新 3 话 · 240 页 · ♥7");
+        assert_eq!(row_meta(&c, None, None, false), "作者 · 12 话 · 240 页 · ♥7");
+        assert_eq!(row_meta(&c, Some(9), Some(9), false), "作者 · 读到第 9/12 话 · 更新 3 话 · 240 页 · ♥7");
         // As many as then (or fewer, or not known): nothing new.
         for seen in [Some(12), Some(20), Some(0), None] {
-            assert_eq!(row_meta(&c, Some(12), seen), "作者 · 读到第 12/12 话 · 240 页 · ♥7");
+            assert_eq!(row_meta(&c, Some(12), seen, false), "作者 · 读到第 12/12 话 · 240 页 · ♥7");
         }
+        // The last chapter read to its last page: up to date while it goes on, 读完 once the
+        // server says it is complete; a new chapter since, how far again.
+        assert_eq!(row_meta(&c, Some(12), Some(12), true), "作者 · 已追到最新 · 240 页 · ♥7");
+        let done = pica::Comic { finished: true, ..c.clone() };
+        assert_eq!(row_meta(&done, Some(12), Some(12), true), "作者 · 读完 · 240 页 · 完结 · ♥7");
+        let more = pica::Comic { eps: 13, ..c.clone() };
+        assert_eq!(row_meta(&more, Some(12), Some(12), true), "作者 · 读到第 12/13 话 · 更新 1 话 · 240 页 · ♥7");
+        // Chapters not known (a list without them): as before.
+        let unknown = pica::Comic { eps: 0, ..c.clone() };
+        assert_eq!(row_meta(&unknown, Some(12), None, true), "作者 · 读到第 12 话 · 240 页 · ♥7");
     }
 
     /// A full Kindle: settings.txt cannot be saved. A tap still applies the choice; the first
