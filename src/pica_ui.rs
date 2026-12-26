@@ -2287,6 +2287,10 @@ impl App {
                 (row_parts(c, last, seen.get(&c.id).copied(), done, here), ROW_STEPS.to_vec())
             };
             let meta = fit_parts(&self.fonts, T_META, &parts, &steps, tw);
+            // Under test (the device check), each online row's second line.
+            if !shelf && std::env::var_os("KPW6_TAP_FIFO").is_some() {
+                outln!("row {}: {meta}", c.id);
+            }
             if let Some(&was) = seen.get(&c.id).filter(|&&s| s > 0 && c.eps > s) {
                 if std::env::var_os("KPW6_TAP_FIFO").is_some() {
                     outln!("new chapters {} +{}", c.id, c.eps - was);
