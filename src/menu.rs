@@ -96,11 +96,19 @@ pub fn light() -> Option<(i32, i32)> {
 /// The warm light's level and its top (0..=top) through powerd, as KOReader does on these
 /// Kindles (currentAmberLevel); None without one, or off a Kindle. Never set but on a tap.
 pub fn warmth() -> Option<(i32, i32)> {
+    static TOP: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     let get = |p: &str| -> Option<String> {
         let o = std::process::Command::new("lipc-get-prop").args(["com.lab126.powerd", p]).output().ok()?;
         o.status.success().then(|| String::from_utf8_lossy(&o.stdout).trim().to_string())
     };
-    warmth_from(get("currentAmberLevel").as_deref(), get("maxAmberLevel").as_deref())
+    warmth_by(&get, &TOP)
+}
+
+/// [`warmth`] with `get` asking powerd: the level each time, the top once (kept in `top`), and
+/// only when there is a level.
+fn warmth_by(get: &dyn Fn(&str) -> Option<String>, top: &std::sync::OnceLock<Option<String>>) -> Option<(i32, i32)> {
+    let level = get("currentAmberLevel")?;
+    warmth_from(Some(&level), top.get_or_init(|| get("maxAmberLevel")).as_deref())
 }
 
 /// The warm light from powerd's answers: the level, and the top it reports (none reported:
@@ -869,6 +877,31 @@ mod tests {
         assert_eq!(warmth_from(Some("-1"), Some("24")), None);
         assert_eq!(warmth_from(Some(""), None), None);
         assert_eq!(warmth_from(None, Some("24")), None, "no warm light");
+    }
+
+    /// The warm light's top is asked of powerd once (it does not change), the level every time
+    /// the menu opens: a menu opening runs no more programs than it needs.
+    #[test]
+    fn the_warm_lights_top_is_asked_once() {
+        let asked = std::cell::RefCell::new(Vec::new());
+        let get = |p: &str| -> Option<String> {
+            asked.borrow_mut().push(p.to_string());
+            Some(if p == "maxAmberLevel" { "24".into() } else { "7".into() })
+        };
+        let top = std::sync::OnceLock::new();
+        assert_eq!(warmth_by(&get, &top), Some((7, 24)));
+        assert_eq!(warmth_by(&get, &top), Some((7, 24)));
+        assert_eq!(asked.borrow().iter().filter(|p| *p == "maxAmberLevel").count(), 1);
+        assert_eq!(asked.borrow().iter().filter(|p| *p == "currentAmberLevel").count(), 2);
+        // No level (no warm light): the top is not asked at all.
+        let none = |p: &str| -> Option<String> {
+            asked.borrow_mut().push(p.to_string());
+            None
+        };
+        let top = std::sync::OnceLock::new();
+        asked.borrow_mut().clear();
+        assert_eq!(warmth_by(&none, &top), None);
+        assert_eq!(*asked.borrow(), ["currentAmberLevel"]);
     }
 
     /// A row above the progress bar: 反色 always (its state on it), and with a warm light 冷 and

@@ -54,6 +54,7 @@ impl Found {
 
 /// Where `typed` lands among `labels` (None: nothing typed that is a number, or no labels).
 pub fn find(labels: &[String], typed: &str) -> Option<Found> {
+    let typed = typed.trim_end_matches('.');
     let want: f64 = typed.parse().ok().filter(|n: &f64| n.is_finite())?;
     if labels.is_empty() {
         return None;
@@ -79,6 +80,7 @@ pub fn find(labels: &[String], typed: &str) -> Option<Found> {
 
 /// What the list says after a jump: the name, and why it is that one when not exact.
 pub fn said(labels: &[String], typed: &str, found: Found) -> String {
+    let typed = typed.trim_end_matches('.');
     let name = labels.get(found.index()).map(String::as_str).unwrap_or_default();
     match found {
         Found::Exact(_) => name.to_string(),
@@ -196,6 +198,7 @@ mod tests {
         assert_eq!(find(&l, "6.5"), Some(Found::Nearest(4)), "as near: the earlier");
         assert_eq!(find(&l, "99"), Some(Found::Nearest(5)));
         assert_eq!(find(&l, "0"), Some(Found::Nearest(1)));
+        assert_eq!(find(&l, "2."), Some(Found::Exact(2)), "a point left at the end");
         assert_eq!(find(&l, ""), None);
         assert_eq!(find(&l, "."), None);
         let plain = names(&["序", "上", "下"]);
@@ -210,6 +213,7 @@ mod tests {
         let l = names(&["第1话", "第2话", "第2.5话 特别篇", "第10话"]);
         assert_eq!(said(&l, "2", Found::Exact(1)), "第2话");
         assert_eq!(said(&l, "7", Found::Nearest(3)), "没有第 7 话，最近的是“第10话”");
+        assert_eq!(said(&l, "7.", Found::Nearest(3)), "没有第 7 话，最近的是“第10话”");
         assert_eq!(said(&names(&["序", "上"]), "2", Found::Place(1)), "名字里没有数字，按顺序第 2 个：“上”");
         assert_eq!(said(&names(&["序", "上"]), "5", Found::Place(1)), "名字里没有数字，只有 2 个，停在最后一个：“上”");
     }
