@@ -81,6 +81,96 @@ pub fn autocrop_in(img: &Gray, r: Rect, white: u8, min_ink_permille: usize, max_
     Rect { x: r.x + left, y: r.y + top, w: w - left - right, h: h - top - bottom }
 }
 
+/// `r` without a dark strip left at its outer edges by scanning (the scanner's lid or bed
+/// around the paper). Strict, as many pages are dark at their edge on purpose: a side is cut
+/// only where its strip is flat dark (almost no light pixels in it) along the whole side, is
+/// at most a tenth of the page deep, and has blank white paper right inside it (as deep as a
+/// page's margin, not a gutter between panels). The ends of each side (a tenth each) are not
+/// looked at, so a strip along the next side does not hide this one. A skewed strip ends along
+/// a slope: the cut is past it, into the paper. Anything else: the side is left as it is.
+pub fn dark_edges(img: &Gray, r: Rect) -> Rect {
+    const DARK: u8 = 110;
+    const BRIGHT: u8 = 200;
+    let (w, h) = (r.w, r.h);
+    if w < 50 || h < 50 {
+        return r;
+    }
+    // How deep the strip at one side is: `along` pixels per line, `len` lines inward, the
+    // count of dark and of bright pixels of line i (its middle part) from `count`.
+    let side = |len: usize, along: usize, count: &dyn Fn(usize) -> (usize, usize)| -> usize {
+        let span = along - 2 * (along / 10);
+        let core_max = len / 10;
+        let slope = (along * 25 / 1000).max(8);
+        let paper = (len * 25 / 1000).max(8);
+        let is_dark = |i: usize| count(i).0 * 100 >= span * 85;
+        let is_paper = |i: usize| {
+            let (d, b) = count(i);
+            d * 100 < span && b * 100 >= span * 95
+        };
+        if !is_dark(0) {
+            return 0;
+        }
+        let core = (0..=core_max).find(|&i| !is_dark(i)).unwrap_or(core_max + 1);
+        if core < 3 || core > core_max {
+            return 0;
+        }
+        // Flat: scan edges have (almost) no light in them; art in a black panel does.
+        let light: usize = (0..core).map(|i| count(i).1).sum();
+        if light * 100 > core * span * 3 {
+            return 0;
+        }
+        let Some(start) = (core..=core + slope).find(|&i| (i..i + paper).all(is_paper)) else { return 0 };
+        // Past the slope's ends too (they were not looked at), into the paper.
+        start + (start - core) / 4 + 2
+    };
+    let rows =
+        |y0: usize, y1: usize| (y0..y1).map(move |y| &img.px[(r.y + y) * img.w + r.x..(r.y + y) * img.w + r.x + w]);
+    let tally = |px: &mut dyn Iterator<Item = u8>| {
+        px.fold((0, 0), |(d, b), v| (d + (v < DARK) as usize, b + (v > BRIGHT) as usize))
+    };
+    let deep_x = (w / 10 + (h * 25 / 1000).max(8) + (w * 25 / 1000).max(8) + 2).min(w / 2);
+    let deep_y = (h / 10 + (w * 25 / 1000).max(8) + (h * 25 / 1000).max(8) + 2).min(h / 2);
+    // Columns near the left and right edges, counted row by row (cache-friendly), and only
+    // when the outermost column is dark at all.
+    let mid_rows = (h / 10, h - h / 10);
+    let first_dark = |x: usize| {
+        let (d, _) = tally(&mut rows(mid_rows.0, mid_rows.1).map(|row| row[x]));
+        d * 100 >= (mid_rows.1 - mid_rows.0) * 85
+    };
+    let columns = |from_right: bool| -> Vec<(usize, usize)> {
+        let mut c = vec![(0, 0); deep_x];
+        for row in rows(mid_rows.0, mid_rows.1) {
+            for (i, c) in c.iter_mut().enumerate() {
+                let v = row[if from_right { w - 1 - i } else { i }];
+                c.0 += (v < DARK) as usize;
+                c.1 += (v > BRIGHT) as usize;
+            }
+        }
+        c
+    };
+    let cut_x = |from_right: bool| {
+        if !first_dark(if from_right { w - 1 } else { 0 }) {
+            return 0;
+        }
+        let c = columns(from_right);
+        side(w, h, &|i| c.get(i).copied().unwrap_or((0, 0)))
+    };
+    let (left, right) = (cut_x(false), cut_x(true));
+    let (x0, x1) = (w / 10, w - w / 10);
+    let cut_y = |from_bottom: bool| {
+        let row = |i: usize| {
+            let y = if from_bottom { h - 1 - i } else { i };
+            tally(&mut rows(y, y + 1).flat_map(|row| row[x0..x1].iter().copied()))
+        };
+        side(h, w, &|i| if i < deep_y { row(i) } else { (0, 0) })
+    };
+    let (top, bottom) = (cut_y(false), cut_y(true));
+    if left + right >= w / 2 || top + bottom >= h / 2 {
+        return r;
+    }
+    Rect { x: r.x + left, y: r.y + top, w: w - left - right, h: h - top - bottom }
+}
+
 /// A two-page spread: a landscape image (manga pages are portrait).
 pub fn is_spread(w: usize, h: usize) -> bool {
     w > h && w >= 2
@@ -1354,6 +1444,115 @@ mod tests {
         assert_eq!(fit(8, 2_556_529, 1272, 1696), (1, 1696));
         assert_eq!(fit(usize::MAX, usize::MAX / 2, 1272, 1696), (1272, 636));
         assert_eq!(fit(usize::MAX / 2, usize::MAX, 1272, 1696), (848, 1696));
+    }
+
+    /// A scanned page for the dark edge tests: white paper (with light noise) of `w`×`h`, panels
+    /// of inked art inside margins of 120 px, then `edge` painted over it.
+    fn scan(w: usize, h: usize, edge: impl Fn(usize, usize) -> Option<u8>) -> Gray {
+        let mut g = Gray::new(w, h, 255);
+        let mut n = 7u32;
+        for y in 0..h {
+            for x in 0..w {
+                n = n.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                let noise = (n >> 24) as u8 % 12;
+                let art = (120..w - 120).contains(&x) && (120..h - 120).contains(&y);
+                let ink = art && ((x / 4 + y / 7) % 6 == 0 || x % 300 < 4 || y % 400 < 4);
+                g.px[y * w + x] = match edge(x, y) {
+                    Some(v) => v.saturating_add(noise * 2),
+                    None if ink => 20 + noise,
+                    None => 255 - noise,
+                };
+            }
+        }
+        g
+    }
+
+    /// A dark strip at the outer edge that comes from scanning (flat, along the whole side, with
+    /// white paper inside it) is cut off: on one side, on several, grey, skewed, noisy; what is
+    /// left is the paper and the art, which the white crop then trims as before.
+    #[test]
+    fn a_dark_scan_edge_next_to_paper_is_cut() {
+        let (w, h) = (900, 1280);
+        let full = Rect { x: 0, y: 0, w, h };
+        // On the left only, 40 px.
+        let g = scan(w, h, |x, _| (x < 40).then_some(25));
+        let r = dark_edges(&g, full);
+        assert!((40..=44).contains(&r.x) && r.y == 0 && r.x + r.w == w && r.h == h, "{r:?}");
+        // The white crop inside it: all of the art (120 px in from each side), none of the strip.
+        let art = |c: Rect, strip: usize| {
+            c.x >= strip && c.x <= 120 && c.x + c.w >= w - 120 && c.y <= 120 && c.y + c.h >= h - 120
+        };
+        let c = autocrop_in(&g, r, 235, 5, 12);
+        assert!(art(c, 40), "{c:?}");
+        // Dark grey, at the top and the right.
+        let g = scan(w, h, |x, y| (y < 30 || x >= w - 55).then_some(85));
+        let r = dark_edges(&g, full);
+        assert!((30..=34).contains(&r.y) && (w - 59..=w - 55).contains(&(r.x + r.w)) && r.x == 0, "{r:?}");
+        // At the bottom only.
+        let g = scan(w, h, |_, y| (y >= h - 25).then_some(10));
+        let r = dark_edges(&g, full);
+        assert!(r.y == 0 && (h - 29..=h - 25).contains(&(r.y + r.h)), "{r:?}");
+        // Skewed: 20 px wide at the top, 50 at the bottom (about 1.3°).
+        let g = scan(w, h, |x, y| (x < 20 + 30 * y / h).then_some(30));
+        let r = dark_edges(&g, full);
+        assert!((50..=56).contains(&r.x), "{r:?}");
+        let c = autocrop_in(&g, r, 235, 5, 12);
+        assert!(art(c, 50), "{c:?}");
+        // A half of a spread: its own edge (its left), not the middle of the scan.
+        let g = scan(2 * w, h, |x, _| (x < 40).then_some(25));
+        let half = Rect { x: 0, y: 0, w, h };
+        assert!((40..=44).contains(&dark_edges(&g, half).x));
+        let other = Rect { x: w, y: 0, w, h };
+        assert_eq!(dark_edges(&g, other), other);
+    }
+
+    /// Dark at the edge that is part of the page is left alone: black gutters around the art
+    /// (no white paper inside them), a night scene to the edge, a black page, a black panel to
+    /// the edge on part of the side only, a full-height black bar with art in it, a strip much
+    /// too wide to be a scan's edge, a black panel to the edge with only a gutter inside it, and
+    /// a page with no strip at all.
+    #[test]
+    fn dark_edges_that_belong_to_the_page_stay() {
+        let (w, h) = (900, 1280);
+        let full = Rect { x: 0, y: 0, w, h };
+        let cases: Vec<(&str, Gray)> = vec![
+            (
+                "black gutters, art straight inside",
+                scan(w, h, |x, y| (x < 120 || x >= w - 120 || y < 120 || y >= h - 120).then_some(15)),
+            ),
+            ("night scene to the edge", {
+                let mut g = scan(w, h, |x, _| (x < 300).then_some(20));
+                for y in 0..h {
+                    for x in 0..300 {
+                        if (x * 7 + y * 3) % 23 == 0 {
+                            g.px[y * w + x] = 230;
+                        }
+                    }
+                }
+                g
+            }),
+            ("a black page", scan(w, h, |_, _| Some(10))),
+            ("a black panel on half the side", scan(w, h, |x, y| (x < 60 && y < h / 2).then_some(15))),
+            (
+                "a black bar with art in it",
+                scan(w, h, |x, y| (x < 60).then_some(if (x + y) % 9 < 2 { 220 } else { 15 })),
+            ),
+            ("much too wide", scan(w, h, |x, _| (x < 200).then_some(15))),
+            ("a black panel, a gutter, then art", {
+                let mut g = scan(w, h, |x, _| (x < 90).then_some(15));
+                for y in 0..h {
+                    for x in 110..120 {
+                        g.px[y * w + x] = 20;
+                    }
+                }
+                g
+            }),
+            ("a thin frame line", scan(w, h, |x, _| (x < 2).then_some(0))),
+            ("no strip", scan(w, h, |_, _| None)),
+        ];
+        for (name, g) in cases {
+            assert_eq!(dark_edges(&g, full), full, "{name}");
+        }
     }
 
     #[test]
