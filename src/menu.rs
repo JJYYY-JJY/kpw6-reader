@@ -264,6 +264,8 @@ enum TocHit {
     Close,
     Screen(bool),
     Pick(usize),
+    /// 跳到…: a number on a keypad ([`crate::jump`]).
+    Jump,
 }
 
 const TOC_COLS: usize = 2;
@@ -285,6 +287,8 @@ struct List<'a> {
     name: &'static str,
     /// How much of each was read (a line along the bottom of its box), where known.
     parts: &'a [Option<f32>],
+    /// 跳到…: a number typed finds one by name (the chapters).
+    jump: bool,
 }
 
 impl<'a> List<'a> {
@@ -295,6 +299,7 @@ impl<'a> List<'a> {
             current: Some(info.current),
             name: "toc",
             parts: info.parts,
+            jump: true,
         }
     }
 }
@@ -304,12 +309,30 @@ fn mark_labels(marks: &[usize]) -> Vec<String> {
     marks.iter().map(|m| format!("第 {} 页", m + 1)).collect()
 }
 
-fn draw_toc(f: &Fonts, w: usize, h: usize, list: &List, screen: usize) -> (Gray, Vec<(Rect, TocHit)>) {
+/// The list's screen `screen`; `found`: the one a jump found, marked grey, and `note` what the
+/// jump says, in place of the title.
+fn draw_toc(
+    f: &Fonts,
+    w: usize,
+    h: usize,
+    list: &List,
+    screen: usize,
+    found: Option<usize>,
+    note: Option<&str>,
+) -> (Gray, Vec<(Rect, TocHit)>) {
     let mut g = Gray::new(w, h, WHITE);
     let mut hits = Vec::new();
     let per = toc_per_screen(h);
     let screens = list.labels.len().div_ceil(per).max(1);
-    f.draw(&mut g, PAD, (TOP - 64) / 2, T_BIG, BLACK, &list.title, Rect::new(0, 0, w - 240, TOP));
+    match note {
+        Some(n) => {
+            let line = f.fit(T_SMALL, n, w - 240 - PAD);
+            f.draw(&mut g, PAD, (TOP - 46) / 2, T_SMALL, BLACK, &line, Rect::new(0, 0, w - 240, TOP));
+        }
+        None => {
+            f.draw(&mut g, PAD, (TOP - 64) / 2, T_BIG, BLACK, &list.title, Rect::new(0, 0, w - 240, TOP));
+        }
+    }
     let close = Rect::new(w - 230, 0, 230, TOP - 4);
     ui::fill(&mut g, Rect::new(w - 232, 30, 2, TOP - 64), LIGHT);
     centered(f, &mut g, close, T_BIG, BLACK, "关闭");
@@ -325,6 +348,10 @@ fn draw_toc(f: &Fonts, w: usize, h: usize, list: &List, screen: usize) -> (Gray,
         if dark {
             ui::fill(&mut g, r, BLACK);
             centered(f, &mut g, r, T_SMALL, WHITE, label);
+        } else if Some(k) == found {
+            ui::fill(&mut g, r, LIGHT);
+            ui::frame(&mut g, r, 6, BLACK);
+            centered(f, &mut g, r, T_SMALL, BLACK, label);
         } else {
             ui::frame(&mut g, r, 3, BLACK);
             centered(f, &mut g, r, T_SMALL, BLACK, label);
@@ -347,15 +374,96 @@ fn draw_toc(f: &Fonts, w: usize, h: usize, list: &List, screen: usize) -> (Gray,
             hits.push((r, TocHit::Screen(fwd)));
         }
     }
-    centered(
-        f,
-        &mut g,
-        Rect::new(third, fy + 3, third, TOC_FOOT - 3),
-        T_SMALL,
-        GRAY,
-        &format!("{} / {screens}", screen + 1),
-    );
+    let mid = Rect::new(third, fy + 3, third, TOC_FOOT - 3);
+    if list.jump && list.labels.len() > 1 {
+        let b = Rect::new(mid.x + 20, mid.y + 20, mid.w - 40, mid.h - 40);
+        ui::frame(&mut g, b, 3, BLACK);
+        centered(f, &mut g, b, T_SMALL, BLACK, &format!("跳到… · {} / {screens}", screen + 1));
+        hits.push((b, TocHit::Jump));
+    } else {
+        centered(f, &mut g, mid, T_SMALL, GRAY, &format!("{} / {screens}", screen + 1));
+    }
     (g, hits)
+}
+
+/// The keypad screen of 跳到…: what was typed, how it is found ([`crate::jump::HINT`]), the
+/// keys.
+fn draw_pad(f: &Fonts, w: usize, h: usize, typed: &str) -> (Gray, Vec<(Rect, crate::jump::Key)>) {
+    let mut g = Gray::new(w, h, WHITE);
+    f.draw(&mut g, PAD, (TOP - 64) / 2, T_BIG, BLACK, "跳到第几话", Rect::new(0, 0, w, TOP));
+    ui::fill(&mut g, Rect::new(0, TOP - 4, w, 4), BLACK);
+    let field = Rect::new(PAD, TOP + 40, w - 2 * PAD, 150);
+    ui::frame(&mut g, field, 3, BLACK);
+    if typed.is_empty() {
+        centered(f, &mut g, field, T_SMALL, GRAY, "输入数字");
+    } else {
+        centered(f, &mut g, field, T_BIG * 1.4, BLACK, typed);
+    }
+    let lh = (T_SMALL * 1.4) as usize;
+    let mut y = field.y + field.h + 30;
+    for line in f.wrap(T_SMALL, crate::jump::HINT, w - 2 * PAD, 3) {
+        f.draw(&mut g, PAD, y, T_SMALL, GRAY, &line, Rect::new(0, 0, w, h));
+        y += lh;
+    }
+    let top = y + 40;
+    let keys = crate::jump::pad_keys(Rect::new(PAD, top, w - 2 * PAD, h.saturating_sub(top + PAD)));
+    crate::jump::draw_keys(f, &mut g, &keys, T_BIG);
+    (g, keys)
+}
+
+/// The keypad until 跳过去 with a number typed (Some) or 取消 (None).
+fn pad(
+    d: &mut Display,
+    t: &mut TouchDevice,
+    f: &Fonts,
+    last_input: &mut Instant,
+    idle: Duration,
+) -> Result<Option<String>, String> {
+    use crate::jump::Key;
+    let mut typed = String::new();
+    let mut fast = false;
+    let mut keys = Vec::new();
+    let mut redraw = true;
+    let mut down: Option<Option<Key>> = None;
+    while last_input.elapsed() < idle {
+        if redraw {
+            let (g, k) = draw_pad(f, d.w(), d.h(), &typed);
+            keys = k;
+            show(d, &g, fast)?;
+            fast = true;
+            redraw = false;
+            outln!("menu pad {typed:?}");
+            if std::env::var_os("KPW6_TAP_FIFO").is_some() {
+                for (r, k) in &keys {
+                    outln!("pad-hit {k:?} {} {} {} {}", r.x, r.y, r.w, r.h);
+                }
+            }
+        }
+        for ev in t.poll(idle.saturating_sub(last_input.elapsed())).map_err(|e| e.to_string())? {
+            let (x, y) = crate::map_touch(t, d, &ev);
+            let at = keys.iter().find(|(r, _)| r.contains(x, y)).map(|(_, k)| *k);
+            match ev.phase {
+                Phase::Down => down = Some(at),
+                Phase::Move => {}
+                Phase::Up => {
+                    let Some(first) = down.take() else { continue };
+                    if first != at || !crate::accept_tap(last_input) {
+                        continue;
+                    }
+                    match at {
+                        Some(Key::Cancel) => return Ok(None),
+                        Some(Key::Go) if typed.parse::<f64>().is_ok() => return Ok(Some(typed)),
+                        Some(k) => {
+                            crate::jump::typed(&mut typed, k);
+                            redraw = true;
+                        }
+                        None => {}
+                    }
+                }
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// A list (the chapters, the bookmarks) until one is picked (Some) or it is closed (None).
@@ -378,7 +486,10 @@ fn toc(
             }
         }
     };
-    let (g, mut hits) = draw_toc(f, d.w(), d.h(), list, screen);
+    // What a jump found, and what it says.
+    let mut found: Option<usize> = None;
+    let mut note: Option<String> = None;
+    let (g, mut hits) = draw_toc(f, d.w(), d.h(), list, screen, None, None);
     show(d, &g, false)?;
     say(&hits, screen);
     let mut down: Option<Option<TocHit>> = None;
@@ -400,7 +511,21 @@ fn toc(
                         TocHit::Pick(k) => return Ok(Some(k)),
                         TocHit::Screen(fwd) => {
                             screen = if fwd { screen + 1 } else { screen.saturating_sub(1) };
-                            let (g, h) = draw_toc(f, d.w(), d.h(), list, screen);
+                            let (g, h) = draw_toc(f, d.w(), d.h(), list, screen, found, note.as_deref());
+                            hits = h;
+                            show(d, &g, false)?;
+                            say(&hits, screen);
+                        }
+                        TocHit::Jump => {
+                            // Not opened: the list goes to the one found, marked, and says it.
+                            if let Some(typed) = pad(d, t, f, last_input, idle)? {
+                                if let Some(fd) = crate::jump::find(list.labels, &typed) {
+                                    let said = crate::jump::said(list.labels, &typed, fd);
+                                    outln!("menu {} jump {typed} -> {fd:?} {said}", list.name);
+                                    (found, note, screen) = (Some(fd.index()), Some(said), fd.index() / per);
+                                }
+                            }
+                            let (g, h) = draw_toc(f, d.w(), d.h(), list, screen, found, note.as_deref());
                             hits = h;
                             show(d, &g, false)?;
                             say(&hits, screen);
@@ -513,6 +638,7 @@ pub fn run(
                                 current: marks.iter().position(|&m| m == info.page),
                                 name: "marks",
                                 parts: &[],
+                                jump: false,
                             };
                             match toc(d, t, f, &list, last_input, idle)? {
                                 Some(k) if marks[k] == info.page => return Ok(Out::Close),
@@ -617,6 +743,43 @@ mod tests {
         assert_eq!(page_at(700, bar, &one), 0);
     }
 
+    /// The chapter list has 跳到… (the bookmarks have not); a jump shows the screen of the one
+    /// found, marked (grey, not opened), with what was found in place of the title. The keypad
+    /// fits the screen.
+    #[test]
+    fn jumping_in_the_contents_marks_the_chapter() {
+        let Some(f) = Fonts::for_test() else { return };
+        let chapters: Vec<String> = (1..=200).map(|i| format!("第{i}话")).collect();
+        let info = Info {
+            title: "t",
+            page: 0,
+            pages: 10,
+            chapters: &chapters,
+            current: 0,
+            rtl: true,
+            flip_dir: false,
+            marks: None,
+            parts: &[],
+        };
+        let list = List::toc(&info);
+        let (_, hits) = draw_toc(&f, 1272, 1696, &list, 0, None, None);
+        assert!(hits.iter().any(|(_, h)| *h == TocHit::Jump));
+        let labels = mark_labels(&[1, 2]);
+        let marks =
+            List { title: "书签".into(), labels: &labels, current: None, name: "marks", parts: &[], jump: false };
+        assert!(!draw_toc(&f, 1272, 1696, &marks, 0, None, None).1.iter().any(|(_, h)| *h == TocHit::Jump));
+        let per = toc_per_screen(1696);
+        let k = 150;
+        let (g, hits) = draw_toc(&f, 1272, 1696, &list, k / per, Some(k), Some("第151话"));
+        let r = hits.iter().find(|(_, h)| *h == TocHit::Pick(k)).expect("on that screen").0;
+        assert_eq!(g.px[(r.y + 8) * 1272 + r.x + 30], LIGHT, "marked");
+        let other = hits.iter().find(|(_, h)| *h == TocHit::Pick(k + 1)).unwrap().0;
+        assert_eq!(g.px[(other.y + 8) * 1272 + other.x + 30], WHITE);
+        let (g, keys) = draw_pad(&f, 1272, 1696, "12.5");
+        assert_eq!(keys.len(), 14);
+        assert!(keys.iter().all(|(r, _)| r.x + r.w <= g.w && r.y + r.h <= g.h && r.y > TOP));
+    }
+
     #[test]
     fn menu_draws_inside_the_page() {
         let Some(f) = Fonts::for_test() else { return };
@@ -667,11 +830,12 @@ mod tests {
         let many: Vec<usize> = (0..40).map(|i| i * 3).collect();
         let labels = mark_labels(&many);
         assert_eq!(labels[2], "第 7 页");
-        let list = List { title: "书签".into(), labels: &labels, current: Some(2), name: "marks", parts: &[] };
+        let list =
+            List { title: "书签".into(), labels: &labels, current: Some(2), name: "marks", parts: &[], jump: false };
         let per = toc_per_screen(1696);
         let mut seen = vec![0; many.len()];
         for screen in 0..many.len().div_ceil(per) {
-            for (_, h) in draw_toc(&f, 1272, 1696, &list, screen).1 {
+            for (_, h) in draw_toc(&f, 1272, 1696, &list, screen, None, None).1 {
                 if let TocHit::Pick(k) = h {
                     seen[k] += 1;
                 }
@@ -692,7 +856,7 @@ mod tests {
         let screens = chapters.len().div_ceil(per);
         let mut seen = vec![0; chapters.len()];
         for screen in 0..screens {
-            let (_, hits) = draw_toc(&f, 1272, 1696, &List::toc(&info), screen);
+            let (_, hits) = draw_toc(&f, 1272, 1696, &List::toc(&info), screen, None, None);
             for (r, h) in &hits {
                 assert!(r.x + r.w <= 1272 && r.y + r.h <= 1696 - TOC_FOOT || !matches!(h, TocHit::Pick(_)), "{r:?}");
                 if let TocHit::Pick(k) = h {
@@ -706,7 +870,7 @@ mod tests {
         let parts = [Some(1.0), Some(0.5), None];
         let three = &chapters[..3];
         let info = Info { chapters: three, current: 2, parts: &parts, ..info };
-        let (g, hits) = draw_toc(&f, 1272, 1696, &List::toc(&info), 0);
+        let (g, hits) = draw_toc(&f, 1272, 1696, &List::toc(&info), 0, None, None);
         let at = |k: usize, frac: f32| {
             let r = hits.iter().find(|(_, h)| *h == TocHit::Pick(k)).unwrap().0;
             g.px[(r.y + r.h - 12) * 1272 + r.x + 14 + ((r.w - 30) as f32 * frac) as usize]
