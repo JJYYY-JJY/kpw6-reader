@@ -197,9 +197,94 @@ pub fn rotate_ccw(g: &Gray) -> Gray {
 }
 
 /// Split a spread at the fold into (left, right) halves.
+#[cfg(test)]
 pub fn split_spread(r: Rect) -> (Rect, Rect) {
-    let lw = r.w / 2;
+    split_spread_at(r, r.x + r.w / 2)
+}
+
+/// Split a spread at column `x` (image coordinates, inside it) into (left, right) halves.
+pub fn split_spread_at(r: Rect, x: usize) -> (Rect, Rect) {
+    let lw = x.clamp(r.x + 1, r.x + r.w - 1) - r.x;
     (Rect { w: lw, ..r }, Rect { x: r.x + lw, w: r.w - lw, ..r })
+}
+
+/// Where spread `r` of `img` folds (an image column): within 4% of its middle, at a white gap
+/// between the pages (blank down their whole height) or at the shadow of the binding (seen in
+/// the white margins above and below the art, as a valley at least 40 levels deep that rises
+/// to paper on both sides). The middle when neither is clear, as for art drawn across both
+/// pages. A function of the picture alone, so the halves are the same each time.
+pub fn spread_fold(img: &Gray, r: Rect) -> usize {
+    const BRIGHT: u8 = 225;
+    let mid = r.x + r.w / 2;
+    if r.w < 100 || r.h < 50 {
+        return mid;
+    }
+    let band = (r.w * 4 / 100).max(8);
+    // Looked at a band further out each side, so a gap or shadow wider than the band is whole.
+    let (lo, hi) = (mid - 2 * band, mid + 2 * band);
+    let rows: Vec<&[u8]> = (r.y..r.y + r.h).step_by(2).map(|y| &img.px[y * img.w..(y + 1) * img.w]).collect();
+    let n = rows.len();
+    // A white gap: columns blank (97.5% bright) down the whole height.
+    let mut bright = vec![0usize; hi - lo];
+    for row in &rows {
+        for (c, &v) in bright.iter_mut().zip(&row[lo..hi]) {
+            *c += (v > BRIGHT) as usize;
+        }
+    }
+    let blank: Vec<bool> = bright.iter().map(|&b| b * 1000 >= n * 975).collect();
+    let mut best: Option<(usize, usize)> = None;
+    let mut i = 0;
+    while i < blank.len() {
+        if !blank[i] {
+            i += 1;
+            continue;
+        }
+        let j = (i..blank.len()).find(|&j| !blank[j]).unwrap_or(blank.len());
+        let (len, centre) = (j - i, lo + (i + j) / 2);
+        // All blank: nothing to tell the fold by. A gap must be in the band, 3 px at least.
+        if len == blank.len() {
+            return mid;
+        }
+        let key = (len, usize::MAX - centre.abs_diff(mid));
+        if len >= 3 && centre.abs_diff(mid) <= band && best.is_none_or(|b| key > (b.0, usize::MAX - b.1.abs_diff(mid)))
+        {
+            best = Some((len, centre));
+        }
+        i = j;
+    }
+    if let Some((_, centre)) = best {
+        return centre;
+    }
+    // The binding's shadow, in the rows that are paper away from the middle (the margins).
+    let (a0, a1, b0, b1) = (r.x + r.w / 10, lo, hi, r.x + r.w * 9 / 10);
+    let paper_row = |row: &[u8]| {
+        let out = (a0..a1).chain(b0..b1).step_by(4);
+        let (all, dark) = out.fold((0, 0), |(a, d), x| (a + 1, d + (row[x] <= BRIGHT) as usize));
+        dark * 100 <= all
+    };
+    let paper: Vec<&&[u8]> = rows.iter().filter(|row| paper_row(row)).collect();
+    if paper.len() < (n * 4 / 100).max(8) {
+        return mid;
+    }
+    let mut sum = vec![0u64; hi - lo];
+    for row in &paper {
+        for (s, &v) in sum.iter_mut().zip(&row[lo..hi]) {
+            *s += v as u64;
+        }
+    }
+    let mean: Vec<u64> = sum.iter().map(|s| s / paper.len() as u64).collect();
+    let smooth: Vec<u64> =
+        (0..mean.len()).map(|i| mean[i.saturating_sub(2)..(i + 3).min(mean.len())].iter().sum::<u64>() / 5).collect();
+    let Some(at) = (band..3 * band).min_by_key(|&i| (smooth[i], i.abs_diff(2 * band))) else { return mid };
+    let edge = smooth[2..7].iter().chain(&smooth[smooth.len() - 7..smooth.len() - 2]).copied().min().unwrap_or(0);
+    let (left, right) = (
+        smooth[2..at].iter().max().copied().unwrap_or(0),
+        smooth[at..smooth.len() - 2].iter().max().copied().unwrap_or(0),
+    );
+    if left.min(right) >= smooth[at] + 40 && edge + 15 >= left.min(right) && edge > BRIGHT as u64 - 20 {
+        return lo + at;
+    }
+    mid
 }
 
 /// Rows `[y0, y1)` of `r` to show one screen at a time when a long strip (webtoon) is scaled
@@ -1574,6 +1659,94 @@ mod tests {
         }
         assert_eq!(autocrop_in(&g, l, 235, 5, 25), Rect { x: 60, y: 40, w: 360, h: 610 });
         assert_eq!(autocrop_in(&g, r, 235, 5, 25), Rect { x: 470, y: 40, w: 390, h: 610 });
+    }
+
+    /// A scanned spread of `w`×`h`: white paper, inked art on each page inside 120 px margins
+    /// (the left page's art ends `gap` px left of `fold`, the right page's starts `gap` px right
+    /// of it); then `paint` over it.
+    fn spread(w: usize, h: usize, fold: usize, gap: usize, paint: impl Fn(usize, usize, u8) -> u8) -> Gray {
+        let mut g = Gray::new(w, h, 255);
+        let mut n = 11u32;
+        for y in 0..h {
+            for x in 0..w {
+                n = n.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                let noise = (n >> 24) as u8 % 10;
+                let art = (120..h - 120).contains(&y)
+                    && ((120..fold - gap).contains(&x) || (fold + gap..w - 120).contains(&x));
+                let ink = art && ((x / 4 + y / 7) % 6 == 0 || x % 300 < 4 || y % 400 < 4);
+                let v = if ink { 20 + noise } else { 255 - noise };
+                g.px[y * w + x] = paint(x, y, v);
+            }
+        }
+        g
+    }
+
+    /// The fold of a spread is found where the scan shows it: a white gap between the pages, or
+    /// the dark shadow of the binding, a little off the middle; the halves are split there.
+    #[test]
+    fn a_spread_is_split_at_its_fold() {
+        let (w, h) = (1800, 1280);
+        let full = Rect { x: 0, y: 0, w, h };
+        // A white gap 50 px right of the middle (the scan not centred).
+        let g = spread(w, h, 950, 60, |_, _, v| v);
+        let x = spread_fold(&g, full);
+        assert!((945..=955).contains(&x), "{x}");
+        let (l, r) = split_spread_at(full, x);
+        assert_eq!((l.x, l.w, r.x, r.x + r.w), (0, x, x, w));
+        // The binding's shadow, 40 px left of the middle, art up to it, across the margins too.
+        let shade = |x: usize| 255 - (110 - (x as i32 - 860).unsigned_abs().min(110) as i32) as u8;
+        let g = spread(w, h, 860, 8, |x, _, v| v.min(shade(x)));
+        let x = spread_fold(&g, full);
+        assert!((855..=865).contains(&x), "{x}");
+        // The same split each time it is made.
+        assert_eq!(spread_fold(&g, full), x);
+        // In a window of a larger image (its coordinates).
+        let mut big = Gray::new(w + 100, h + 10, 255);
+        for y in 0..h {
+            big.px[(y + 10) * (w + 100) + 100..(y + 10) * (w + 100) + 100 + w].copy_from_slice(g.row(y));
+        }
+        assert_eq!(spread_fold(&big, Rect { x: 100, y: 10, w, h }), x + 100);
+    }
+
+    /// When nothing shows the fold clearly, the middle: art drawn across both pages, a dark
+    /// pole in it near the middle (not reaching the white margins), a blank spread, a gap far
+    /// from the middle (another panel's gutter), a thin gap only part of the height.
+    #[test]
+    fn a_spread_with_no_clear_fold_is_split_in_the_middle() {
+        let (w, h) = (1800, 1280);
+        let full = Rect { x: 0, y: 0, w, h };
+        let across = |x: usize, y: usize| {
+            (120..h - 120).contains(&y) && (120..w - 120).contains(&x) && (x / 4 + y / 7).is_multiple_of(6)
+        };
+        let cases: Vec<(&str, Gray)> = vec![
+            ("art across both pages", spread(w, h, 900, 0, |_, _, v| v)),
+            (
+                "a dark pole in the art",
+                spread(
+                    w,
+                    h,
+                    900,
+                    0,
+                    |x, y, v| if (870..885).contains(&x) && (150..h - 150).contains(&y) { 15 } else { v },
+                ),
+            ),
+            ("a blank spread", Gray::new(w, h, 250)),
+            (
+                "a gutter far from the middle",
+                spread(w, h, 900, 0, |x, y, v| if (1300..1330).contains(&x) && !across(x, y) { 255 } else { v }),
+            ),
+            (
+                "a gap down half the page",
+                spread(w, h, 900, 0, |x, y, v| if (930..950).contains(&x) && y < h / 2 { 255 } else { v }),
+            ),
+            (
+                "a faint line all the way down",
+                spread(w, h, 900, 0, |x, _, v| if (920..926).contains(&x) { v.saturating_sub(25) } else { v }),
+            ),
+        ];
+        for (name, g) in cases {
+            assert_eq!(spread_fold(&g, full), w / 2, "{name}");
+        }
     }
 
     #[test]
