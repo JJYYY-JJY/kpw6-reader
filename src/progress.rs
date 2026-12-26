@@ -222,6 +222,17 @@ impl Progress {
         }
     }
 
+    /// Forget the book's place (it was deleted): the file written again without it, the
+    /// journal folded in.
+    pub fn forget(&self) -> Result<(), String> {
+        let _one = SAVING.lock().unwrap_or_else(|e| e.into_inner());
+        let read = read_all(&self.path).map_err(|e| format!("{}: {e}", self.path.display()))?;
+        if !read.lines.iter().any(|l| l.split('\t').next() == Some(&self.key)) {
+            return Ok(());
+        }
+        self.fold(None, read.lines, Some(self.key.clone()))
+    }
+
     pub(crate) fn settle_result(&self) -> Result<(), String> {
         let _one = SAVING.lock().unwrap_or_else(|e| e.into_inner());
         if !journal_of(&self.path).exists() {

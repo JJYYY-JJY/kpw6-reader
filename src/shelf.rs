@@ -13,6 +13,43 @@ pub fn root() -> PathBuf {
     std::env::var_os("KPW6_SHELF").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(DEFAULT_DIR))
 }
 
+/// A book about to be deleted, as it was when asked about: its real path, size and time.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Doomed {
+    pub path: PathBuf,
+    pub size: u64,
+    pub modified: Option<std::time::SystemTime>,
+}
+
+/// Book `path` as [`delete_book`] would take it: a regular file (not a link, not a folder)
+/// inside the comics folder `root`.
+pub fn doomed(root: &Path, path: &Path) -> Result<Doomed, String> {
+    let shown = |e: std::io::Error| format!("{}: {e}", path.display());
+    let root = std::fs::canonicalize(root).map_err(|e| format!("{}: {e}", root.display()))?;
+    let m = std::fs::symlink_metadata(path).map_err(shown)?;
+    if m.file_type().is_symlink() {
+        return Err("这是一个链接，不删".into());
+    }
+    if !m.is_file() {
+        return Err("这不是一个书文件，不删".into());
+    }
+    let real = std::fs::canonicalize(path).map_err(shown)?;
+    if !real.starts_with(&root) || real == root {
+        return Err("这本书不在书架的文件夹里，不删".into());
+    }
+    Ok(Doomed { path: real, size: m.len(), modified: m.modified().ok() })
+}
+
+/// Delete the book `plan` (from [`doomed`]), checked again first: still a regular file inside
+/// `root`, with the same size and time.
+pub fn delete_book(root: &Path, plan: &Doomed) -> Result<(), String> {
+    let now = doomed(root, &plan.path)?;
+    if now != *plan {
+        return Err("这本书在问过之后变了，没有删".into());
+    }
+    std::fs::remove_file(&plan.path).map_err(|e| format!("{}: {e}", plan.path.display()))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Kind {
     /// Holds this many books and folders.

@@ -47,6 +47,9 @@ pub const ITEMS: &[Item] = &[
     Item {
         key: "readtime", label: "阅读时长", choices: &[("on", "主页显示今天读了多久"), ("off", "不显示")]
     },
+    Item {
+        key: "shelfdelete", label: "书架上删书", choices: &[("off", "关"), ("on", "长按一本书可以删除")]
+    },
 ];
 
 /// The quantizer a stored "dither" value stands for.

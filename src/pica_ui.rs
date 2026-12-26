@@ -120,6 +120,11 @@ enum Act {
     Search,
     /// Search the local shelf folder on top by name.
     ShelfSearch,
+    /// Delete book `i` of the shelf listing (its setting on, a long press there); the press
+    /// was at this point.
+    AskDelete(usize, (usize, usize)),
+    /// 确认删除 on the question.
+    ConfirmDelete,
     /// 跳到… on a comic's page: the keypad up; a key on it.
     JumpEp,
     PadKey(jump::Key),
@@ -319,6 +324,28 @@ enum View {
     Settings,
     Calib,
     Message(String),
+    /// Whether to delete a book of the shelf.
+    Delete(Box<DeleteView>),
+}
+
+/// A tap on 确认删除 sooner than this after the question showed does nothing (a touch repeated,
+/// or the long press's own finger).
+const CONFIRM_AFTER: Duration = Duration::from_millis(800);
+
+/// Whether to delete a book of the shelf ([`shelf::doomed`]).
+struct DeleteView {
+    plan: shelf::Doomed,
+    name: String,
+    folder: String,
+    /// Where the long press was: 确认删除 is put away from it.
+    at: (usize, usize),
+    shown: Instant,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: the delete fails.
+    static FAIL_DELETE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 enum Flow {
@@ -1233,6 +1260,8 @@ struct App {
     updates: RefCell<Option<HashMap<String, u64>>>,
     /// The low battery note on the home screen ([`crate::power::status`]), until the next tap.
     low_note: Option<String>,
+    /// The comics folder (`shelf::root`): only books in it can be deleted.
+    shelf_root: PathBuf,
     updates_rx: Option<mpsc::Receiver<Vec<Comic>>>,
     /// Comics taken out of the favourites since the app started (and not added back): the look
     /// at 追更 begun then may still find them.
@@ -1300,6 +1329,7 @@ impl App {
             dl_saved: None,
             updates: RefCell::new(None),
             low_note: None,
+            shelf_root: shelf::root(),
             updates_rx: None,
             fav_off: HashSet::new(),
             settings,
@@ -1512,6 +1542,7 @@ impl App {
             View::Calib => self.render_calib(),
             View::Search(s) => self.render_search(s),
             View::Login(l) => self.render_login(l),
+            View::Delete(d) => self.render_delete(d),
             View::Message(m) => {
                 self.header("提示", Some("返回"), "");
                 let w = self.w();
@@ -2717,6 +2748,44 @@ impl App {
         self.footer(v.screen, v.eps.len().div_ceil(per));
     }
 
+    /// What a long press at `at` on `a` does: on a book of the shelf, with 书架上删书 on, ask
+    /// whether to delete it; anything else, what a tap does.
+    fn long_press(&self, a: Act, at: (usize, usize)) -> Act {
+        match (&a, self.stack.last()) {
+            (Act::Open(i), Some(View::List(l)))
+                if self.settings.value("shelfdelete") == "on"
+                    && l.local.get(*i).is_some_and(|it| matches!(it.kind, shelf::Kind::Book(_))) =>
+            {
+                Act::AskDelete(*i, at)
+            }
+            _ => a,
+        }
+    }
+
+    /// The question before deleting a book: what it is (the whole name, its folder, its size)
+    /// and that it cannot be undone; 取消 and 确认删除 at the other end of the screen from where
+    /// the long press was.
+    fn render_delete(&mut self, v: &DeleteView) {
+        let (w, h) = (self.w(), self.h());
+        self.header("删除这本书", Some("取消"), "");
+        let band = 160;
+        // Pressed low: the buttons high, and the other way round.
+        let low = v.at.1 > h * 6 / 10;
+        let by = if low { HEAD + 40 } else { h - FOOT - band - 20 };
+        let mut y = if low { by + band + 60 } else { HEAD + 50 };
+        let tw = w - 2 * PAD;
+        y += self.para(PAD, y, T_BTN, BLACK, "删除以后不能恢复，这本书的进度和书签也一起删掉。", tw, 3) + 40;
+        self.text(PAD, y, T_META, GRAY, "书名", tw);
+        y += self.line_h(T_META) + 8;
+        y += self.para(PAD, y, T_TITLE, BLACK, &v.name, tw, 5) + 30;
+        self.text(PAD, y, T_META, GRAY, &format!("文件夹：{}", v.folder), tw);
+        y += self.line_h(T_META) + 12;
+        self.text(PAD, y, T_META, GRAY, &format!("大小：{}", size_text(v.plan.size)), tw);
+        let half = (tw - 30) / 2;
+        self.button(Rect::new(PAD, by, half, band), "取消", T_BTN, Some(Act::Back), false);
+        self.button(Rect::new(PAD + half + 30, by, half, band), "确认删除", T_BTN, Some(Act::ConfirmDelete), true);
+    }
+
     /// 跳到…'s keypad below the header: what was typed, how it is found, the keys.
     fn render_pad(&mut self, typed: &str) {
         let w = self.w();
@@ -2751,6 +2820,7 @@ impl App {
             Some(View::Search(_)) => "search",
             Some(View::Login(_)) => "login",
             Some(View::Message(_)) => "message",
+            Some(View::Delete(_)) => "delete",
         }
     }
 
@@ -4217,6 +4287,56 @@ impl App {
                 }));
                 Ok(Flow::Redraw(true))
             }
+            Act::AskDelete(i, at) => {
+                let Some(View::List(l)) = self.stack.last() else { return Err("没有打开书架".into()) };
+                let it = l.local.get(i).cloned().ok_or("书架已经变了")?;
+                // The book being read (继续阅读's, not finished) stays.
+                let real = |p: &Path| std::fs::canonicalize(p).ok();
+                if let Some((_, b)) = self.last_local_in(&self.shelf_root) {
+                    if real(&b.path) == real(&it.path) && !self.read_again(&b) {
+                        return Err("这本正在读（继续阅读里的那本）：读完或者读了别的书以后才能删。".into());
+                    }
+                }
+                let plan = shelf::doomed(&self.shelf_root, &it.path)?;
+                let name = plan.path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+                let root = real(&self.shelf_root);
+                let folder = match (plan.path.parent(), root) {
+                    (Some(p), Some(r)) if p == r => "本地漫画（最上层）".to_string(),
+                    (Some(p), Some(r)) => {
+                        format!("本地漫画 / {}", p.strip_prefix(&r).unwrap_or(p).to_string_lossy().replace('/', " / "))
+                    }
+                    _ => String::new(),
+                };
+                outln!("delete ask {name} ({} bytes)", plan.size);
+                self.stack.push(View::Delete(Box::new(DeleteView { plan, name, folder, at, shown: Instant::now() })));
+                Ok(Flow::Redraw(true))
+            }
+            Act::ConfirmDelete => {
+                let Some(View::Delete(v)) = self.stack.last() else { return Ok(Flow::Redraw(false)) };
+                if v.shown.elapsed() < CONFIRM_AFTER {
+                    outln!("delete too soon");
+                    return Ok(Flow::Redraw(false));
+                }
+                let Some(View::Delete(v)) = self.stack.pop() else { return Ok(Flow::Redraw(false)) };
+                // Known by its path as it is now, before it goes.
+                let arg = v.plan.path.to_string_lossy().into_owned();
+                let place = crate::progress::Progress::new(Path::new(&self.state), std::slice::from_ref(&arg));
+                let marks = crate::marks::Marks::new(&crate::marks::beside(Path::new(&self.state)), &[arg]);
+                #[cfg(test)]
+                if FAIL_DELETE.with(|f| f.get()) {
+                    return Err(format!("{}: 删除失败（测试）", v.plan.path.display()));
+                }
+                shelf::delete_book(&self.shelf_root, &v.plan)?;
+                outln!("deleted {}", v.name);
+                if let Err(e) = place.forget() {
+                    elog!("place of a deleted book: {e}");
+                }
+                if let Err(e) = marks.forget() {
+                    elog!("bookmarks of a deleted book: {e}");
+                }
+                self.refresh_shelf();
+                Ok(Flow::Redraw(true))
+            }
             Act::JumpEp => {
                 let Some(View::Comic(v)) = self.stack.last_mut() else { return Err("没有打开漫画".into()) };
                 v.jump.typed = Some(String::new());
@@ -5329,6 +5449,7 @@ impl App {
                     Act::Read(order) if held && matches!(self.stack.last(), Some(View::Comic(v)) if !v.offline) => {
                         Act::DownloadEp(order)
                     }
+                    a if held => self.long_press(a, (x0, y0)),
                     a => a,
                 };
                 if !crate::accept_tap(&mut last_input) {
@@ -5475,6 +5596,15 @@ fn saved_eps(dir: &Path, id: &str) -> Vec<Ep> {
         .lines()
         .filter_map(|l| l.split_once('\t').and_then(|(o, t)| Some(Ep { order: o.parse().ok()?, title: t.into() })))
         .collect()
+}
+
+/// "12.3 MB", "850 KB".
+fn size_text(n: u64) -> String {
+    match n {
+        n if n >= 1 << 30 => format!("{:.1} GB", n as f64 / (1u64 << 30) as f64),
+        n if n >= 1 << 20 => format!("{:.1} MB", n as f64 / (1u64 << 20) as f64),
+        n => format!("{} KB", n.div_ceil(1024)),
+    }
 }
 
 fn ep_label(e: &Ep) -> String {
@@ -8549,6 +8679,182 @@ mod tests {
         // A new volume copied in after it: that one.
         std::fs::write(series.join("v11.cbz"), &z).unwrap();
         assert_eq!(goes(&a), Some(("v11".into(), Go::Next)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A shelf with books a.cbz, b.cbz (b read to its end, with a bookmark), folder S, and an
+    /// app whose shelf is it, open on its listing.
+    fn shelf_to_delete(tag: &str) -> (PathBuf, PathBuf, App) {
+        let dir = std::env::temp_dir().join(format!("kpw6-del-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let shelf = dir.join("comics");
+        std::fs::create_dir_all(shelf.join("S")).unwrap();
+        let z = crate::book::tests::zip(&[("1.png", &b"x"[..], false), ("2.png", &b"y"[..], false)]);
+        for b in ["a.cbz", "b.cbz", "S/v1.cbz"] {
+            std::fs::write(shelf.join(b), &z).unwrap();
+        }
+        let mut a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
+        a.no_covers = true;
+        a.shelf_root = shelf.clone();
+        let arg = shelf.join("b.cbz").to_string_lossy().into_owned();
+        crate::progress::Progress::new(Path::new(&a.state), std::slice::from_ref(&arg))
+            .save(1, 0, "b.cbz:2.png")
+            .unwrap();
+        crate::marks::Marks::new(&crate::marks::beside(Path::new(&a.state)), &[arg])
+            .toggle("2.png", &["1.png".into(), "2.png".into()])
+            .unwrap();
+        a.open_shelf(&shelf, "本地漫画").unwrap();
+        a.render();
+        (dir, shelf, a)
+    }
+
+    fn row_of(a: &App, name: &str) -> usize {
+        match a.stack.last() {
+            Some(View::List(l)) => l.local.iter().position(|i| i.name == name).expect(name),
+            _ => panic!("not on the shelf"),
+        }
+    }
+
+    fn turn_on_deleting(a: &mut App) {
+        let i = crate::settings::ITEMS.iter().position(|i| i.key == "shelfdelete").expect("a 书架上删书 setting");
+        while a.settings.value("shelfdelete") != "on" {
+            a.settings.cycle(i).unwrap();
+        }
+    }
+
+    /// Deleting a book on the shelf is off unless its setting is on: a long press then is a tap.
+    /// On, a long press on a book (not a folder) asks.
+    #[test]
+    fn a_long_press_deletes_nothing_unless_turned_on() {
+        if Fonts::for_test().is_none() {
+            return;
+        }
+        let (dir, _, mut a) = shelf_to_delete("off");
+        assert_eq!(a.settings.value("shelfdelete"), "off", "off at first");
+        let b = row_of(&a, "b");
+        assert_eq!(a.long_press(Act::Open(b), (300, 600)), Act::Open(b));
+        turn_on_deleting(&mut a);
+        assert_eq!(a.long_press(Act::Open(b), (300, 600)), Act::AskDelete(b, (300, 600)));
+        let s = row_of(&a, "S");
+        assert_eq!(a.long_press(Act::Open(s), (300, 600)), Act::Open(s), "a folder");
+        assert_eq!(a.long_press(Act::Back, (300, 600)), Act::Back);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The question shows the whole name, the folder and the size; its 确认删除 is never where
+    /// the long press was (pressed low or high); a tap on it too soon after, or tapped twice,
+    /// deletes once at most; the file goes, and its place and bookmarks with it.
+    #[test]
+    fn deleting_a_book_asks_away_from_the_finger_and_only_once() {
+        if Fonts::for_test().is_none() {
+            return;
+        }
+        let (dir, shelf, mut a) = shelf_to_delete("ask");
+        turn_on_deleting(&mut a);
+        let depth = a.stack.len();
+        let b = row_of(&a, "b");
+        for at in [(300, 1400), (300, 300), (1100, 900)] {
+            a.act(Act::AskDelete(b, at)).unwrap();
+            a.render();
+            check_hits(&a);
+            match a.stack.last() {
+                Some(View::Delete(v)) => {
+                    assert_eq!(v.name, "b.cbz");
+                    assert_eq!(v.plan.size, std::fs::metadata(shelf.join("b.cbz")).unwrap().len());
+                }
+                _ => panic!("no question"),
+            }
+            let ok = a.hits.iter().find(|(_, x)| *x == Act::ConfirmDelete).expect("确认删除").0;
+            assert!(!ok.contains(at.0, at.1), "确认删除 under the finger at {at:?}: {ok:?}");
+            assert!(
+                a.hits.iter().any(|(r, x)| *x == Act::Back && r.contains(at.0, at.1))
+                    || !a.hits.iter().any(|(r, _)| r.contains(at.0, at.1)),
+                "the finger's place cancels or does nothing"
+            );
+            a.act(Act::Back).unwrap();
+            assert_eq!(a.stack.len(), depth, "取消");
+        }
+        assert!(crate::progress::lines(Path::new(&a.state)).join("\n").contains("b.cbz"), "a place to forget");
+        a.act(Act::AskDelete(b, (300, 1400))).unwrap();
+        // At once, and again: too soon.
+        a.act(Act::ConfirmDelete).unwrap();
+        a.act(Act::ConfirmDelete).unwrap();
+        assert!(shelf.join("b.cbz").exists(), "a tap right after the long press deletes nothing");
+        if let Some(View::Delete(v)) = a.stack.last_mut() {
+            v.shown -= CONFIRM_AFTER;
+        }
+        a.act(Act::ConfirmDelete).unwrap();
+        a.act(Act::ConfirmDelete).unwrap();
+        assert!(!shelf.join("b.cbz").exists());
+        assert!(shelf.join("a.cbz").exists() && shelf.join("S/v1.cbz").exists(), "only that one");
+        assert_eq!(a.stack.len(), depth, "back on the shelf");
+        assert!(matches!(a.stack.last(), Some(View::List(l)) if !l.local.iter().any(|i| i.name == "b")));
+        let had = |a: &App| crate::progress::lines(Path::new(&a.state)).join("\n");
+        assert!(!had(&a).contains("b.cbz"), "its place forgotten: {}", had(&a));
+        let marks = std::fs::read_to_string(crate::marks::beside(Path::new(&a.state))).unwrap_or_default();
+        assert!(!marks.contains("b.cbz"), "its bookmarks forgotten: {marks}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Nothing is deleted when the file changed since the question, is a link, a folder or
+    /// outside the comics folder, is the book being read, or the delete fails (then its place
+    /// and bookmarks stay).
+    #[test]
+    fn deleting_a_book_refuses_what_it_should_not_touch() {
+        if Fonts::for_test().is_none() {
+            return;
+        }
+        let (dir, shelf, mut a) = shelf_to_delete("refuse");
+        turn_on_deleting(&mut a);
+        let confirm = |a: &mut App| {
+            if let Some(View::Delete(v)) = a.stack.last_mut() {
+                v.shown -= CONFIRM_AFTER;
+            }
+            a.act(Act::ConfirmDelete)
+        };
+        // Changed after the question: kept.
+        let b = row_of(&a, "b");
+        a.act(Act::AskDelete(b, (300, 1400))).unwrap();
+        let z = crate::book::tests::zip(&[("1.png", &b"x"[..], false), ("2.png", &b"yy"[..], false)]);
+        std::fs::write(shelf.join("b.cbz"), z).unwrap();
+        assert!(confirm(&mut a).is_err());
+        assert!(shelf.join("b.cbz").exists());
+        a.stack.truncate(2);
+        // The delete fails: place and bookmarks kept.
+        a.refresh_shelf();
+        let b = row_of(&a, "b");
+        a.act(Act::AskDelete(b, (300, 1400))).unwrap();
+        FAIL_DELETE.with(|f| f.set(true));
+        assert!(confirm(&mut a).is_err());
+        FAIL_DELETE.with(|f| f.set(false));
+        assert!(shelf.join("b.cbz").exists());
+        assert!(crate::progress::lines(Path::new(&a.state)).join("\n").contains("b.cbz"));
+        assert!(std::fs::read_to_string(crate::marks::beside(Path::new(&a.state))).unwrap().contains("b.cbz"));
+        a.stack.truncate(2);
+        // The book being read (read last, not finished): not asked.
+        let arg = shelf.join("a.cbz").to_string_lossy().into_owned();
+        crate::progress::Progress::new(Path::new(&a.state), &[arg]).save(0, 0, "a.cbz:1.png").unwrap();
+        a.refresh_shelf();
+        let i = row_of(&a, "a");
+        assert!(a.act(Act::AskDelete(i, (300, 1400))).is_err());
+        assert!(!matches!(a.stack.last(), Some(View::Delete(_))));
+        // Not a regular file in the comics folder.
+        let out = dir.join("outside.cbz");
+        std::fs::write(&out, b"x").unwrap();
+        assert!(shelf::doomed(&shelf, &out).is_err(), "outside");
+        assert!(shelf::doomed(&shelf, &shelf.join("S")).is_err(), "a folder");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&out, shelf.join("link.cbz")).unwrap();
+            assert!(shelf::doomed(&shelf, &shelf.join("link.cbz")).is_err(), "a link");
+            std::os::unix::fs::symlink(&dir, shelf.join("up")).unwrap();
+            assert!(shelf::doomed(&shelf, &shelf.join("up/outside.cbz")).is_err(), "out through a link");
+        }
+        assert!(shelf::doomed(&shelf, &shelf.join("../outside.cbz")).is_err());
+        let plan = shelf::doomed(&shelf, &shelf.join("a.cbz")).unwrap();
+        std::fs::create_dir_all(dir.join("other")).unwrap();
+        assert!(shelf::delete_book(&dir.join("other"), &plan).is_err(), "not in that comics folder");
+        assert!(shelf.join("a.cbz").exists() && out.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
