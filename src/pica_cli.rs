@@ -852,6 +852,25 @@ pub(crate) fn complete_eps(dir: &Path, id: &str) -> HashSet<u64> {
         .collect()
 }
 
+/// What changes when a chapter of comic `id` on the Kindle does: how many chapter folders it
+/// has, and their modified times together (each page and each page list is renamed into its
+/// chapter's folder when it is written, a chapter removed goes with its folder). None: no
+/// chapter of it here. Also the newest of those times (ns since 1970).
+pub(crate) fn cache_stamp(dir: &Path, id: &str) -> Option<((usize, u128), u128)> {
+    let rd = std::fs::read_dir(dir.join("cache").join(id)).ok()?;
+    let (mut stamp, mut newest) = ((0usize, 0u128), 0u128);
+    for e in rd.flatten() {
+        if e.file_name().to_str().is_none_or(|n| n.parse::<u64>().is_err()) {
+            continue;
+        }
+        let t = e.metadata().ok().and_then(|m| m.modified().ok());
+        let ns = t.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
+        stamp = (stamp.0 + 1, stamp.1.wrapping_add(ns.wrapping_mul(stamp.0 as u128 + 1)));
+        newest = newest.max(ns);
+    }
+    (stamp.0 > 0).then_some((stamp, newest))
+}
+
 /// Chapters of comic `id` listed short (a `PART` list, no pages.tsv) with at least one of their
 /// images here: they read offline, but are not complete.
 pub(crate) fn part_eps(dir: &Path, id: &str) -> HashSet<u64> {
