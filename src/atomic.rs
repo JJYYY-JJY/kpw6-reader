@@ -56,6 +56,27 @@ pub fn write(path: &Path, data: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Add `data` to the end of `path` (made if missing) and wait for it to be on disk. A power cut
+/// or a full disk can leave part of it there, so what reads it back must know a whole record
+/// (`progress` takes a line once its newline is there and its check sum matches).
+pub fn append(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    #[cfg(test)]
+    if READ_ONLY.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|d| path.starts_with(d)) {
+        return Err(std::io::Error::from_raw_os_error(30));
+    }
+    let new = !path.exists();
+    let mut f = fs::OpenOptions::new().create(true).append(true).open(path)?;
+    f.write_all(data)?;
+    f.sync_all()?;
+    if new {
+        let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        if let Ok(d) = File::open(dir) {
+            let _ = d.sync_all();
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

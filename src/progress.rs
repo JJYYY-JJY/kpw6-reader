@@ -4,6 +4,14 @@
 //! kept too, so a book whose files changed (pages added or removed) still reopens on the same
 //! page when that page still exists. Writes go to a temporary file that is then renamed over the
 //! old one, so a crash or power loss leaves either the old or the new state, never a torn file.
+//!
+//! A page turn does not write the whole file again (with thousands of chapters kept it is about
+//! 100 KB of flash a turn): it adds one short line to a journal beside it ([`journal_of`]),
+//! which every read takes in on top of the file. The journal is folded into the file once it
+//! holds [`JOURNAL_MAX`] lines, when a book closes ([`Progress::settle`]) and when a book moved
+//! since its place was saved takes that place over. A journal line counts once its newline is
+//! on disk and its check sum matches, so a power cut or a full disk while it is added costs that
+//! line only; one cut while folding in leaves a journal whose places the file already has.
 
 use std::collections::HashMap;
 use std::fs;
@@ -17,6 +25,77 @@ const MAX_BOOKS: usize = 200;
 /// gives up its oldest chapter, so a long series does not push the other comics' chapters out.
 /// (The file is written on each page turn: 2000 chapters make it about 100 KB.)
 const MAX_CHAPTERS: usize = 2000;
+
+/// Page turns kept in the journal before it is folded into the file.
+const JOURNAL_MAX: usize = 100;
+
+/// Saves (and folds) one at a time: a background chapter's and the one read.
+static SAVING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The journal beside the file `path`: `progress.txt.journal`.
+pub(crate) fn journal_of(path: &Path) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".journal");
+    path.with_file_name(name)
+}
+
+/// A journal line's check sum (FNV-1a), of the line before it.
+fn sum(line: &str) -> u32 {
+    line.bytes().fold(0x811c_9dc5, |h, b| (h ^ b as u32).wrapping_mul(0x0100_0193))
+}
+
+/// A state file as text, "" when there is none yet; any other failure (it is a directory, it
+/// cannot be read) is one.
+fn text(path: &Path) -> std::io::Result<String> {
+    match crate::atomic::read_text(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        r => r,
+    }
+}
+
+/// The file and its journal read together.
+struct Read {
+    /// Every place, the most recent first, one line per book.
+    lines: Vec<String>,
+    /// The journal's whole lines.
+    journal: usize,
+    /// The journal ends in the middle of a line (cut there): the next one starts on a new line.
+    torn: bool,
+}
+
+/// The journal's whole, sound lines (oldest first), and whether it ends cut in a line.
+fn turns(jtext: &str) -> (Vec<&str>, bool) {
+    let whole = jtext.rfind('\n').map_or("", |i| &jtext[..i]);
+    let turns = whole
+        .lines()
+        .filter_map(|l| {
+            let (line, s) = l.rsplit_once('\t')?;
+            (s.len() == 8 && u32::from_str_radix(s, 16).ok()? == sum(line)).then_some(line)
+        })
+        .collect();
+    (turns, !jtext.is_empty() && !jtext.ends_with('\n'))
+}
+
+fn read_all(path: &Path) -> std::io::Result<Read> {
+    let file = text(path)?;
+    let jtext = text(&journal_of(path))?;
+    let (turns, torn) = turns(&jtext);
+    let lines = if turns.is_empty() {
+        file.lines().map(str::to_owned).collect()
+    } else {
+        // A book's newest place is the journal's last line for it.
+        let newer: std::collections::HashSet<&str> =
+            turns.iter().map(|l| l.split('\t').next().unwrap_or_default()).collect();
+        let mut seen = std::collections::HashSet::new();
+        let journal = turns.iter().rev().filter(|l| seen.insert(l.split('\t').next().unwrap_or_default()));
+        journal
+            .copied()
+            .chain(file.lines().filter(|l| !newer.contains(l.split('\t').next().unwrap_or_default())))
+            .map(str::to_owned)
+            .collect()
+    };
+    Ok(Read { lines, journal: turns.len(), torn })
+}
 
 pub(crate) fn online(key: &str) -> bool {
     key.starts_with("pica:")
@@ -32,6 +111,9 @@ pub struct Progress {
     /// What the book is made of (`book::identity`): its place is found by it when the book was
     /// moved or renamed. Empty: by its path only.
     id: String,
+    /// Saved once already: a place under a path gone since was taken over then, so the page
+    /// turns after it read the journal alone.
+    saved: std::sync::atomic::AtomicBool,
 }
 
 /// A saved position: (file index, page within the file, file's page name).
@@ -45,6 +127,7 @@ impl Progress {
             keep: MAX_BOOKS,
             keep_online: MAX_CHAPTERS,
             id: String::new(),
+            saved: Default::default(),
         }
     }
 
@@ -65,7 +148,7 @@ impl Progress {
     }
 
     fn lines(&self) -> Vec<String> {
-        crate::atomic::read_text(&self.path).map(|s| s.lines().map(str::to_owned).collect()).unwrap_or_default()
+        read_all(&self.path).map(|r| r.lines).unwrap_or_default()
     }
 
     pub fn load(&self) -> Option<Saved> {
@@ -91,15 +174,64 @@ impl Progress {
         if !self.id.is_empty() {
             mine += &format!("\t{}", self.id);
         }
+        let _one = SAVING.lock().unwrap_or_else(|e| e.into_inner());
+        let failed = |p: &Path, e: std::io::Error| format!("{}: {e}", p.display());
+        let journal = journal_of(&self.path);
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.saved.load(Relaxed) && self.path.is_file() {
+            // A page turn: only the journal is read.
+            let jtext = text(&journal).map_err(|e| failed(&journal, e))?;
+            let (turns, torn) = turns(&jtext);
+            if turns.len() < JOURNAL_MAX {
+                return self.add(&journal, &mine, torn);
+            }
+        }
+        let read = read_all(&self.path).map_err(|e| failed(&self.path, e))?;
         // The place it had under a path gone since (moved or renamed) is this one now.
-        let lines = self.lines();
-        let was = moved(lines.iter().map(String::as_str), &self.id).map(|(k, _)| k.to_owned());
+        let was = moved(read.lines.iter().map(String::as_str), &self.id).map(|(k, _)| k.to_owned());
+        let r = if was.is_none() && read.journal < JOURNAL_MAX {
+            self.add(&journal, &mine, read.torn)
+        } else {
+            self.fold(Some(mine), read.lines, was)
+        };
+        self.saved.store(r.is_ok(), Relaxed);
+        r
+    }
+
+    /// Add `line` to the journal (after a newline, when it was `torn`).
+    fn add(&self, journal: &Path, line: &str, torn: bool) -> Result<(), String> {
+        let turn = format!("{}{line}\t{:08x}\n", if torn { "\n" } else { "" }, sum(line));
+        crate::atomic::append(journal, turn.as_bytes()).map_err(|e| format!("{}: {e}", journal.display()))
+    }
+
+    /// Fold the journal into the file (a book closing: the next page turns start a new one).
+    /// Failing, the places stay where they are, the journal included.
+    pub fn settle(&self) {
+        if let Err(e) = self.settle_result() {
+            elog!("progress not settled: {e}");
+        }
+    }
+
+    pub(crate) fn settle_result(&self) -> Result<(), String> {
+        let _one = SAVING.lock().unwrap_or_else(|e| e.into_inner());
+        if !journal_of(&self.path).exists() {
+            return Ok(());
+        }
+        let read = read_all(&self.path).map_err(|e| format!("{}: {e}", self.path.display()))?;
+        self.fold(None, read.lines, None)
+    }
+
+    /// Write the file again from `lines` (the file and journal read together), `mine` first,
+    /// dropping the place under `was`, then the journal, now in it.
+    fn fold(&self, mine: Option<String>, lines: Vec<String>, was: Option<String>) -> Result<(), String> {
+        let ours = mine.is_some();
         let others = lines.into_iter().filter(|l| {
             let k = l.split('\t').next();
-            k != Some(&self.key) && k != was.as_deref() && matches!(l.split('\t').count(), 4 | 5)
+            (!ours || k != Some(&self.key)) && k != was.as_deref() && matches!(l.split('\t').count(), 4 | 5)
         });
         let mut local = 0;
-        let mut body: Vec<String> = std::iter::once(mine)
+        let mut body: Vec<String> = mine
+            .into_iter()
             .chain(others)
             .filter(|l| {
                 online(l.split('\t').next().unwrap_or_default()) || {
@@ -108,9 +240,23 @@ impl Progress {
                 }
             })
             .collect();
-        drop_chapters(&mut body, self.keep_online);
+        drop_chapters(&mut body, self.keep_online, ours);
         crate::atomic::write(&self.path, (body.join("\n") + "\n").as_bytes())
-            .map_err(|e| format!("{}: {e}", self.path.display()))
+            .map_err(|e| format!("{}: {e}", self.path.display()))?;
+        // Now in the file. (Left by a cut here, it holds only places the file has.)
+        let journal = journal_of(&self.path);
+        match fs::remove_file(&journal) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                // Its places would read as newer than the file's: empty it at least.
+                fs::OpenOptions::new()
+                    .write(true)
+                    .truncate(true)
+                    .open(&journal)
+                    .map(drop)
+                    .map_err(|_| format!("{}: {e}", journal.display()))
+            }
+            _ => Ok(()),
+        }
     }
 }
 
@@ -124,10 +270,10 @@ fn comic_of(l: &str) -> Option<&str> {
     })
 }
 
-/// Down to `keep` chapters read online in `lines` (most recent first; the first is the one just
-/// saved and stays): each over it is the oldest of the comic with the most kept, the one read
-/// longest ago among the longest.
-fn drop_chapters(lines: &mut Vec<String>, keep: usize) {
+/// Down to `keep` chapters read online in `lines` (most recent first; with `first_stays` the
+/// first is the one just saved and stays): each over it is the oldest of the comic with the most
+/// kept, the one read longest ago among the longest.
+fn drop_chapters(lines: &mut Vec<String>, keep: usize, first_stays: bool) {
     let gone = {
         let of: Vec<Option<&str>> = lines.iter().map(|l| comic_of(l)).collect();
         let mut count: HashMap<&str, usize> = HashMap::new();
@@ -141,7 +287,10 @@ fn drop_chapters(lines: &mut Vec<String>, keep: usize) {
         let mut gone = vec![false; lines.len()];
         for _ in keep..total {
             let most = count.values().copied().max().unwrap_or(0);
-            let Some(i) = (1..lines.len()).rev().find(|&i| !gone[i] && of[i].is_some_and(|c| count[c] == most)) else {
+            let Some(i) = (first_stays as usize..lines.len())
+                .rev()
+                .find(|&i| !gone[i] && of[i].is_some_and(|c| count[c] == most))
+            else {
                 break;
             };
             gone[i] = true;
@@ -203,7 +352,8 @@ impl Table {
     pub fn read(path: &Path) -> Self {
         let mut by_key = HashMap::new();
         let mut with_id = Vec::new();
-        for l in crate::atomic::read_text(path).unwrap_or_default().lines() {
+        for l in read_all(path).map(|r| r.lines).unwrap_or_default() {
+            let l = l.as_str();
             if let Some((k, s)) = parse(l) {
                 // The file keeps the most recent first, and that is the one `load` finds.
                 by_key.entry(k.to_owned()).or_insert(s);
@@ -213,6 +363,11 @@ impl Table {
             }
         }
         Table { by_key, with_id }
+    }
+
+    /// Every book's key with its place.
+    pub fn all(&self) -> impl Iterator<Item = (&str, &Saved)> {
+        self.by_key.iter().map(|(k, s)| (k.as_str(), s))
     }
 
     /// What `Progress::new(path, args).load()` would give.
@@ -246,9 +401,10 @@ impl Table {
 /// Every book's key with what the book is made of (`book::identity`; empty when the line has
 /// none), the one read last first.
 pub fn keys_with_ids(path: &Path) -> Vec<(String, String)> {
-    crate::atomic::read_text(path)
-        .map(|s| {
-            s.lines()
+    read_all(path)
+        .map(|r| {
+            r.lines
+                .iter()
                 .filter_map(|l| {
                     let mut f = l.split('\t');
                     let k = f.next().filter(|k| !k.is_empty())?;
@@ -262,8 +418,10 @@ pub fn keys_with_ids(path: &Path) -> Vec<(String, String)> {
 /// Every book's key, the one read last first.
 #[cfg(test)]
 pub fn keys(path: &Path) -> Vec<String> {
-    crate::atomic::read_text(path)
-        .map(|s| s.lines().filter_map(|l| l.split('\t').next().filter(|k| !k.is_empty()).map(str::to_owned)).collect())
+    read_all(path)
+        .map(|r| {
+            r.lines.iter().filter_map(|l| l.split('\t').next().filter(|k| !k.is_empty()).map(str::to_owned)).collect()
+        })
         .unwrap_or_default()
 }
 
@@ -323,6 +481,7 @@ mod tests {
         Progress::new(&state, &[book("a.cbz")]).save(1, 0, "p1").unwrap();
         Progress::new(&state, &[book("b.cbz")]).save(5, 2, "p5").unwrap();
         Progress::new(&state, &[format!("pica:{}:1", "x")]).save(3, 0, "0004.jpg").unwrap();
+        Progress::new(&state, &[book("a.cbz")]).settle();
         // A stale line for a.cbz after its newest one, and lines that do not parse.
         let text = fs::read_to_string(&state).unwrap();
         let stale = format!("{}\t9\t9\told\n", fs::canonicalize(book("a.cbz")).unwrap().display());
@@ -355,16 +514,19 @@ mod tests {
         a.save(5, 0, "a.cbz:p6.jpg").unwrap();
         assert_eq!(a.load(), Some((5, 0, "a.cbz:p6.jpg".into())));
         assert_eq!(b.load(), Some((0, 0, "x y".into())));
+        a.settle();
         assert_eq!(fs::read_to_string(&path).unwrap().lines().count(), 2);
         // Garbage lines are ignored and dropped on the next save.
         fs::write(&path, "junk\n\t\t\n".to_string() + &fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(a.load(), Some((5, 0, "a.cbz:p6.jpg".into())));
         a.save(6, 0, "n").unwrap();
+        a.settle();
         assert_eq!(fs::read_to_string(&path).unwrap().lines().count(), 2);
         // Old entries fall off.
         for i in 0..MAX_BOOKS + 5 {
             Progress::new(&path, &[format!("/b{i}")]).save(i, 0, "p").unwrap();
         }
+        a.settle();
         assert_eq!(fs::read_to_string(&path).unwrap().lines().count(), MAX_BOOKS);
         assert_eq!(a.load(), None);
         fs::remove_dir_all(&d).unwrap();
@@ -393,6 +555,7 @@ mod tests {
         let b = Progress::new(&path, &["/books/b.cbz".into()]);
         a.save(3, 1, "p4").unwrap();
         b.save(7, 0, "p8").unwrap();
+        b.settle();
         let mut raw = fs::read(&path).unwrap();
         raw.extend_from_slice(b"/books/c\xff.cbz\t1\t0\tp\xfe\n");
         fs::write(&path, raw).unwrap();
@@ -414,12 +577,14 @@ mod tests {
         let path = d.join("progress.txt");
         let local = Progress::new(&path, &["/books/a.cbz".into()]);
         local.save(4, 0, "p5").unwrap();
+        local.settle();
         let chapter = |i: usize| Progress::new(&path, &[format!("pica:{:024x}:{i}", 7)]);
         // As if chapters 1 to MAX_CHAPTERS + 29 had been read (newest first), then one more.
         let older: String =
             (1..MAX_CHAPTERS + 30).rev().map(|i| format!("pica:{:024x}:{i}\t9\t0\t0010.jpg\n", 7)).collect();
         fs::write(&path, fs::read_to_string(&path).unwrap() + &older).unwrap();
         chapter(MAX_CHAPTERS + 30).save(9, 0, "0010.jpg").unwrap();
+        local.settle();
         assert_eq!(local.load(), Some((4, 0, "p5".into())));
         assert_eq!(chapter(30).load(), None);
         assert_eq!(chapter(31).load(), Some((9, 0, "0010.jpg".into())));
@@ -429,6 +594,7 @@ mod tests {
         for i in 0..MAX_BOOKS {
             Progress::new(&path, &[format!("/books/v{i}.cbz")]).save(0, 0, "p").unwrap();
         }
+        local.settle();
         assert_eq!(local.load(), None);
         assert_eq!(chapter(31).load(), Some((9, 0, "0010.jpg".into())));
         assert_eq!(keys(&path).len(), MAX_BOOKS + MAX_CHAPTERS);
@@ -450,6 +616,7 @@ mod tests {
         for i in 1..=30 {
             chapter("a", i).save(i, 0, "p").unwrap();
         }
+        chapter("a", 30).settle();
         assert_eq!(keys(&path).len(), 20);
         assert!((1..=3).all(|i| chapter("b", i).load().is_some()));
         assert_eq!(chapter("a", 13).load(), None);
@@ -458,6 +625,7 @@ mod tests {
         for i in 4..=10 {
             chapter("b", i).save(i, 0, "p").unwrap();
         }
+        chapter("b", 10).settle();
         assert_eq!(keys(&path).len(), 20);
         assert!((1..=10).all(|i| chapter("b", i).load().is_some()));
         assert_eq!(chapter("a", 20).load(), None);
@@ -477,9 +645,126 @@ mod tests {
         for i in 0..MAX_BOOKS + 60 {
             comic(i).save(i + 1, 0, "").unwrap();
         }
+        comic(0).settle();
         assert_eq!(keys(&path).len(), MAX_BOOKS + 50);
         assert_eq!(comic(9).load(), None);
         assert_eq!(comic(10).load(), Some((11, 0, String::new())));
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A page turn adds one short line to a small journal beside the file instead of writing the
+    /// whole file again; the journal is folded in once it is long, or when the book closes
+    /// (`settle`).
+    #[test]
+    fn a_page_turn_writes_one_short_line() {
+        let d = std::env::temp_dir().join(format!("kpw6-progress-turn-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let path = d.join("progress.txt");
+        let older: String = (1..1500).map(|i| format!("pica:{:024x}:{i}\t9\t0\t0010.jpg\n", 7)).collect();
+        fs::write(&path, &older).unwrap();
+        let p = Progress::new(&path, &["pica:aa:3".into()]);
+        for page in 0..JOURNAL_MAX {
+            p.save(page, 0, &format!("{page:04}.jpg")).unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), older, "the file itself was written again");
+            assert_eq!(p.load(), Some((page, 0, format!("{page:04}.jpg"))));
+            assert_eq!(Table::read(&path).get(&["pica:aa:3".into()]), Some(&(page, 0, format!("{page:04}.jpg"))));
+        }
+        let journal = journal_of(&path);
+        assert!(fs::metadata(&journal).unwrap().len() < 64 * JOURNAL_MAX as u64);
+        assert_eq!(keys(&path).len(), 1500, "one place for the chapter: {:?}", &keys(&path)[..3]);
+        // Once long, the next save folds it in.
+        p.save(99, 0, "0099.jpg").unwrap();
+        assert!(!journal.exists());
+        assert!(fs::read_to_string(&path).unwrap().starts_with("pica:aa:3\t99\t0\t0099.jpg\n"));
+        // And when the book closes.
+        p.save(7, 0, "0007.jpg").unwrap();
+        assert!(journal.exists());
+        p.settle();
+        assert!(!journal.exists());
+        assert_eq!(p.load(), Some((7, 0, "0007.jpg".into())));
+        assert_eq!(keys(&path).len(), 1500);
+        assert_eq!(fs::read_dir(&d).unwrap().count(), 1, "temporary files left behind");
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// The power cut at any moment: while a line is added (a part of it, or zeros on a FAT
+    /// file system whose size was written before its data) the place before it stays; while the
+    /// journal is folded in (the file replaced, the journal not removed yet) nothing is lost.
+    #[test]
+    fn a_power_cut_at_any_point_keeps_a_place() {
+        let d = std::env::temp_dir().join(format!("kpw6-progress-cut-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let path = d.join("progress.txt");
+        let journal = journal_of(&path);
+        let a = Progress::new(&path, &["/books/a.cbz".into()]);
+        let b = Progress::new(&path, &["/books/b.cbz".into()]);
+        b.save(2, 0, "b3").unwrap();
+        b.settle();
+        a.save(1, 0, "a2").unwrap();
+        let before = fs::read(&journal).unwrap();
+        a.save(2, 0, "a3").unwrap();
+        let after = fs::read(&journal).unwrap();
+        for cut in before.len()..after.len() {
+            for tail in [&b""[..], &[0u8; 40][..]] {
+                let mut torn = after[..cut].to_vec();
+                torn.extend_from_slice(tail);
+                fs::write(&journal, &torn).unwrap();
+                assert_eq!(a.load(), Some((1, 0, "a2".into())), "cut at {cut} of {}", after.len());
+                assert_eq!(b.load(), Some((2, 0, "b3".into())));
+                // The next page turn after the restart is kept, whole.
+                a.save(5, 0, "a6").unwrap();
+                assert_eq!(a.load(), Some((5, 0, "a6".into())));
+                assert_eq!(Table::read(&path).get(&["/books/a.cbz".into()]), Some(&(5, 0, "a6".into())));
+                b.save(3, 0, "b4").unwrap();
+                assert_eq!((a.load(), b.load()), (Some((5, 0, "a6".into())), Some((3, 0, "b4".into()))));
+                fs::write(&journal, &before).unwrap();
+                b.save(2, 0, "b3").unwrap();
+            }
+        }
+        // Cut while folding in: the file holds the journal's places, the journal is still there.
+        // Then more pages turned: the newest place wins.
+        fs::write(&journal, &after).unwrap();
+        let kept = fs::read(&journal).unwrap();
+        a.settle();
+        fs::write(&journal, &kept).unwrap();
+        assert_eq!(a.load(), Some((2, 0, "a3".into())));
+        a.save(8, 0, "a9").unwrap();
+        b.save(4, 0, "b5").unwrap();
+        a.settle();
+        assert_eq!((a.load(), b.load()), (Some((8, 0, "a9".into())), Some((4, 0, "b5".into()))));
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Nothing can be written (a full disk, the user storage gone read-only): the save fails, as
+    /// before, and the places already kept stay. A damaged line in the journal costs that line.
+    #[test]
+    fn a_full_disk_or_a_bad_line_in_the_journal_loses_no_other_place() {
+        let d = std::env::temp_dir().join(format!("kpw6-progress-jfull-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let path = d.join("progress.txt");
+        let journal = journal_of(&path);
+        let a = Progress::new(&path, &["/books/a.cbz".into()]);
+        let b = Progress::new(&path, &["/books/b.cbz".into()]);
+        a.save(1, 0, "a2").unwrap();
+        b.save(4, 0, "b5").unwrap();
+        crate::atomic::READ_ONLY.lock().unwrap().push(d.clone());
+        let failed = (a.save(3, 0, "a4"), a.settle_result());
+        crate::atomic::READ_ONLY.lock().unwrap().retain(|p| *p != d);
+        assert!(failed.0.is_err() && failed.1.is_err(), "{failed:?}");
+        assert_eq!((a.load(), b.load()), (Some((1, 0, "a2".into())), Some((4, 0, "b5".into()))));
+        // A flipped byte in a's line: a falls back to what the file has (none here), b stays.
+        let mut raw = fs::read(&journal).unwrap();
+        let at = raw.windows(5).position(|w| w == b"a.cbz").unwrap();
+        raw[at] = b'e';
+        fs::write(&journal, &raw).unwrap();
+        assert_eq!((a.load(), b.load()), (None, Some((4, 0, "b5".into()))));
+        a.save(2, 0, "a3").unwrap();
+        a.settle();
+        assert_eq!((a.load(), b.load()), (Some((2, 0, "a3".into())), Some((4, 0, "b5".into()))));
+        assert_eq!(keys(&path), ["/books/a.cbz", "/books/b.cbz"]);
         fs::remove_dir_all(&d).unwrap();
     }
 
@@ -500,6 +785,8 @@ mod tests {
             hs.into_iter().map(|h| h.join().unwrap()).sum()
         });
         assert_eq!(failed, 0, "saves failed");
+        assert_eq!(keys(&path).len(), 8);
+        Progress::new(&path, &["/b0".into()]).settle();
         let text = fs::read_to_string(&path).unwrap();
         assert!(!text.is_empty() && text.lines().all(|l| l.split('\t').count() == 4), "{text:?}");
         assert_eq!(fs::read_dir(&d).unwrap().count(), 1, "temporary files left behind");

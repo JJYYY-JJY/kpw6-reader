@@ -1577,6 +1577,16 @@ impl<'a> Reader<'a> {
 /// Reading position bookkeeping shared by `flip` and `sim`.
 struct Bookmark(Option<progress::Progress>);
 
+/// The book closing (another opens, the reader goes back to a list, or quits): its page turns
+/// are folded into the file of places.
+impl Drop for Bookmark {
+    fn drop(&mut self) {
+        if let Some(p) = &self.0 {
+            p.settle();
+        }
+    }
+}
+
 impl Bookmark {
     fn new(o: &Opts, default: Option<&str>) -> Self {
         Bookmark(

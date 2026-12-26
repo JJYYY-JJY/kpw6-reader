@@ -3541,7 +3541,8 @@ impl App {
                 Ok(Flow::Redraw(false))
             }
             Act::ClearRecent => {
-                for f in [self.recent_path(), self.dir.join("last-ep.txt")] {
+                let left = self.dir.join("last-ep.txt");
+                for f in [self.recent_path(), crate::progress::journal_of(&left), left] {
                     match std::fs::remove_file(&f) {
                         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                             return Err(format!("{}: {e}", f.display()))
@@ -8581,7 +8582,9 @@ mod tests {
         pica_cli::last_ep_store(&a.dir, &comic(2).id).save(1, 0, "").unwrap();
         let eps = pica_cli::last_eps(&a.dir);
         assert_eq!((eps.len(), eps[&id], eps[&comic(2).id]), (2, 3, 1));
-        std::fs::remove_file(a.dir.join("last-ep.txt")).unwrap();
+        for f in ["last-ep.txt", "last-ep.txt.journal"] {
+            let _ = std::fs::remove_file(a.dir.join(f));
+        }
         // Where it was left: the chapter, then the page of the chapter's saved list.
         assert_eq!(a.continue_label(&id, 2), "继续阅读 · 第 2 话");
         crate::progress::Progress::new(Path::new(&a.state), &[format!("pica:{id}:2")]).save(4, 0, "0005.jpg").unwrap();
