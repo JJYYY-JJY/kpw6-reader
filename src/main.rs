@@ -103,6 +103,7 @@ mod pica_ui;
 mod pinyin;
 mod power;
 mod progress;
+mod readtime;
 mod settings;
 mod sevenz;
 mod shelf;
@@ -1735,6 +1736,7 @@ fn cmd_flip(o: &Opts) -> Result<(), String> {
             flip_dir: false,
             parts: &[],
             end_note: None,
+            time_file: None,
         },
     )?;
     Ok(())
@@ -1760,6 +1762,8 @@ struct ReadCtx<'a> {
     /// Nothing comes after this one (the last book of its folder, the last chapter there is):
     /// what a forward turn on its last page says first ([`end_step`]).
     end_note: Option<&'a str>,
+    /// Where how long was read is kept ([`readtime`]); None: not kept.
+    time_file: Option<&'a Path>,
 }
 
 /// What a forward turn on the last page does ([`ReadCtx::end_note`], `warned`: it was said
@@ -1868,6 +1872,9 @@ fn flip_loop(d: &mut Display, t: &mut TouchDevice, o: &Opts, bm: &Bookmark, ctx:
         Err(e) => return Err(e),
     };
     bm.save_opened(o, cur);
+    // How long was read: the gaps between the pages shown, written when reading ends.
+    let mut read_time = readtime::Recorder::new(ctx.time_file.map(Path::to_path_buf));
+    read_time.shown();
     let marks = bm.marks(o);
     // A book moved or renamed: its bookmarks follow it now, for the shelf to count where it is.
     if let Some(Err(e)) = marks.as_ref().map(marks::Marks::adopt) {
@@ -2023,6 +2030,7 @@ fn flip_loop(d: &mut Display, t: &mut TouchDevice, o: &Opts, bm: &Bookmark, ctx:
                                 Ok(np) => {
                                     (cur, heading, failed) = (np, fwd, None);
                                     bm.save(o, cur);
+                                    read_time.shown();
                                 }
                                 Err(e) => {
                                     show_failed(d, &mut fonts, p, &e)?;
@@ -2067,6 +2075,7 @@ fn flip_loop(d: &mut Display, t: &mut TouchDevice, o: &Opts, bm: &Bookmark, ctx:
                 Ok(p) => {
                     (cur, heading, warned) = (p, fwd, false);
                     bm.save(o, cur);
+                    read_time.shown();
                 }
                 Err(e) => {
                     show_failed(d, &mut fonts, target.0, &e)?;
