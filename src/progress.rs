@@ -161,6 +161,17 @@ impl Table {
         self.by_key.get(&key(args))
     }
 
+    /// The books right in folder `dir` (its real path) that have a place: their names and
+    /// places.
+    pub fn in_folder(&self, dir: &Path) -> Vec<(&str, &Saved)> {
+        let prefix = format!("{}/", clean(&dir.to_string_lossy()));
+        self.by_key
+            .iter()
+            .filter_map(|(k, s)| Some((k.strip_prefix(prefix.as_str())?, s)))
+            .filter(|(n, _)| !n.is_empty() && !n.contains(['/', '|']))
+            .collect()
+    }
+
     /// Whether a place may have been saved for a book moved or renamed since: a line that
     /// carries a book's identity under a path no longer there.
     pub fn has_moved(&self) -> bool {
