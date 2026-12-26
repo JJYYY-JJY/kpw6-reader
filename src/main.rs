@@ -94,6 +94,7 @@ mod book;
 mod calib;
 mod hal;
 mod img;
+mod jump;
 mod marks;
 mod menu;
 mod pica;

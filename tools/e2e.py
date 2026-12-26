@@ -141,7 +141,7 @@ MANUAL = [
     ("下载时插 USB", "测完后拔掉 USB，在哔咔里开始下载一部漫画，再插上电脑选“传输文件”，过一会儿拔掉",
      "插着时不死机，拔掉后下载接着走，已下载里能看"),
     ("看截图", "打开输出文件夹里的截图",
-     "shelf-finished：第 10 卷标着“读完”；last-page-note：底下有“读完了：这是这个文件夹的最后一本”；home-folder-done：继续阅读写着“读完了”；home：标题旁有时间和电量，和 Kindle 自己显示的电量差不多；kindle-home：是 Kindle 自己的主页；page-*：没有残影、白边裁得对；"
+     "shelf-finished：第 10 卷标着“读完”；last-page-note：底下有“读完了：这是这个文件夹的最后一本”；home-folder-done：继续阅读写着“读完了”；home：标题旁有时间和电量，和 Kindle 自己显示的电量差不多；toc-jump：第12話标成灰色，顶上写“没有第 12.5 话，最近的是…”；kindle-home：是 Kindle 自己的主页；page-*：没有残影、白边裁得对；"
      "crop-*：前 9 页画面一样大、第 9 页左边没有黑条、最后两张各是跨页的完整一半"),
 ]
 
@@ -315,6 +315,17 @@ class App:
         text = self.log()
         last = text.rfind("menu toc ")
         return {m.group(1): tuple(map(int, m.group(2, 3, 4, 5))) for m in re.finditer(r"^toc-hit (.+) (\d+) (\d+) (\d+) (\d+)$", text[last:], re.M)}
+
+    def tap_pad(self, name):
+        text = self.log()
+        last = text.rfind("menu pad ")
+        h = {m.group(1): tuple(map(int, m.group(2, 3, 4, 5))) for m in re.finditer(r"^pad-hit (.+) (\d+) (\d+) (\d+) (\d+)$", text[last:], re.M)}
+        if name not in h:
+            raise Fail(f"no {name} on the keypad; have {sorted(h)}")
+        x, y, w, hh = h[name]
+        at = self.mark()
+        self.tap(x + w // 2, y + hh // 2)
+        return at
 
     def tap_toc(self, name):
         h = self.toc_hits()
@@ -754,6 +765,22 @@ def main(argv=None):
             _, pos = app.wait(r"^menu toc 1/(\d+)$", after=at)
             time.sleep(0.3)
             app.shot("toc")
+            # 跳到…: 12.5 typed on the keypad; no 第12.5話, so the nearest (第12話, the earlier
+            # of two as near) is marked on its screen, not opened.
+            at = app.mark()
+            app.tap_toc("Jump")
+            app.wait(r'^menu pad ""$', after=at)
+            for key, shown in (("Digit('1')", "1"), ("Digit('2')", "12"), ("Dot", "12."), ("Digit('5')", "12.5")):
+                t = app.tap_pad(key)
+                app.wait(rf'^menu pad "{re.escape(shown)}"$', after=t)
+            app.shot("toc-pad")
+            app.tap_pad("Go")
+            app.wait(r"^menu toc jump 12\.5 -> Nearest\(11\) 没有第 12\.5 话，最近的是“第12話”$", after=at)
+            app.wait(r"^menu toc 1/", after=at)
+            time.sleep(0.3)
+            app.shot("toc-jump")
+            if "Pick(11)" not in app.toc_hits():
+                raise Fail(f"the chapter found is not on the screen shown: {sorted(app.toc_hits())}")
             at = app.mark()
             app.tap_toc("Screen(true)")
             app.wait(r"^menu toc 2/", after=at)
