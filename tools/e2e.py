@@ -144,7 +144,7 @@ MANUAL = [
     ("下载时插 USB", "测完后拔掉 USB，在哔咔里开始下载一部漫画，再插上电脑选“传输文件”，过一会儿拔掉",
      "插着时不死机，拔掉后下载接着走，已下载里能看"),
     ("看截图", "打开输出文件夹里的截图",
-     "shelf-finished：第 10 卷标着“读完”；last-page-note：底下有“读完了：这是这个文件夹的最后一本”；home-folder-done：继续阅读写着“读完了”；home：标题旁有时间和电量，和 Kindle 自己显示的电量差不多；toc-jump：第12話标成灰色，顶上写“没有第 12.5 话，最近的是…”；comic-jump：第30話标成灰色，列表上面写“第30話”；home-ltr：继续阅读下面有一行小字“今天读了…”；delete-ask：写着书名、文件夹、大小，确认删除不在手指按的地方；kindle-home：是 Kindle 自己的主页；page-*：没有残影、白边裁得对；"
+     "shelf-finished：第 10 卷标着“读完”；last-page-note：底下有“读完了：这是这个文件夹的最后一本”；home-folder-done：继续阅读写着“读完了”；home：标题旁有时间和电量，和 Kindle 自己显示的电量差不多；toc-jump：第12話标成灰色，顶上写“没有第 12.5 话，最近的是…”；comic-jump：第30話标成灰色，列表上面写“第30話”；home-ltr：继续阅读下面有一行小字“今天读了…”；delete-ask：写着书名、文件夹、大小，确认删除不在手指按的地方；page-inverted、page-inverted-turned：黑底白画，翻页后残影多不多（多的话告诉我，反色时多刷新几次）；kindle-home：是 Kindle 自己的主页；page-*：没有残影、白边裁得对；"
      "crop-*：前 9 页画面一样大、第 9 页左边没有黑条、最后两张各是跨页的完整一半"),
 ]
 
@@ -349,7 +349,7 @@ class App:
         self.tap(W // 2, H // 2)
         text, _ = self.wait(r"^menu page ", after=at)
         # The clock and the battery, on the Kindle's own time zone and power supply.
-        if not re.search(r"^menu page .* status \d{1,2}:\d\d · (电量|充电) \d{1,3}%$", text[at:], re.M):
+        if not re.search(r"^menu page .* status \d{1,2}:\d\d · (电量|充电) \d{1,3}%( · 记得充电)?$", text[at:], re.M):
             raise Fail("menu status line: " + re.findall(r"^menu page .*$", text[at:], re.M)[-1])
         time.sleep(0.2)
 
@@ -788,6 +788,27 @@ def main(argv=None):
                 finally:
                     if out("lipc-get-prop com.lab126.powerd currentAmberLevel").strip() != str(v):
                         ssh(f"lipc-set-prop -i com.lab126.powerd currentAmberLevel {v}")
+            # 反色 from the menu (still open): the page shown again light on dark (with a flash),
+            # then back.
+            at = app.mark()
+            app.tap_menu("Invert")
+            _, pos = app.wait(r"^invert on$", after=at)
+            app.wait(r"^page \d+(\.\d)?/12 .* flash=true ", after=pos)
+            time.sleep(0.5)
+            app.shot("page-inverted")
+            # A page turned while inverted (no flash of its own): what ghosting looks like.
+            at = app.mark()
+            app.tap(150, 900)
+            app.wait(r"^page \d+(\.\d)?/12 ", after=at)
+            time.sleep(0.5)
+            app.shot("page-inverted-turned")
+            if "invert=on" not in out(f"cat {DEV_DIR}/settings.txt"):
+                raise Fail("反色 switched in the menu was not kept")
+            app.open_menu()
+            at = app.mark()
+            app.tap_menu("Invert")
+            app.wait(r"^invert off$", after=at)
+            app.open_menu()
             # The chapter list: the second screen, then a chapter from it.
             at = app.mark()
             app.tap_menu("Toc")

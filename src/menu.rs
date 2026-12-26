@@ -34,11 +34,15 @@ pub struct Info<'a> {
     /// How much of each chapter (as `chapters`) was read, 1.0 finished, for a line under it in
     /// the list; None for one not known (empty: none known).
     pub parts: &'a [Option<f32>],
+    /// The pages are shown inverted (反色), for its button.
+    pub invert: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Out {
     Close,
+    /// Switch 反色 (the reader shows the page again the other way).
+    Invert,
     /// Go to this file (0-based).
     Jump(usize),
     /// Leave the reader.
@@ -68,6 +72,8 @@ enum Hit {
     Light(i32),
     /// The warm light a step warmer (1) or cooler (-1).
     Warm(i32),
+    /// 反色 on or off.
+    Invert,
     Close,
     /// The chapter list.
     Toc,
@@ -123,7 +129,7 @@ struct Lights {
     warm: Option<(i32, i32)>,
 }
 
-/// The rows the warm light adds to the bottom panel, above the progress bar.
+/// The row above the progress bar (反色, the warm light).
 const WARM_ROW: usize = 170;
 
 fn set_light(v: i32) -> bool {
@@ -231,9 +237,9 @@ fn draw(
     let tw = w - 260 - pw - PAD - 30;
     let title = f.fit(T_BIG, info.title, tw);
     f.draw(&mut g, 260, (TOP - 64) / 2, T_BIG, BLACK, &title, Rect::new(260, 0, tw, TOP));
-    // Bottom panel: progress bar, then chapter and light buttons; with a warm light, its row
-    // above the bar (the panel that much taller).
-    let py = h - PANEL - if warm.is_some() { WARM_ROW } else { 0 };
+    // Bottom panel: a row for 反色 (and the warm light, when there is one), the progress bar,
+    // then chapter and light buttons.
+    let py = h - PANEL - WARM_ROW;
     ui::fill(&mut g, Rect::new(0, py, w, h - py), WHITE);
     ui::fill(&mut g, Rect::new(0, py, w, 4), BLACK);
     let label = format!("第 {} 页，共 {} 页", shown + 1, info.pages);
@@ -298,8 +304,19 @@ fn draw(
             hits.push((r, hit));
         }
     }
+    let wy = py + 75;
+    {
+        let r = Rect::new(PAD, wy, bw, 130);
+        let label = if info.invert { "反色 开" } else { "反色" };
+        if info.invert {
+            ui::fill(&mut g, r, BLACK);
+        } else {
+            ui::frame(&mut g, r, 3, BLACK);
+        }
+        centered(f, &mut g, r, T_SMALL, if info.invert { WHITE } else { BLACK }, label);
+        hits.push((r, Hit::Invert));
+    }
     if let Some((v, m)) = warm {
-        let wy = py + 75;
         let row: [(String, Option<Hit>); 3] = [
             ("冷".into(), (v > 0).then_some(Hit::Warm(-1))),
             (format!("暖光 {v}/{m}"), None),
@@ -755,6 +772,7 @@ pub fn run(
                                 outln!("mark page {} {}", info.page + 1, if on { "on" } else { "off" });
                             }
                         }
+                        Some(Hit::Invert) if at == first => return Ok(Out::Invert),
                         Some(Hit::Warm(dv)) if at == first => {
                             // Only on a tap, a step inside the range powerd reports; read back.
                             if let Some((v, m)) = wm {
@@ -812,6 +830,7 @@ mod tests {
                 flip_dir: false,
                 marks: None,
                 parts: &[],
+                invert: false,
             };
             for p in 0..37 {
                 assert_eq!(page_at(x_of(p, bar, &info), bar, &info), p);
@@ -829,6 +848,7 @@ mod tests {
             flip_dir: false,
             marks: None,
             parts: &[],
+            invert: false,
         };
         assert_eq!(page_at(700, bar, &one), 0);
     }
@@ -851,8 +871,8 @@ mod tests {
         assert_eq!(warmth_from(None, Some("24")), None, "no warm light");
     }
 
-    /// With a warm light, a row of its own above the progress bar: 冷 and 暖 inside its range,
-    /// clear of everything else; without one, the menu as before.
+    /// A row above the progress bar: 反色 always (its state on it), and with a warm light 冷 and
+    /// 暖 inside its range; clear of everything else, the panel white to the bottom.
     #[test]
     fn the_menu_has_the_warm_light_when_there_is_one() {
         let Some(f) = Fonts::for_test() else { return };
@@ -867,10 +887,15 @@ mod tests {
             flip_dir: false,
             marks: Some(&[]),
             parts: &[],
+            invert: false,
         };
-        let (_, plain) = draw(&f, &page, &info, 0, Lights { front: Some((5, 24)), warm: None }, &[], "");
+        let (g, plain) = draw(&f, &page, &info, 0, Lights { front: Some((5, 24)), warm: None }, &[], "");
         assert!(!plain.iter().any(|(_, h)| matches!(h, Hit::Warm(_))));
-        let close = |hits: &[(Rect, Hit)]| hits.iter().find(|(_, h)| *h == Hit::Close).unwrap().0;
+        let inv = plain.iter().find(|(_, h)| *h == Hit::Invert).expect("反色").0;
+        // Off: its button framed on white; on: dark.
+        assert_eq!(g.px[(inv.y + 10) * 1272 + inv.x + 20], WHITE);
+        let (g, _) = draw(&f, &page, &Info { invert: true, ..info }, 0, Lights::default(), &[], "");
+        assert_eq!(g.px[(inv.y + 10) * 1272 + inv.x + 20], BLACK);
         for (v, down, up) in [(5, true, true), (0, false, true), (24, true, false)] {
             let (_, hits) = draw(&f, &page, &info, 0, Lights { front: Some((5, 24)), warm: Some((v, 24)) }, &[], "");
             let has = |x: Hit| hits.iter().any(|(_, h)| *h == x);
@@ -884,7 +909,7 @@ mod tests {
                     );
                 }
             }
-            assert!(close(&hits).h < close(&plain).h, "the panel is taller, the page area shorter");
+            assert!(has(Hit::Invert));
             let (g, _) = draw(&f, &page, &info, 0, Lights { front: Some((5, 24)), warm: Some((v, 24)) }, &[], "");
             assert_eq!(g.px[1690 * 1272 + 10], WHITE, "the panel white to the bottom");
         }
@@ -904,6 +929,7 @@ mod tests {
             flip_dir: false,
             marks: None,
             parts: &[],
+            invert: false,
         };
         let list = List::toc(&info);
         let (_, hits) = draw_toc(&f, 1272, 1696, &list, 0, None, None);
@@ -939,6 +965,7 @@ mod tests {
             flip_dir: true,
             marks: Some(&[5, 12]),
             parts: &[],
+            invert: false,
         };
         let (g, hits) =
             draw(&f, &page, &info, 5, Lights { front: Some((0, 24)), warm: None }, &[5, 12], "21:05 · 电量 87%");
