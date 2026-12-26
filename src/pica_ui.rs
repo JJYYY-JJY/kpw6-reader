@@ -1262,6 +1262,9 @@ struct App {
     low_note: Option<String>,
     /// The comics folder (`shelf::root`): only books in it can be deleted.
     shelf_root: PathBuf,
+    /// The clock and battery the header shows, and where (None: no room).
+    head_status: Option<String>,
+    head_status_at: Option<Rect>,
     updates_rx: Option<mpsc::Receiver<Vec<Comic>>>,
     /// Comics taken out of the favourites since the app started (and not added back): the look
     /// at 追更 begun then may still find them.
@@ -1330,6 +1333,8 @@ impl App {
             updates: RefCell::new(None),
             low_note: None,
             shelf_root: shelf::root(),
+            head_status: None,
+            head_status_at: None,
             updates_rx: None,
             fav_off: HashSet::new(),
             settings,
@@ -1471,6 +1476,17 @@ impl App {
         }
         let tw = w - x - PAD - if rw > 0 { rw + 30 } else { 0 } - reserve;
         self.text(x, (HEAD - self.line_h(T_HEAD)) / 2 + 6, T_HEAD, BLACK, title, tw);
+        // The clock and the battery after the title, read now, only where they fit whole (a
+        // chip on the right is framed 20 px wider than its text).
+        let status = crate::power::line();
+        let (sx, sw) = (x + self.fonts.width(T_HEAD, title) + 40, self.fonts.width(T_META, &status));
+        let end = (x + tw).saturating_sub(if rw > 0 { 20 } else { 0 });
+        (self.head_status, self.head_status_at) = (None, None);
+        if !status.is_empty() && sx + sw <= end {
+            let r = Rect::new(sx, (HEAD - self.line_h(T_META)) / 2 + 4, sw, self.line_h(T_META));
+            self.text(r.x, r.y, T_META, GRAY, &status, sw);
+            (self.head_status, self.head_status_at) = (Some(status), Some(r));
+        }
         ui::fill(&mut self.canvas, Rect::new(0, HEAD - 4, w, 4), BLACK);
     }
 
@@ -1590,17 +1606,11 @@ impl App {
         if punch {
             self.header_chip(&right, Act::Punch);
         }
-        // The clock and the battery beside the title, as the screen is drawn; the low battery
+        // (The clock and the battery: beside the title, as on every screen.) The low battery
         // note once per drop, kept until the next tap.
-        let (status, note) = crate::power::status();
+        let (_, note) = crate::power::status();
         if note.is_some() {
             self.low_note = note;
-        }
-        let sx = PAD + self.fonts.width(T_HEAD, "哔咔漫画") + 40;
-        let rw = if right.is_empty() { 0 } else { self.fonts.width(T_META, right.as_str()).min(w / 3) + 50 };
-        let room = w.saturating_sub(sx + PAD + rw);
-        if !status.is_empty() && room > 100 {
-            self.text(sx, (HEAD - self.line_h(T_META)) / 2 + 4, T_META, GRAY, &status, room);
         }
         let bw = w - 2 * PAD;
         let mut y = HEAD + 40;
@@ -8510,6 +8520,49 @@ mod tests {
         a.stack.truncate(1);
         a.render();
         assert_eq!(a.low_note, None, "said once at this level");
+        crate::power::TEST_ROOT.with(|r| *r.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The clock and the battery in the header of every screen, after its title, only where
+    /// they fit whole: never over the title, the back button or what is on the right. The low
+    /// battery note stays the home screen's.
+    #[test]
+    fn every_header_has_the_clock_and_battery_where_they_fit() {
+        if Fonts::for_test().is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("kpw6-head-status-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bat = dir.join("power").join("bd71827_bat");
+        std::fs::create_dir_all(&bat).unwrap();
+        std::fs::write(bat.join("capacity"), "15\n").unwrap();
+        crate::power::TEST_ROOT.with(|r| *r.borrow_mut() = Some(dir.join("power")));
+        let shelf = dir.join("comics");
+        std::fs::create_dir_all(&shelf).unwrap();
+        let mut a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
+        a.no_covers = true;
+        a.open_shelf(&shelf, "本地漫画").unwrap();
+        a.render();
+        check_hits(&a);
+        let shown = a.head_status.clone().expect("on the shelf's header");
+        assert!(shown.ends_with("电量 15%"), "{shown}");
+        assert_eq!(a.low_note, None, "the note is the home screen's");
+        // Where it is: after the title, clear of the back button and the right end.
+        let r = a.head_status_at.unwrap();
+        assert!(r.x >= 280 + a.fonts.width(T_HEAD, "本地漫画") && r.x + r.w <= a.w() - PAD, "{r:?}");
+        assert!(a.hits.iter().all(|(h, _)| h.y >= HEAD || h.x + h.w <= r.x || h.x >= r.x + r.w), "over a button");
+        // A title that takes the room: left out, the title whole.
+        let long = "很长很长很长很长很长很长很长很长的书架文件夹名字";
+        a.stack.pop();
+        a.open_shelf(&shelf, long).unwrap();
+        a.render();
+        assert_eq!(a.head_status, None, "no room after a long title");
+        // The home screen: once, beside its title; its low battery note still comes.
+        a.stack.truncate(1);
+        a.render();
+        assert!(a.head_status.is_some());
+        assert!(a.low_note.is_some(), "the note on the home screen");
         crate::power::TEST_ROOT.with(|r| *r.borrow_mut() = None);
         let _ = std::fs::remove_dir_all(&dir);
     }

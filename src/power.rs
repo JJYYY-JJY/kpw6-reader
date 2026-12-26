@@ -75,33 +75,55 @@ fn low_step(warned: &mut Option<u32>, b: Option<(u32, bool)>) -> bool {
     true
 }
 
+#[cfg(not(test))]
 static WARNED: Mutex<Option<u32>> = Mutex::new(None);
-static LOGGED: Mutex<Option<Battery>> = Mutex::new(None);
+/// The battery as last logged (None: not read yet).
+static LOGGED: Mutex<Option<Option<Battery>>> = Mutex::new(None);
 
-/// The status line ("21:05 · 电量 87%") and, once per drop ([`low_step`]), the low battery
-/// note for it; the battery as read goes to the log when it changed.
-pub fn status() -> (String, Option<String>) {
-    let b = battery();
+/// [`low_step`]'s memory: the app's (one per thread under test, so tests do not share it).
+fn with_warned<R>(f: impl FnOnce(&mut Option<u32>) -> R) -> R {
+    #[cfg(test)]
     {
-        let mut last = LOGGED.lock().unwrap_or_else(|e| e.into_inner());
-        if *last != b || last.is_none() && b.is_none() {
-            match &b {
-                Some(b) => outln!(
-                    "battery {}% raw {:?} from {} {}",
-                    b.level,
-                    b.raw,
-                    b.source.display(),
-                    if b.charging { "charging" } else { "not charging" }
-                ),
-                None => outln!("battery none"),
-            }
-            *last = b.clone();
+        thread_local! {
+            static W: std::cell::RefCell<Option<u32>> = const { std::cell::RefCell::new(None) };
         }
+        W.with(|w| f(&mut w.borrow_mut()))
     }
-    let low = {
-        let mut w = WARNED.lock().unwrap_or_else(|e| e.into_inner());
-        low_step(&mut w, b.as_ref().map(|b| (b.level, b.charging)))
-    };
+    #[cfg(not(test))]
+    {
+        f(&mut WARNED.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
+/// The battery, to the log when it is not what was logged last (once for none either).
+fn read_logged() -> Option<Battery> {
+    let b = battery();
+    let mut last = LOGGED.lock().unwrap_or_else(|e| e.into_inner());
+    if last.as_ref() != Some(&b) {
+        match &b {
+            Some(b) => outln!(
+                "battery {}% raw {:?} from {} {}",
+                b.level,
+                b.raw,
+                b.source.display(),
+                if b.charging { "charging" } else { "not charging" }
+            ),
+            None => outln!("battery none"),
+        }
+        *last = Some(b.clone());
+    }
+    b
+}
+
+/// The status line alone ("21:05 · 电量 87%"), for a screen's header: no note.
+pub fn line() -> String {
+    status_text(clock(), read_logged().map(|b| (b.level, b.charging)))
+}
+
+/// The status line and, once per drop ([`low_step`]), the low battery note for it.
+pub fn status() -> (String, Option<String>) {
+    let b = read_logged();
+    let low = with_warned(|w| low_step(w, b.as_ref().map(|b| (b.level, b.charging))));
     let note = low.then(|| format!("电量只剩 {}%，记得充电", b.as_ref().map_or(0, |b| b.level)));
     (status_text(clock(), b.map(|b| (b.level, b.charging))), note)
 }
