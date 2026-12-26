@@ -994,6 +994,23 @@ def main(argv=None):
             if order != ["图片书 第1话", "系列 A", "坏的"]:
                 raise Fail(f"shelf by 最近读: {order}")
             app.shot("shelf-recent")
+            # 新拷入: the first time, every book was there already (the order by name); a book
+            # copied in now, with an old modified time as from Windows, comes first.
+            at = app.mark()
+            app.tap_act("Sort", "list")
+            text, end = app.wait(r"^shelf arrived: .+$", after=at)
+            first = text[text.rfind("\n", 0, end) + 1 : end].split(": ", 1)[1].split(" | ")
+            print(f"      shelf by 新拷入: {first}", flush=True)
+            out(f"cp '{DEV_DIR}/shelf/系列 A/第 1 卷.cbz' {DEV_DIR}/shelf/新拷入的书.cbz && touch -d '2001-01-01' {DEV_DIR}/shelf/新拷入的书.cbz")
+            at = app.mark()
+            app.tap_act("Back", "home")
+            app.tap_act("Shelf", "list")
+            text, end = app.wait(r"^shelf arrived: .+$", after=at)
+            order = text[text.rfind("\n", 0, end) + 1 : end].split(": ", 1)[1].split(" | ")
+            print(f"      shelf by 新拷入, a book copied in: {order}", flush=True)
+            if order != ["新拷入的书"] + first:
+                raise Fail(f"shelf by 新拷入: {order}")
+            out(f"rm -f {DEV_DIR}/shelf/新拷入的书.cbz")
             at = app.mark()
             app.tap_act("Sort", "list")
             app.wait(r"^sort name$", after=at)

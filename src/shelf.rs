@@ -600,6 +600,136 @@ pub fn sort_recent(items: &mut [Item], state: &Path, root: &Path) {
     items.sort_by_cached_key(rank);
 }
 
+/// The order books came onto the shelf in (`shelf-arrived.tsv` in the data directory), for
+/// the shelf's 新拷入 order. A book's number is given when it is first found, one more than the
+/// last: neither its modified time (a copy from Windows keeps the old one) nor the Kindle's
+/// clock (it can jump) counts. A book moved or renamed since (over USB) is found by what it is
+/// made of ([`book::identity`]) and keeps its number. The first time, every book on the shelf
+/// is noted as there already (0): the order counts from then.
+pub struct Arrived {
+    file: PathBuf,
+    /// Number and identity, by path.
+    by_path: std::collections::HashMap<String, (u64, String)>,
+    next: u64,
+    /// No file yet: the shelf is looked through once, what is on it noted as there already.
+    first: bool,
+    changed: bool,
+}
+
+/// Books noted in `Arrived` (those whose path is gone dropped first beyond it).
+const ARRIVED_KEPT: usize = 20000;
+
+impl Arrived {
+    /// What `file` notes (nothing when it is missing or unreadable: the first time). Lines are
+    /// "number TAB identity TAB path".
+    pub fn load(file: &Path) -> Arrived {
+        let text = crate::atomic::read_text(file);
+        let first = text.is_err();
+        let mut by_path = std::collections::HashMap::new();
+        let mut next = 1;
+        for l in text.unwrap_or_default().lines() {
+            let f: Vec<&str> = l.splitn(3, '\t').collect();
+            let [n, id, path] = f[..] else { continue };
+            let Ok(n) = n.parse::<u64>() else { continue };
+            next = next.max(n + 1);
+            by_path.insert(path.to_string(), (n, id.to_string()));
+        }
+        Arrived { file: file.to_path_buf(), by_path, next, first, changed: false }
+    }
+
+    /// The number of the book at `p` (a file, or a folder of pictures), given now if it is new.
+    fn of(&mut self, p: &Path, kept: &mut Kept) -> u64 {
+        let key = p.to_string_lossy().into_owned();
+        if let Some(&(n, _)) = self.by_path.get(&key) {
+            return n;
+        }
+        let id = if p.is_dir() {
+            book::open(std::slice::from_ref(&key)).map(|pages| book::identity(&pages)).unwrap_or_default()
+        } else {
+            kept.book(p).map(|b| b.id.clone()).unwrap_or_default()
+        };
+        // Moved or renamed: the one book made so whose path is gone.
+        let gone: Vec<String> = if id.is_empty() {
+            Vec::new()
+        } else {
+            self.by_path
+                .iter()
+                .filter(|(path, (_, i))| *i == id && !Path::new(path).exists())
+                .map(|(path, _)| path.clone())
+                .collect()
+        };
+        let n = match gone.as_slice() {
+            [old] => self.by_path.remove(old).map_or(0, |(n, _)| n),
+            _ if self.first => 0,
+            _ => {
+                self.next += 1;
+                self.next - 1
+            }
+        };
+        self.by_path.insert(key, (n, id));
+        self.changed = true;
+        n
+    }
+
+    /// The newest number among the books in `dir` and its folders (three down, as `scan` looks).
+    fn newest_in(&mut self, dir: &Path, kept: &mut Kept, depth: usize) -> u64 {
+        let Ok(entries) = list(dir) else { return 0 };
+        let mut newest = 0;
+        for e in entries {
+            let n = if e.file {
+                self.of(&e.path, kept)
+            } else {
+                match dir_kind(&e.path, depth) {
+                    Some(Kind::Book(_)) => self.of(&e.path, kept),
+                    Some(Kind::Folder(_)) if depth < 3 => self.newest_in(&e.path, kept, depth + 1),
+                    _ => 0,
+                }
+            };
+            newest = newest.max(n);
+        }
+        newest
+    }
+
+    /// Writes what is noted, if anything changed.
+    pub fn save(&mut self) {
+        if !self.changed {
+            return;
+        }
+        let mut all: Vec<(&String, &(u64, String))> = self
+            .by_path
+            .iter()
+            .filter(|(p, (_, id))| !p.contains(['\n', '\t']) && !id.contains(['\n', '\t']))
+            .collect();
+        all.sort_by_key(|(p, (n, _))| (std::cmp::Reverse(Path::new(p).exists()), std::cmp::Reverse(*n)));
+        let out: String =
+            all.into_iter().take(ARRIVED_KEPT).map(|(path, (n, id))| format!("{n}\t{id}\t{path}\n")).collect();
+        match crate::atomic::write(&self.file, out.as_bytes()) {
+            Ok(()) => self.changed = false,
+            Err(e) => elog!("{}: {e}", self.file.display()),
+        }
+    }
+}
+
+/// Order `items` by when they came onto the shelf under `root`, the newest first (a folder: its
+/// newest book); those come at once, and those there before the order was first chosen, keep
+/// their order.
+pub fn sort_arrived(items: &mut [Item], root: &Path, arrived: &mut Arrived, kept: &mut Kept) {
+    if arrived.first {
+        arrived.newest_in(root, kept, 0);
+        arrived.changed = true;
+    }
+    let mut rank = std::collections::HashMap::new();
+    for it in items.iter() {
+        let n = match it.kind {
+            Kind::Folder(_) => arrived.newest_in(&it.path, kept, 1),
+            Kind::Book(_) => arrived.of(&it.path, kept),
+        };
+        rank.insert(it.path.clone(), n);
+    }
+    arrived.first = false;
+    items.sort_by_key(|it| std::cmp::Reverse(rank.get(&it.path).copied().unwrap_or(0)));
+}
+
 /// The book under `root` read last (by `state`, the progress file) that is still there, unless a
 /// chapter online was read after it. A book deleted or renamed since is passed over for the one
 /// read before it, so 继续阅读 does not jump to an old comic while other books wait half read.
@@ -1232,6 +1362,64 @@ mod tests {
         std::fs::rename(&a[0], shelf.join("b.cbz")).unwrap();
         assert_eq!(places(), [Some((3, 3)), None]);
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// 新拷入: books that came onto the shelf since the order was first chosen come first, the
+    /// newest first, and a folder where its newest book is. Nothing but the order they were
+    /// found in counts: not a file's modified time (a copy from Windows keeps the old one, the
+    /// Kindle's clock can jump), and a book moved into a folder or renamed is the same book.
+    #[test]
+    fn books_copied_in_since_come_first() {
+        let d = std::env::temp_dir().join(format!("kpw6-shelf-arrived-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let root = d.join("comics");
+        std::fs::create_dir_all(root.join("Series")).unwrap();
+        let zip = |tag: u8| {
+            let pages: Vec<(String, Vec<u8>)> = (1..=3).map(|i| (format!("p{i}.jpg"), vec![tag, i])).collect();
+            let entries: Vec<(&str, &[u8], bool)> =
+                pages.iter().map(|(n, b)| (n.as_str(), b.as_slice(), false)).collect();
+            crate::book::tests::zip(&entries)
+        };
+        let put = |p: &str, tag: u8, when: std::time::SystemTime| {
+            let f = root.join(p);
+            std::fs::write(&f, zip(tag)).unwrap();
+            f_touch(&f, when);
+        };
+        let long_ago = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        let future = std::time::SystemTime::now() + std::time::Duration::from_secs(10 * 365 * 86400);
+        put("a.cbz", 1, std::time::SystemTime::now());
+        put("b.cbz", 2, future);
+        put("Series/v1.cbz", 3, long_ago);
+        let file = d.join("shelf-arrived.tsv");
+        let kept_file = d.join("shelf-pages.tsv");
+        let order = |dir: &Path| {
+            let mut kept = Kept::load(&kept_file);
+            let mut arrived = Arrived::load(&file);
+            let mut items = scan_kept(dir, &mut kept).unwrap();
+            sort_arrived(&mut items, &root, &mut arrived, &mut kept);
+            arrived.save();
+            kept.save();
+            items.iter().map(|i| i.name.clone()).collect::<Vec<_>>()
+        };
+        // The first time: what is there was there before, in the usual order.
+        assert_eq!(order(&root), ["Series", "a", "b"]);
+        // Copied in since, with an old modified time (as from Windows): first.
+        put("c.cbz", 4, long_ago);
+        assert_eq!(order(&root), ["c", "Series", "a", "b"]);
+        // A new volume in the series, later still: the folder comes first, the volume first in it.
+        put("Series/v2.cbz", 5, long_ago);
+        assert_eq!(order(&root), ["Series", "c", "a", "b"]);
+        assert_eq!(order(&root.join("Series")), ["v2", "v1"]);
+        // Renamed, moved into the folder, touched to a far-off time: none of it is new.
+        std::fs::rename(root.join("a.cbz"), root.join("a 改名.cbz")).unwrap();
+        std::fs::rename(root.join("b.cbz"), root.join("Series/v0.cbz")).unwrap();
+        f_touch(&root.join("Series/v1.cbz"), future);
+        assert_eq!(order(&root), ["Series", "c", "a 改名"]);
+        assert_eq!(order(&root.join("Series")), ["v2", "v0", "v1"]);
+        // A folder opened for the first time after the order was chosen: its books were there.
+        // (Its volumes found then, not before: the shelf was looked through the first time.)
+        assert!(crate::atomic::read_text(&file).unwrap().lines().count() >= 5);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     fn f_touch(p: &Path, t: std::time::SystemTime) {

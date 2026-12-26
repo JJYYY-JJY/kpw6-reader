@@ -521,6 +521,10 @@ fn start_next(dir: &Path, dl: &mut Option<Download>, queue: &mut VecDeque<Queued
 /// The downloads while the reader is open: the reader asks `busy` (on each tap, and at least
 /// every 30 s while it is true), which also starts the next queued comic when one is done, so
 /// a queue keeps going through a long read and the reader stays awake until it is through.
+/// The local shelf's orders: by name, the last read first, the last copied in first
+/// (`shelf::Arrived`).
+const SHELF_SORTS: &[(&str, &str)] = &[("name", "名称"), ("recent", "最近读"), ("arrived", "新拷入")];
+
 /// A comic waiting to be downloaded: its id and the chapters wanted.
 type QueuedDownload = (String, Vec<u64>);
 
@@ -1108,10 +1112,9 @@ impl App {
             slots: Vec::new(),
             user: (!api.logged_in()).then(|| "未登录".to_string()),
             punched: None,
-            shelf_sort: if std::fs::read_to_string(dir.join("shelf-sort.txt")).is_ok_and(|s| s.trim() == "recent") {
-                "recent"
-            } else {
-                "name"
+            shelf_sort: {
+                let kept = std::fs::read_to_string(dir.join("shelf-sort.txt")).unwrap_or_default();
+                SHELF_SORTS.iter().map(|s| s.0).find(|s| *s == kept.trim()).unwrap_or("name")
             },
             blocked: word_lines(&dir.join("blocked.txt")).into_iter().collect(),
             book_dirs: settings::BookDirs::default(),
@@ -2785,7 +2788,7 @@ impl App {
     fn sorts(src: &Source) -> &'static [(&'static str, &'static str)] {
         match src {
             Source::Fav => &pica::SORTS[..2],
-            Source::Shelf(_) => &[("name", "名称"), ("recent", "最近读")],
+            Source::Shelf(_) => SHELF_SORTS,
             Source::Cat(_) | Source::By(..) | Source::Search(_) | Source::All => pica::SORTS,
             _ => &[],
         }
@@ -2982,8 +2985,14 @@ impl App {
             Err(e) => return Err(e),
         };
         let state = Path::new(&self.state);
-        if self.shelf_sort == "recent" {
-            shelf::sort_recent(&mut local, state, &shelf::root());
+        match self.shelf_sort {
+            "recent" => shelf::sort_recent(&mut local, state, &shelf::root()),
+            "arrived" => {
+                let mut arrived = shelf::Arrived::load(&self.dir.join("shelf-arrived.tsv"));
+                shelf::sort_arrived(&mut local, &shelf::root(), &mut arrived, &mut kept);
+                arrived.save();
+            }
+            _ => {}
         }
         // Under test, the order (the e2e shelf is made-up books; a reader's own stay out of logs).
         if std::env::var_os("KPW6_TAP_FIFO").is_some() {
@@ -3959,7 +3968,9 @@ impl App {
                 };
                 // The shelf: ordered here (by name, or the last read first), the choice kept.
                 if let Source::Shelf(dir) = &src {
-                    self.shelf_sort = if sort == "recent" { "name" } else { "recent" };
+                    // 名称 → 最近读 → 新拷入 → 名称.
+                    let at = SHELF_SORTS.iter().position(|s| s.0 == sort).unwrap_or(0);
+                    self.shelf_sort = SHELF_SORTS[(at + 1) % SHELF_SORTS.len()].0;
                     pica_cli::save(&self.dir.join("shelf-sort.txt"), self.shelf_sort)?;
                     let title = match self.stack.last() {
                         Some(View::List(l)) => l.title.clone(),
@@ -7163,6 +7174,53 @@ mod tests {
         c.retry = Duration::from_millis(50);
         std::thread::sleep(Duration::from_millis(80));
         assert_eq!(load(&mut c), Some(8));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The shelf's order chip goes 名称 → 最近读 → 新拷入 → 名称, kept for the next start; in
+    /// 新拷入 a book copied in since comes first.
+    #[test]
+    fn the_shelf_can_list_the_books_copied_in_last_first() {
+        if Fonts::for_test().is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("kpw6-shelf-arrived-ui-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let shelf = dir.join("comics");
+        let book = |p: &str| {
+            std::fs::create_dir_all(shelf.join(p)).unwrap();
+            std::fs::write(shelf.join(p).join("1.jpg"), p.as_bytes()).unwrap();
+        };
+        book("S/s1");
+        book("b");
+        book("c");
+        let mut a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
+        a.no_covers = true;
+        a.open_shelf(&shelf, "本地漫画").unwrap();
+        let state = |a: &App| match a.stack.last() {
+            Some(View::List(l)) => (l.sort, l.local.iter().map(|i| i.name.clone()).collect::<Vec<_>>()),
+            _ => ("", Vec::new()),
+        };
+        assert_eq!(state(&a), ("name", vec!["S".into(), "b".into(), "c".into()]));
+        a.act(Act::Sort).unwrap();
+        assert_eq!(state(&a).0, "recent");
+        a.act(Act::Sort).unwrap();
+        assert_eq!(state(&a), ("arrived", vec!["S".into(), "b".into(), "c".into()]));
+        a.render();
+        check_hits(&a);
+        assert!(App::sorts(&Source::Shelf(shelf.clone())).contains(&("arrived", "新拷入")));
+        book("a");
+        a.act(Act::Back).unwrap();
+        a.open_shelf(&shelf, "本地漫画").unwrap();
+        assert_eq!(state(&a), ("arrived", vec!["a".into(), "S".into(), "b".into(), "c".into()]));
+        assert_eq!(std::fs::read_to_string(dir.join("shelf-sort.txt")).unwrap().trim(), "arrived");
+        // The next start lists it so too; one more tap is 名称 again.
+        let mut a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
+        a.no_covers = true;
+        a.open_shelf(&shelf, "本地漫画").unwrap();
+        assert_eq!(state(&a).0, "arrived");
+        a.act(Act::Sort).unwrap();
+        assert_eq!(state(&a), ("name", vec!["S".into(), "a".into(), "b".into(), "c".into()]));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
