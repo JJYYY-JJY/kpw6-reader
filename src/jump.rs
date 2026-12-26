@@ -78,13 +78,42 @@ pub fn find(labels: &[String], typed: &str) -> Option<Found> {
     Some(Found::Nearest(best.0))
 }
 
+/// The unit the names count in ("第3卷": 卷), the one most of them use; 话 when none shows one.
+fn unit(labels: &[String]) -> &'static str {
+    let mut n: [(&str, usize); 6] = [("话", 0), ("卷", 0), ("册", 0), ("集", 0), ("回", 0), ("章", 0)];
+    for l in labels {
+        for (i, _) in l.match_indices('第') {
+            let rest = l[i + '第'.len_utf8()..].trim_start();
+            let after = rest.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.' || ('０'..='９').contains(&c));
+            if after.len() == rest.len() {
+                continue;
+            }
+            let u = match after.trim_start().chars().next() {
+                Some('话' | '話') => "话",
+                Some('卷') => "卷",
+                Some('册' | '冊') => "册",
+                Some('集') => "集",
+                Some('回') => "回",
+                Some('章') => "章",
+                _ => continue,
+            };
+            if let Some(e) = n.iter_mut().find(|e| e.0 == u) {
+                e.1 += 1;
+            }
+            break;
+        }
+    }
+    // The most used; 话 first among equals (and with none).
+    n.iter().fold(("话", 0), |best, &e| if e.1 > best.1 { e } else { best }).0
+}
+
 /// What the list says after a jump: the name, and why it is that one when not exact.
 pub fn said(labels: &[String], typed: &str, found: Found) -> String {
     let typed = typed.trim_end_matches('.');
     let name = labels.get(found.index()).map(String::as_str).unwrap_or_default();
     match found {
         Found::Exact(_) => name.to_string(),
-        Found::Nearest(_) => format!("没有第 {typed} 话，最近的是“{name}”"),
+        Found::Nearest(_) => format!("没有第 {typed} {}，最近的是“{name}”", unit(labels)),
         Found::Place(i) if typed.parse::<f64>().is_ok_and(|n| n > labels.len() as f64) && i + 1 == labels.len() => {
             format!("名字里没有数字，只有 {} 个，停在最后一个：“{name}”", labels.len())
         }
@@ -206,6 +235,20 @@ mod tests {
         assert_eq!(find(&plain, "9"), Some(Found::Place(2)));
         assert_eq!(find(&plain, "0"), Some(Found::Place(0)));
         assert_eq!(find(&[], "2"), None);
+    }
+
+    /// The unit is the one the names use (第3卷, 第2册, 第5集, 第7话/話); none to be seen: 话.
+    #[test]
+    fn the_jump_says_the_names_unit() {
+        let vols = names(&["第 1 卷", "第 2 卷", "第 10 卷"]);
+        assert_eq!(said(&vols, "5", Found::Nearest(1)), "没有第 5 卷，最近的是“第 2 卷”");
+        assert_eq!(said(&names(&["第1册", "第3册"]), "2", Found::Nearest(0)), "没有第 2 册，最近的是“第1册”");
+        assert_eq!(said(&names(&["第1集", "第3集"]), "2", Found::Nearest(0)), "没有第 2 集，最近的是“第1集”");
+        assert_eq!(said(&names(&["第1話", "第3話"]), "2", Found::Nearest(0)), "没有第 2 话，最近的是“第1話”");
+        assert_eq!(said(&names(&["v1", "v3"]), "2", Found::Nearest(0)), "没有第 2 话，最近的是“v1”");
+        // Mixed: the unit most of them use.
+        let mixed = names(&["第1卷", "第2卷", "番外 第1话", "第4卷"]);
+        assert_eq!(said(&mixed, "3", Found::Nearest(1)), "没有第 3 卷，最近的是“第2卷”");
     }
 
     #[test]
