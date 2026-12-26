@@ -28,6 +28,26 @@ fn parse(l: &str) -> Option<(&str, &str, &str)> {
     Some((f.next()?, f.next()?, f.next()?))
 }
 
+/// How many marks each book in folder `dir` (its real path) has in the marks file `path`, by
+/// the book's name: one read of the file for a whole shelf, the other books' lines skipped
+/// without being taken apart.
+pub fn counts_in(path: &Path, dir: &Path) -> std::collections::HashMap<String, usize> {
+    let mut n = std::collections::HashMap::new();
+    let Ok(text) = std::fs::read(path) else { return n };
+    let prefix = format!("{}/", crate::progress::clean(&dir.to_string_lossy()));
+    for l in text.split(|&b| b == b'\n').filter(|l| l.starts_with(prefix.as_bytes())) {
+        let Ok(l) = std::str::from_utf8(l) else { continue };
+        if let Some((k, _, _)) = parse(l) {
+            let name = &k[prefix.len()..];
+            // A book right in the folder (not one of several files read together).
+            if !name.contains(['/', '|']) {
+                *n.entry(name.to_owned()).or_insert(0) += 1;
+            }
+        }
+    }
+    n
+}
+
 impl Marks {
     pub fn new(path: &Path, args: &[String]) -> Self {
         Marks { path: path.to_path_buf(), key: crate::progress::key(args), id: String::new() }
