@@ -100,6 +100,7 @@ mod pica;
 mod pica_cli;
 mod pica_ui;
 mod pinyin;
+mod power;
 mod progress;
 mod settings;
 mod sevenz;
