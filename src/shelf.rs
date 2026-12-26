@@ -813,8 +813,17 @@ fn find_moved(root: &Path, id: &str) -> Option<PathBuf> {
     if let Some(found) = seen.get(&key) {
         return found.clone().filter(|p| p.exists());
     }
-    let mut hits = Vec::new();
-    look_for(root, id, 0, &mut hits);
+    // Where every book of the shelf is, by what it is made of: looked through once a run.
+    // (Again when its folders changed since: books copied or moved with the reader running.)
+    let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+    let now = folders_stamp(root, 0);
+    if made.get(root).is_none_or(|(was, _)| *was != now) {
+        let mut all = std::collections::HashMap::new();
+        index(root, 0, &mut all);
+        made.insert(root.to_path_buf(), (now, all));
+    }
+    let all = &made[root].1;
+    let hits: Vec<&PathBuf> = all.get(id).map(|v| v.iter().filter(|p| p.exists()).collect()).unwrap_or_default();
     let found = match hits.as_slice() {
         [one] => std::fs::canonicalize(one).ok(),
         _ => None,
@@ -823,32 +832,64 @@ fn find_moved(root: &Path, id: &str) -> Option<PathBuf> {
     found
 }
 
+/// The books of each shelf by what they are made of (`index`), made the first time a book is
+/// looked for there this run.
+#[allow(clippy::type_complexity)]
+static MADE: std::sync::Mutex<
+    std::collections::BTreeMap<PathBuf, (u128, std::collections::HashMap<String, Vec<PathBuf>>)>,
+> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
 /// What `find_moved` found (or did not) this run, by shelf and book.
 static MOVED: std::sync::Mutex<std::collections::BTreeMap<(PathBuf, String), Option<PathBuf>>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+// Books opened to find moved ones, on this thread (tests).
+#[cfg(test)]
+thread_local! {
+    static OPENED_LOOKING: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// Forget what `find_moved` found: the shelf changed under a running reader (tests).
 #[cfg(test)]
 pub fn forget_moved() {
     MOVED.lock().unwrap().clear();
+    MADE.lock().unwrap().clear();
 }
 
-/// The books in `dir` and its folders (as `scan` sees them, three folders down) made as `id`,
-/// into `hits`; stops looking once there are two.
-fn look_for(dir: &Path, id: &str, depth: usize, hits: &mut Vec<PathBuf>) {
+/// The modified times of `dir` and its folders (three down) together: a book copied, moved,
+/// renamed or deleted in any of them changes it. Only folders are looked at.
+fn folders_stamp(dir: &Path, depth: usize) -> u128 {
+    let own = std::fs::metadata(dir)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    let Ok(rd) = std::fs::read_dir(dir) else { return own };
+    let mut stamp = own;
+    if depth < 4 {
+        for e in rd.flatten() {
+            if file_type(&e).is_some_and(|t| t.is_dir()) {
+                stamp = stamp.wrapping_mul(31).wrapping_add(folders_stamp(&e.path(), depth + 1));
+            }
+        }
+    }
+    stamp
+}
+
+/// Every book in `dir` and its folders (as `scan` sees them, three folders down), by what it is
+/// made of (`book::identity`), into `all`.
+fn index(dir: &Path, depth: usize, all: &mut std::collections::HashMap<String, Vec<PathBuf>>) {
     let Ok(entries) = list(dir) else { return };
     for e in entries {
-        if hits.len() > 1 {
-            return;
-        }
         let is_book = e.file || matches!(dir_kind(&e.path, 0), Some(Kind::Book(_)));
         if is_book {
-            let made = book::open(&[e.path.to_string_lossy().into_owned()]).map(|p| book::identity(&p));
-            if made.is_ok_and(|m| m == id) {
-                hits.push(e.path);
+            #[cfg(test)]
+            OPENED_LOOKING.with(|n| n.set(n.get() + 1));
+            if let Ok(pages) = book::open(&[e.path.to_string_lossy().into_owned()]) {
+                all.entry(book::identity(&pages)).or_default().push(e.path);
             }
         } else if depth < 3 {
-            look_for(&e.path, id, depth + 1, hits);
+            index(&e.path, depth + 1, all);
         }
     }
 }
@@ -1464,6 +1505,69 @@ mod tests {
         // A folder opened for the first time after the order was chosen: its books were there.
         // (Its volumes found then, not before: the shelf was looked through the first time.)
         assert!(crate::atomic::read_text(&file).unwrap().lines().count() >= 5);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Many books read and deleted since (as read volumes are): the home screen's lists look
+    /// through the shelf once for where any of them went, not once for each.
+    #[test]
+    fn books_deleted_since_cost_one_look_through_the_shelf() {
+        let d = std::env::temp_dir().join(format!("kpw6-shelf-gone-many-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let root = d.join("comics");
+        let zip = |tag: u32| {
+            let b = tag.to_le_bytes();
+            crate::book::tests::zip(&[("1.png", &b[..], false), ("2.png", &b[..], false)])
+        };
+        for s in 0..3 {
+            std::fs::create_dir_all(root.join(format!("S{s}"))).unwrap();
+            for v in 0..10 {
+                std::fs::write(root.join(format!("S{s}/v{v}.cbz")), zip(s * 100 + v)).unwrap();
+            }
+        }
+        let state = d.join("progress.txt");
+        let read = |p: &Path| {
+            let arg = p.to_string_lossy().into_owned();
+            let pages = book::open(std::slice::from_ref(&arg)).unwrap();
+            Progress::new(&state, &[arg]).with_id(book::identity(&pages)).save(0, 0, &pages[0].name()).unwrap();
+        };
+        read(&root.join("S0/v1.cbz"));
+        read(&root.join("S1/v2.cbz"));
+        // Then 6 books read and deleted (and one moved: found).
+        for g in 0..6 {
+            let p = root.join(format!("gone{g}.cbz"));
+            std::fs::write(&p, zip(9000 + g)).unwrap();
+            read(&p);
+            if g == 5 {
+                std::fs::rename(&p, root.join("S2/moved.cbz")).unwrap();
+            } else {
+                std::fs::remove_file(&p).unwrap();
+            }
+        }
+        OPENED_LOOKING.with(|n| n.set(0));
+        let got = recent_reads(&state, &root, &Default::default(), 12);
+        let real = |p: &str| Read::Book(std::fs::canonicalize(root.join(p)).unwrap());
+        let got: Vec<Read> = got
+            .into_iter()
+            .map(|r| match r {
+                Read::Book(p) => Read::Book(std::fs::canonicalize(p).unwrap()),
+                r => r,
+            })
+            .collect();
+        assert_eq!(got, [real("S2/moved.cbz"), real("S1/v2.cbz"), real("S0/v1.cbz")]);
+        let opened = OPENED_LOOKING.with(|n| n.get());
+        assert!(opened <= 31, "{opened} books opened for 6 gone");
+        // Looked again, nothing changed: nothing opened.
+        OPENED_LOOKING.with(|n| n.set(0));
+        recent_reads(&state, &root, &Default::default(), 12);
+        assert_eq!(OPENED_LOOKING.with(|n| n.get()), 0);
+        // A book read, then moved with the reader running: found where it is now.
+        read(&root.join("S0/v3.cbz"));
+        std::fs::rename(root.join("S0/v3.cbz"), root.join("S1/v3 moved.cbz")).unwrap();
+        assert_eq!(
+            last_read(&state, &root).and_then(|p| std::fs::canonicalize(p).ok()),
+            std::fs::canonicalize(root.join("S1/v3 moved.cbz")).ok()
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 
