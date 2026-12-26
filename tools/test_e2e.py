@@ -20,6 +20,7 @@ import io
 import os
 import re
 import socket
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -203,6 +204,65 @@ class Run(unittest.TestCase):
         self.assertIn("Wi-Fi 没连上", text)
         self.assertNotIn("✓", text)
         self.check_safe(kindle.calls)
+
+
+class Windows(unittest.TestCase):
+    """What differs on a Windows PC (run there by the windows workflow)."""
+
+    def test_the_summary_prints_through_a_pipe(self):
+        # A pipe on Windows gets the ANSI code page by default, which has no ✓: UTF-8 instead.
+        env = {k: v for k, v in os.environ.items() if k not in ("PYTHONIOENCODING", "PYTHONUTF8")}
+        code = ("import sys; sys.path.insert(0, sys.argv[1]); import e2e; e2e.setup_console(); "
+                "print(e2e.summary([('start', True, '1s')], [('start', None)], {}, set(), 'out'))")
+        r = subprocess.run([sys.executable, "-I", "-c", code, os.path.join(ROOT, "tools")], capture_output=True, env=env)
+        self.assertEqual(r.returncode, 0, r.stderr.decode(errors="replace"))
+        text = r.stdout.decode("utf-8")
+        self.assertIn("✓ 启动", text)
+        self.assertIn("需要人看或动手", text)
+
+    def test_the_binary_from_ci(self):
+        with tempfile.TemporaryDirectory() as t:
+            # A stand-in for the GitHub CLI: the runs list, then the artifact.
+            fake = os.path.join(t, "fake_gh.py")
+            with open(fake, "w", encoding="utf-8") as f:
+                f.write(
+                    "import json, os, sys\n"
+                    "a = sys.argv[1:]\n"
+                    "if a[:2] == ['run', 'list']:\n"
+                    "    print(json.dumps([{'databaseId': 42, 'headSha': 'abcdef0123'}]))\n"
+                    "elif a[:2] == ['run', 'download'] and a[2] == '42':\n"
+                    "    d = a[a.index('--dir') + 1]\n"
+                    "    open(os.path.join(d, 'kpw6'), 'wb').write(b'ELF')\n"
+                    "else:\n"
+                    "    sys.exit(1)\n"
+                )
+            bin_dir = os.path.join(t, "bin")
+            os.mkdir(bin_dir)
+            if os.name == "nt":
+                with open(os.path.join(bin_dir, "gh.bat"), "w") as f:
+                    f.write(f'@"{sys.executable}" "{fake}" %*\n')
+            else:
+                with open(os.path.join(bin_dir, "gh"), "w") as f:
+                    f.write(f'#!/bin/sh\nexec "{sys.executable}" "{fake}" "$@"\n')
+                os.chmod(os.path.join(bin_dir, "gh"), 0o755)
+            old = os.environ["PATH"]
+            os.environ["PATH"] = bin_dir + os.pathsep + old
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    path = e2e.ci_binary(os.path.join(t, "ci"))
+                    # Again: the old one is replaced, not in the way.
+                    self.assertEqual(e2e.ci_binary(os.path.join(t, "ci")), path)
+            finally:
+                os.environ["PATH"] = old
+            self.assertEqual(read(path, "rb"), b"ELF")
+            # No GitHub CLI: said so.
+            os.environ["PATH"] = t
+            try:
+                with self.assertRaises(e2e.Fail) as no:
+                    e2e.ci_binary(os.path.join(t, "ci2"))
+            finally:
+                os.environ["PATH"] = old
+            self.assertIn("GitHub CLI", str(no.exception))
 
 
 class Summary(unittest.TestCase):

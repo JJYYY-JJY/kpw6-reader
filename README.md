@@ -125,6 +125,19 @@ python3 -I tools/e2e.py --build --manual
   （下载时插 USB、看几张截图）。截图和日志在 `target/e2e`。
 - 不连 Kindle 时，`python3 -I tools/test_e2e.py` 检查这个脚本本身（CI 里也跑）。
 
+在 Windows 上（PowerShell，在仓库文件夹里）：
+
+```
+py -3 -I tools/e2e.py --build --manual
+```
+
+- 要先装好：Python 3（python.org 的安装包，带 `py`）、Windows 自带的 OpenSSH 客户端（`ssh`，
+  在 `%USERPROFILE%\.ssh\config` 里写好 `Host kindle`）、Rust（rustup），再跑一次
+  `rustup target add armv7-unknown-linux-musleabihf`、`py -3 -m pip install ziglang==0.17.1 pillow`、
+  `cargo install cargo-zigbuild --version 0.25.0 --locked`。
+- 不想在电脑上编：把 `--build` 换成 `--from-ci`，用 main 上 CI 最近一次编好的程序（要装 GitHub CLI 并 `gh auth login`）。
+- WSL 里照 Linux 的命令跑也行，但 `ssh kindle` 要在 WSL 里也能连上。
+
 ## 第三方代码
 
 - rustls + ring（Apache-2.0/ISC/MIT）、ureq、serde_json、png、ab_glyph（MIT/Apache-2.0）、webpki-roots（Mozilla 根证书，CDLA-Permissive-2.0）
