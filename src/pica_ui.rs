@@ -1428,7 +1428,13 @@ impl App {
             self.hits.push((r, Act::Continue));
             y += 200 + 40;
         } else if let Some((c, order)) = self.recent().into_iter().next().map(|c| {
-            let o = pica_cli::last_ep(&self.dir, &c.id).unwrap_or(1);
+            // The chapter 继续阅读 opens (the next one when the last was finished), from the
+            // chapters saved with the comic.
+            let o = self
+                .resume(&c.id, &saved_eps(&self.dir, &c.id))
+                .map(|(e, _)| e.order)
+                .or_else(|| pica_cli::last_ep(&self.dir, &c.id))
+                .unwrap_or(1);
             (c, o)
         }) {
             let r = Rect::new(PAD, y, bw, 200);
@@ -2328,7 +2334,7 @@ impl App {
         }
         y += desc_h + 20;
         let last = pica_cli::last_ep(&self.dir, &c.id);
-        let (label, order) = match resume_ep(&v.eps, last) {
+        let (label, order) = match self.resume(&c.id, &v.eps) {
             Some((e, true)) => (format!("继续阅读 · {}", ep_label(e)), e.order),
             Some((e, false)) => (format!("开始阅读 · {}", ep_label(e)), e.order),
             None => ("没有章节".to_string(), 0),
@@ -2667,17 +2673,41 @@ impl App {
         Some((dir, b, false))
     }
 
-    /// "继续阅读 · 第 3 话 · 12/30 页": where comic `id` was left (its chapter `order`), with the
-    /// page when it is known.
-    fn continue_label(&self, id: &str, order: u64) -> String {
-        let at = crate::progress::Progress::new(Path::new(&self.state), &[format!("pica:{id}:{order}")])
-            .load()
-            .map(|s| s.0 + 1);
+    /// The page chapter `order` of comic `id` was left at (0-based) and how many pages its saved
+    /// list has (0: not known here).
+    fn chapter_place(&self, id: &str, order: u64) -> (Option<usize>, usize) {
+        let at =
+            crate::progress::Progress::new(Path::new(&self.state), &[format!("pica:{id}:{order}")]).load().map(|s| s.0);
         let pages =
             crate::atomic::read_text(&self.dir.join("cache").join(id).join(order.to_string()).join("pages.tsv"))
                 .map(|t| t.lines().skip(1).filter(|l| l.contains('\t')).count())
                 .unwrap_or(0);
-        match at {
+        (at, pages)
+    }
+
+    /// The chapter of comic `id` (of `eps`) to go on with ([`resume_ep`]): when the one read
+    /// last was read to its last page (`progress::finished`), the next one listed, as reading on
+    /// from that page would.
+    fn resume<'e>(&self, id: &str, eps: &'e [Ep]) -> Option<(&'e Ep, bool)> {
+        let last = pica_cli::last_ep(&self.dir, id);
+        let (e, on) = resume_ep(eps, last)?;
+        if on && Some(e.order) == last {
+            if let (Some(at), pages) = self.chapter_place(id, e.order) {
+                if crate::progress::finished(at, pages) {
+                    if let Some(next) = eps.iter().filter(|x| x.order > e.order).min_by_key(|x| x.order) {
+                        return Some((next, true));
+                    }
+                }
+            }
+        }
+        Some((e, on))
+    }
+
+    /// "继续阅读 · 第 3 话 · 12/30 页": where comic `id` was left (its chapter `order`), with the
+    /// page when it is known.
+    fn continue_label(&self, id: &str, order: u64) -> String {
+        let (at, pages) = self.chapter_place(id, order);
+        match at.map(|p| p + 1) {
             Some(p) if pages > 0 => format!("继续阅读 · 第 {order} 话 · {}/{pages} 页", p.min(pages)),
             Some(p) => format!("继续阅读 · 第 {order} 话 · 第 {p} 页"),
             None => format!("继续阅读 · 第 {order} 话"),
@@ -3329,15 +3359,7 @@ impl App {
             }
             Ok((comic, raw, eps, failed.is_none()))
         });
-        let saved_eps = || -> Vec<Ep> {
-            crate::atomic::read_text(&cdir.join("eps.tsv"))
-                .unwrap_or_default()
-                .lines()
-                .filter_map(|l| {
-                    l.split_once('\t').and_then(|(o, t)| Some(Ep { order: o.parse().ok()?, title: t.into() }))
-                })
-                .collect()
-        };
+        let saved_eps = || saved_eps(&self.dir, id);
         let (comic, raw, eps, offline) = match online {
             // No chapters in the reply (a server hiccup): the ones saved before still show and
             // read, and are not overwritten with nothing.
@@ -3599,9 +3621,7 @@ impl App {
                 self.open_comic(&c.id)?;
                 // As the comic screen's button: a chapter since taken down is not asked for.
                 let order = match self.stack.last() {
-                    Some(View::Comic(v)) => {
-                        resume_ep(&v.eps, pica_cli::last_ep(&self.dir, &c.id)).map(|(e, _)| e.order)
-                    }
+                    Some(View::Comic(v)) => self.resume(&c.id, &v.eps).map(|(e, _)| e.order),
                     _ => None,
                 };
                 self.read(order.ok_or("没有章节")?)
@@ -4840,6 +4860,15 @@ fn resume_ep(eps: &[Ep], last: Option<u64>) -> Option<(&Ep, bool)> {
         .or_else(|| eps.iter().filter(|e| e.order < last).max_by_key(|e| e.order))
         .map(|e| (e, true))
         .or_else(|| eps.first().map(|e| (e, false)))
+}
+
+/// The chapters of comic `id` as saved when its details were last fetched.
+fn saved_eps(dir: &Path, id: &str) -> Vec<Ep> {
+    crate::atomic::read_text(&dir.join("cache").join(id).join("eps.tsv"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| l.split_once('\t').and_then(|(o, t)| Some(Ep { order: o.parse().ok()?, title: t.into() })))
+        .collect()
 }
 
 fn ep_label(e: &Ep) -> String {
@@ -6087,6 +6116,46 @@ mod tests {
         let (l, more) = cut("第一段\n第二段\n第三段\n第四段", tight, 3);
         assert!(more && l[2].ends_with('…'), "{l:?}");
         assert!(l.iter().all(|x| a.fonts.width(T_META, x) <= tight), "{l:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 继续阅读 of a comic whose chapter read last was read to its last page: the next chapter
+    /// (as reading on from that page would); a chapter not finished, the last one, or one whose
+    /// page count is not known here, that chapter.
+    #[test]
+    fn going_on_with_the_next_chapter_when_the_last_was_finished() {
+        let dir = std::env::temp_dir().join(format!("kpw6-next-ep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
+        let id = "c0ffee";
+        let eps: Vec<Ep> = [1, 2, 3].iter().map(|&o| Ep { order: o, title: String::new() }).collect();
+        let left = |order: u64, page: usize| {
+            pica_cli::last_ep_store(&a.dir, id).save(order as usize, 0, "").unwrap();
+            crate::progress::Progress::new(Path::new(&a.state), &[format!("pica:{id}:{order}")])
+                .save(page, 0, &format!("{:04}.jpg", page + 1))
+                .unwrap();
+        };
+        let list = |order: u64| {
+            let d = a.dir.join("cache").join(id).join(order.to_string());
+            std::fs::create_dir_all(&d).unwrap();
+            let t = (1..=10).fold("title\tx\n".to_string(), |t, k| t + &format!("{k:04}.jpg\thttp://x/{k}\n"));
+            std::fs::write(d.join("pages.tsv"), t).unwrap();
+        };
+        let goes = |a: &App| a.resume(id, &eps).map(|(e, on)| (e.order, on));
+        left(2, 9);
+        assert_eq!(goes(&a), Some((2, true)), "pages not known: that chapter");
+        list(2);
+        list(3);
+        assert_eq!(goes(&a), Some((3, true)));
+        // The home screen's card says so, from the chapters saved with the comic.
+        std::fs::write(a.dir.join("cache").join(id).join("eps.tsv"), "1\t一\n2\t二\n3\t三\n").unwrap();
+        let o = a.resume(id, &saved_eps(&a.dir, id)).map(|(e, _)| e.order);
+        assert_eq!(o.map(|o| a.continue_label(id, o)).as_deref(), Some("继续阅读 · 第 3 话"));
+        left(2, 4);
+        assert_eq!(goes(&a), Some((2, true)), "not finished");
+        left(3, 9);
+        assert_eq!(goes(&a), Some((3, true)), "the last chapter");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
