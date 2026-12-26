@@ -2840,6 +2840,15 @@ impl App {
             );
         }
         let table = crate::progress::Table::read(state);
+        // Bookmarks per book: the file read once for this folder (its real path found once), not a
+        // lookup of every book's path.
+        let mark_counts = std::fs::canonicalize(dir)
+            .map(|real| crate::marks::counts_in(&crate::marks::beside(state), &real))
+            .unwrap_or_default();
+        let marks_of = |it: &shelf::Item| -> usize {
+            let Some(name) = it.path.file_name() else { return 0 };
+            mark_counts.get(&crate::progress::clean(&name.to_string_lossy())).copied().unwrap_or(0)
+        };
         let items: Vec<Comic> = local
             .iter()
             .map(|it| {
@@ -2891,7 +2900,11 @@ impl App {
                         } else {
                             "CBZ"
                         };
-                        let at = kept.progress(it, &table).map(|(p, _)| format!(" · 读到 {p}")).unwrap_or_default();
+                        let mut at = kept.progress(it, &table).map(|(p, _)| format!(" · 读到 {p}")).unwrap_or_default();
+                        match marks_of(it) {
+                            0 => {}
+                            m => at += &format!(" · 书签 {m} 个"),
+                        }
                         let meta = if what == "EPUB" && kept.mostly_text(it) {
                             format!("EPUB · {n} 页插图 · 正文看不了{at}")
                         } else {
@@ -6895,6 +6908,36 @@ mod tests {
         assert_eq!(rows, ["打不开（没拷完整）", "打不开（没有图片，或者不是 ZIP）"]);
         let e = a.act(Act::Open(0)).err().unwrap();
         assert_eq!(e, format!("「a」打不开：{}。", crate::book::CUT_NOTE));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A book with bookmarks says how many on its shelf line, after how far it was read; the
+    /// longest such line still fits beside the cover.
+    #[test]
+    fn a_bookmarked_book_says_so_on_the_shelf() {
+        let Some(fonts) = Fonts::for_test() else { return };
+        let dir = std::env::temp_dir().join(format!("kpw6-shelf-marks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let shelf = dir.join("comics");
+        std::fs::create_dir_all(&shelf).unwrap();
+        let pages =
+            [("1.png", &[7u8; 40][..], false), ("2.png", &[8u8; 40][..], false), ("3.png", &[9u8; 40][..], false)];
+        std::fs::write(shelf.join("a.cbz"), crate::book::tests::zip(&pages)).unwrap();
+        std::fs::write(shelf.join("b.cbz"), crate::book::tests::zip(&pages)).unwrap();
+        let mut a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
+        a.no_covers = true;
+        let names: Vec<String> = ["1.png", "2.png", "3.png"].map(String::from).to_vec();
+        let book = shelf.join("a.cbz").to_string_lossy().into_owned();
+        let m = crate::marks::Marks::new(&crate::marks::beside(Path::new(&a.state)), &[book]);
+        m.toggle("1.png", &names).unwrap();
+        m.toggle("3.png", &names).unwrap();
+        a.open_shelf(&shelf, "本地漫画").unwrap();
+        let Some(View::List(l)) = a.stack.last() else { panic!("no shelf") };
+        let rows: Vec<String> = l.items.iter().map(|c| c.author.clone()).collect();
+        assert_eq!(rows, ["CBZ · 3 页 · 书签 2 个", "CBZ · 3 页"]);
+        let tw = 1272 - 2 * PAD - COVER.0 - 30;
+        let longest = "EPUB · 9999 页插图 · 正文看不了 · 读到 9999 · 书签 99 个";
+        assert_eq!(fonts.fit(T_META, longest, tw), longest);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
