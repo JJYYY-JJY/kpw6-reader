@@ -19,6 +19,7 @@ use crate::hal::display::{wfm_by_name, Display};
 use crate::hal::input::{Phase, TouchDevice};
 use crate::img::decode::{decode_gray_noting, WebpDecoder};
 use crate::img::pipeline::{self, Filter, Gray};
+use crate::jump;
 use crate::pica::{self, Client, Comic, Ep, Listing};
 use crate::pica_cli::{self, DlStatus, Download, Images, Wifi};
 use crate::pinyin;
@@ -119,6 +120,9 @@ enum Act {
     Search,
     /// Search the local shelf folder on top by name.
     ShelfSearch,
+    /// 跳到… on a comic's page: the keypad up; a key on it.
+    JumpEp,
+    PadKey(jump::Key),
     /// Typing on the search screen: a character, backspace, clear.
     Key(char),
     Backspace,
@@ -238,6 +242,17 @@ struct ComicView {
     rev: bool,
     /// When it was last updated, as shown ("12-01 更新"; "" if not known).
     updated: String,
+    /// 跳到…: the keypad and what it found.
+    jump: Box<EpJump>,
+}
+
+/// 跳到… on a comic's page ([`crate::jump`]).
+#[derive(Default)]
+struct EpJump {
+    /// The keypad is up, with what was typed.
+    typed: Option<String>,
+    /// The chapter found (its order), marked in the list, and what was said about it.
+    found: Option<(u64, String)>,
 }
 
 /// A comic's comments, or the replies to a comment, a screen at a time (as many as fit: they
@@ -2512,6 +2527,10 @@ impl App {
         // Comments (online) or, from what is saved, a try at the server again: a chip on the
         // right of the header.
         self.header_chip(&right, if v.offline { Act::Reload } else { Act::Comments });
+        if let Some(typed) = &v.jump.typed {
+            self.render_pad(typed);
+            return;
+        }
         let cr = Rect::new(PAD, HEAD + 30, BIG_COVER.0, BIG_COVER.1);
         self.cover(&c.id, &c.thumb, cr);
         let tx = cr.x + cr.w + 36;
@@ -2612,15 +2631,28 @@ impl App {
         let per = self.eps_per_screen();
         let mut tw = w - 2 * PAD;
         if v.eps.len() > per {
-            let label = if v.rev { "倒序 ⇅" } else { "正序 ⇅" };
-            let lw = self.fonts.width(T_META, label);
-            let r = Rect::new(w - PAD - lw - 40, y - 14, lw + 40, self.line_h(T_META) + 20);
-            ui::frame(&mut self.canvas, r, 2, GRAY);
-            self.centered(r, T_META, GRAY, label);
-            self.hits.push((r, Act::EpsOrder));
-            tw -= r.w + 20;
+            // 倒序 and 跳到… at the right of this line.
+            let mut right = w - PAD;
+            for (label, act) in [(if v.rev { "倒序 ⇅" } else { "正序 ⇅" }, Act::EpsOrder), ("跳到…", Act::JumpEp)]
+            {
+                let lw = self.fonts.width(T_META, label);
+                let r = Rect::new(right - lw - 40, y - 14, lw + 40, self.line_h(T_META) + 20);
+                ui::frame(&mut self.canvas, r, 2, GRAY);
+                self.centered(r, T_META, GRAY, label);
+                self.hits.push((r, act));
+                tw -= r.w + 20;
+                right = r.x - 20;
+            }
         }
-        self.text(PAD, y, T_META, GRAY, &format!("章节（共 {} 话{got}）  {hint}", v.eps.len()), tw);
+        match &v.jump.found {
+            // What 跳到… found, in place of the line.
+            Some((_, said)) => {
+                self.text(PAD, y, T_META, BLACK, said, tw);
+            }
+            None => {
+                self.text(PAD, y, T_META, GRAY, &format!("章节（共 {} 话{got}）  {hint}", v.eps.len()), tw);
+            }
+        }
         // Chapters being downloaded or waiting to be: an empty square, filled once they are in.
         let pending: HashSet<u64> = self
             .dl
@@ -2648,6 +2680,12 @@ impl App {
             let r = Rect::new(PAD + (k % EPS_COLS) * (cw + 20), y + (k / EPS_COLS) * EPS_ROW, cw, EPS_ROW - 20);
             let dark = Some(e.order) == last;
             self.button(r, &ep_label(e), T_META, Some(Act::Read(e.order)), dark);
+            if !dark && v.jump.found.as_ref().is_some_and(|f| f.0 == e.order) {
+                // Found by 跳到…: grey, framed thick (a tap still reads it).
+                ui::fill(&mut self.canvas, r, LIGHT);
+                ui::frame(&mut self.canvas, r, 6, BLACK);
+                self.centered(r, T_META, BLACK, &ep_label(e));
+            }
             // How far it was read: a line along the bottom, inside the frame.
             if let Some(f) = part {
                 let len = ((r.w - 28) as f32 * f.min(1.0)).round() as usize;
@@ -2671,6 +2709,26 @@ impl App {
             }
         }
         self.footer(v.screen, v.eps.len().div_ceil(per));
+    }
+
+    /// 跳到…'s keypad below the header: what was typed, how it is found, the keys.
+    fn render_pad(&mut self, typed: &str) {
+        let w = self.w();
+        let mut y = HEAD + 40;
+        self.text(PAD, y, T_HEAD, BLACK, "跳到第几话", w - 2 * PAD);
+        y += self.line_h(T_HEAD) + 30;
+        let field = Rect::new(PAD, y, w - 2 * PAD, 150);
+        ui::frame(&mut self.canvas, field, 3, BLACK);
+        if typed.is_empty() {
+            self.centered(field, T_META, GRAY, "输入数字");
+        } else {
+            self.centered(field, T_HEAD * 1.3, BLACK, typed);
+        }
+        y += field.h + 30;
+        y += self.para(PAD, y, T_META, GRAY, jump::HINT, w - 2 * PAD, 3) + 40;
+        let keys = jump::pad_keys(Rect::new(PAD, y, w - 2 * PAD, self.h().saturating_sub(y + PAD)));
+        jump::draw_keys(&self.fonts, &mut self.canvas, &keys, T_HEAD);
+        self.hits.extend(keys.into_iter().map(|(r, k)| (r, Act::PadKey(k))));
     }
 
     // ------------------------------------------------------------------ screen output
@@ -3871,8 +3929,21 @@ impl App {
             .map(|s| updated_label(crate::menu::local_ymd(Some(s)), crate::menu::local_ymd(None)))
             .unwrap_or_default();
         let part = pica_cli::part_eps(&self.dir, id);
-        let mut v =
-            ComicView { comic, desc, eps, screen: 0, offline, fav, liked, done, part, comments, rev: false, updated };
+        let mut v = ComicView {
+            comic,
+            desc,
+            eps,
+            screen: 0,
+            offline,
+            fav,
+            liked,
+            done,
+            part,
+            comments,
+            rev: false,
+            updated,
+            jump: Box::default(),
+        };
         self.focus_last(&mut v);
         self.stack.push(View::Comic(v));
         Ok(())
@@ -3955,6 +4026,12 @@ impl App {
             }
             Act::Quit => Ok(Flow::Exit),
             Act::Back => {
+                // The keypad of 跳到… up: back to the chapters.
+                if let Some(View::Comic(v)) = self.stack.last_mut() {
+                    if v.jump.typed.take().is_some() {
+                        return Ok(Flow::Redraw(false));
+                    }
+                }
                 if self.stack.len() > 1 {
                     self.stack.pop();
                     // Back to a shelf folder that changed meanwhile: as it is now.
@@ -4120,10 +4197,41 @@ impl App {
                 }));
                 Ok(Flow::Redraw(true))
             }
+            Act::JumpEp => {
+                let Some(View::Comic(v)) = self.stack.last_mut() else { return Err("没有打开漫画".into()) };
+                v.jump.typed = Some(String::new());
+                outln!("eps pad \"\"");
+                Ok(Flow::Redraw(false))
+            }
+            Act::PadKey(k) => {
+                let per = self.eps_per_screen();
+                let Some(View::Comic(v)) = self.stack.last_mut() else { return Err("没有打开漫画".into()) };
+                let Some(typed) = v.jump.typed.as_mut() else { return Ok(Flow::Redraw(false)) };
+                match k {
+                    jump::Key::Cancel => v.jump.typed = None,
+                    jump::Key::Go => {
+                        let labels: Vec<String> = v.eps.iter().map(ep_label).collect();
+                        let Some(fd) = jump::find(&labels, typed) else { return Ok(Flow::Redraw(false)) };
+                        let said = jump::said(&labels, typed, fd);
+                        outln!("eps jump {typed} -> {fd:?} {said}");
+                        let i = fd.index();
+                        // The screen it is on, in the order shown (倒序: from the newest).
+                        let shown = if v.rev { v.eps.len() - 1 - i } else { i };
+                        v.screen = shown / per;
+                        *v.jump = EpJump { typed: None, found: Some((v.eps[i].order, said)) };
+                    }
+                    k => {
+                        jump::typed(typed, k);
+                        outln!("eps pad {typed:?}");
+                    }
+                }
+                Ok(Flow::Redraw(false))
+            }
             Act::EpsOrder => {
                 let Some(View::Comic(v)) = self.stack.last_mut() else { return Err("没有打开漫画".into()) };
                 // Newest first starts at the newest; back to oldest first, at the first.
                 (v.rev, v.screen) = (!v.rev, 0);
+                v.jump.found = None;
                 outln!("eps order {}", if v.rev { "newest first" } else { "oldest first" });
                 Ok(Flow::Redraw(false))
             }
@@ -6445,6 +6553,7 @@ mod tests {
                 comments: 0,
                 rev: false,
                 updated: String::new(),
+                jump: Box::default(),
             })
         };
         a.stack.push(view(c.clone()));
@@ -6507,6 +6616,7 @@ mod tests {
                 comments: 0,
                 rev: false,
                 updated: String::new(),
+                jump: Box::default(),
             }));
             a.act(Act::ToggleFav).unwrap();
             a.stack.truncate(1);
@@ -6774,6 +6884,7 @@ mod tests {
             comments: 0,
             rev: false,
             updated: String::new(),
+            jump: Box::default(),
         }));
         a.render();
         let w = a.canvas.w;
@@ -7081,6 +7192,7 @@ mod tests {
             comments: 0,
             rev: false,
             updated: String::new(),
+            jump: Box::default(),
         }));
         a.act(Act::ToggleFav).unwrap();
         a.act(Act::Back).unwrap();
@@ -7092,6 +7204,88 @@ mod tests {
             _ => panic!("not on 追更"),
         }
         assert_eq!(a.news(), 1, "追更 · N counts only the favourite left");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 跳到… on a comic's page: a keypad in place of the chapters; the number found in the
+    /// chapter names (`jump::find`), the list moved to its screen (倒序 too) and the chapter
+    /// marked, not opened; what was found said over the list; 取消 changes nothing.
+    #[test]
+    fn jumping_to_a_chapter_on_the_comic_page() {
+        if Fonts::for_test().is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("kpw6-ep-jump-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
+        a.no_covers = true;
+        let mut eps: Vec<Ep> = (1..=60).map(|o| Ep { order: o, title: format!("第{o}话") }).collect();
+        eps.insert(10, Ep { order: 61, title: "第10.5话 番外".into() });
+        let n = eps.len();
+        a.stack.push(View::Comic(ComicView {
+            comic: comic(1),
+            desc: String::new(),
+            eps,
+            screen: 0,
+            offline: true,
+            fav: None,
+            liked: None,
+            done: HashSet::new(),
+            part: HashSet::new(),
+            comments: 0,
+            rev: false,
+            updated: String::new(),
+            jump: Box::default(),
+        }));
+        let per = a.eps_per_screen();
+        let depth = a.stack.len();
+        let has = |a: &App, x: &Act| a.hits.iter().any(|(_, h)| h == x);
+        let view = |a: &App| match a.stack.last() {
+            Some(View::Comic(v)) => (v.screen, v.jump.typed.clone(), v.jump.found.clone()),
+            _ => panic!("not on the comic"),
+        };
+        let typing = |a: &mut App, keys: &str| {
+            a.act(Act::JumpEp).unwrap();
+            a.render();
+            check_hits(a);
+            assert!(!has(a, &Act::Read(1)), "the keypad in place of the chapters");
+            for c in keys.chars() {
+                let k = if c == '.' { jump::Key::Dot } else { jump::Key::Digit(c) };
+                a.act(Act::PadKey(k)).unwrap();
+            }
+            a.render();
+        };
+        a.render();
+        check_hits(&a);
+        assert!(has(&a, &Act::JumpEp));
+        typing(&mut a, "45");
+        assert_eq!(view(&a).1.as_deref(), Some("45"));
+        a.act(Act::PadKey(jump::Key::Go)).unwrap();
+        a.render();
+        check_hits(&a);
+        // 第45话 is the 46th (第10.5话 before it).
+        assert_eq!(view(&a), (45 / per, None, Some((45, "第45话".to_string()))));
+        assert!(has(&a, &Act::Read(45)), "on the screen shown, not opened");
+        assert_eq!(a.stack.len(), depth);
+        // No 第7.5话: the nearest, said; 10.5 by its name.
+        typing(&mut a, "7.5");
+        a.act(Act::PadKey(jump::Key::Go)).unwrap();
+        assert_eq!(view(&a).2, Some((7, "没有第 7.5 话，最近的是“第7话”".to_string())));
+        typing(&mut a, "10.5");
+        a.act(Act::PadKey(jump::Key::Go)).unwrap();
+        assert_eq!(view(&a).2.map(|f| f.0), Some(61));
+        // 倒序: counted from the newest.
+        a.act(Act::EpsOrder).unwrap();
+        assert_eq!(view(&a).2, None, "a new order: nothing marked");
+        typing(&mut a, "45");
+        a.act(Act::PadKey(jump::Key::Go)).unwrap();
+        assert_eq!(view(&a).0, (n - 1 - 45) / per);
+        // 取消: as it was.
+        let before = view(&a);
+        typing(&mut a, "3");
+        a.act(Act::PadKey(jump::Key::Cancel)).unwrap();
+        assert_eq!(view(&a), before);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -7170,6 +7364,7 @@ mod tests {
                 comments: 0,
                 rev: false,
                 updated: String::new(),
+                jump: Box::default(),
             }));
             a.act(Act::ToggleFav).unwrap();
             a.stack.truncate(1);
@@ -7264,6 +7459,7 @@ mod tests {
             comments: 40,
             rev: false,
             updated: String::new(),
+            jump: Box::default(),
         }));
         a.act(Act::Comments).unwrap();
         let state = |a: &App| match a.stack.last() {
@@ -8777,6 +8973,7 @@ mod tests {
             comments: 0,
             rev: false,
             updated: String::new(),
+            jump: Box::default(),
         }));
         let r = a.take_downloads();
         r.ended.borrow_mut().push((c.id.clone(), DlStatus { finished: true, logged_out: true, ..Default::default() }));
@@ -8827,6 +9024,7 @@ mod tests {
             comments: 0,
             rev: false,
             updated: String::new(),
+            jump: Box::default(),
         }));
         a.act(Act::Download).unwrap();
         assert!(a.dl.is_none() && a.stopping.len() == 1);
@@ -9195,6 +9393,7 @@ mod tests {
             comments: 12,
             rev: false,
             updated: String::new(),
+            jump: Box::default(),
         }));
         a.render();
         check_hits(&a);
@@ -9216,6 +9415,7 @@ mod tests {
             comments: 12,
             rev: false,
             updated: "12-01 更新".into(),
+            jump: Box::default(),
         }));
         a.render();
         check_hits(&a);
