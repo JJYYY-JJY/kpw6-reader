@@ -564,14 +564,9 @@ pub(crate) fn last_ep_store(dir: &Path, id: &str) -> Progress {
 
 /// The chapter last opened of every comic read (comic id → chapter).
 pub(crate) fn last_eps(dir: &Path) -> HashMap<String, u64> {
-    crate::atomic::read_text(&dir.join("last-ep.txt"))
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|l| {
-            let mut f = l.split('\t');
-            let id = f.next()?.strip_prefix("pica:")?.to_string();
-            Some((id, f.next()?.parse().ok()?))
-        })
+    crate::progress::Table::read(&dir.join("last-ep.txt"))
+        .all()
+        .filter_map(|(k, s)| Some((k.strip_prefix("pica:")?.to_string(), s.0 as u64)))
         .collect()
 }
 
@@ -1035,7 +1030,8 @@ pub(crate) fn trim_reading_cache(dir: &Path, max: u64) -> (usize, u64) {
         return (0, 0);
     }
     let left_file = dir.join("last-ep.txt");
-    if left_file.exists() && std::fs::read_to_string(&left_file).is_err() {
+    let journal = crate::progress::journal_of(&left_file);
+    if [&left_file, &journal].iter().any(|f| f.exists() && std::fs::read(f).is_err()) {
         return (0, 0);
     }
     let left_at = last_eps(dir);
@@ -2994,10 +2990,12 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         last_ep_store(&dir, "old").save(7, 0, "").unwrap();
+        last_ep_store(&dir, "old").settle();
         let newer: String = (0..300).rev().map(|i| format!("pica:c{i}\t2\t0\t\n")).collect();
         let text = std::fs::read_to_string(dir.join("last-ep.txt")).unwrap();
         std::fs::write(dir.join("last-ep.txt"), newer + &text).unwrap();
         last_ep_store(&dir, "new").save(1, 0, "").unwrap();
+        last_ep_store(&dir, "new").settle();
         assert_eq!(last_ep(&dir, "old"), Some(7));
         assert_eq!(last_eps(&dir).len(), 302);
         // A damaged byte costs its own line only.

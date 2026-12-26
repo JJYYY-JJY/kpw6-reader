@@ -760,7 +760,7 @@ def main():
             app.wait(r"^screen list$", after=at)
             time.sleep(0.5)
             app.shot("shelf-after-read")
-            prog = out(f"cat {DEV_DIR}/progress.txt")
+            prog = out(f"cat {DEV_DIR}/progress.txt {DEV_DIR}/progress.txt.journal 2>/dev/null")
             if "第 1 卷.cbz" not in prog or "第 2 卷.cbz" not in prog:
                 raise Fail("no shelf progress saved")
             # The image folder: its second file is a long strip, read one screen at a time.
