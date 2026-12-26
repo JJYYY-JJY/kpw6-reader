@@ -43,6 +43,7 @@ pub const ITEMS: &[Item] = &[
     },
     Item { key: "strip", label: "长条漫", choices: &[("on", "按屏切开"), ("off", "整张缩小")] },
     Item { key: "crop", label: "白边", choices: &[("on", "裁掉"), ("off", "保留")] },
+    Item { key: "pagenum", label: "页码", choices: &[("off", "不显示"), ("on", "右下角显示第几页")] },
 ];
 
 /// The quantizer a stored "dither" value stands for.
@@ -169,6 +170,7 @@ impl Settings {
         o.rotate = self.value("split") == "rotate";
         o.strip = self.value("strip") == "on";
         o.crop = self.value("crop") == "on";
+        o.page_number = self.value("pagenum") == "on";
     }
 
     /// How to turn pages, for the home screen.

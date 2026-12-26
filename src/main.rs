@@ -33,6 +33,7 @@
 //!                --no-strip (long strips are otherwise cut into screens at the screen's width)
 //!                --no-levels (keep a scan's gray paper/ink)  --sharpen A (default 0.5, 0 = off)
 //!                --luma (colour pages as plain luma, not contrast-keeping gray)
+//!                --page-number (a small "N/M" in each page's bottom-right corner)
 //!                (landscape images are split into two pages at the fold, in reading order)
 //!                --rotate-spreads (instead, landscape images turned to fill the screen whole)
 //!                --webp-ref (decode WebP with pure-Rust image-webp instead of libwebp)
@@ -182,6 +183,8 @@ struct Opts {
     /// Where the typical content box of a comic's or a folder's pages is kept (`steady`), so
     /// cropped pages are shown at one scale; None: each page cropped on its own.
     crops: Option<std::path::PathBuf>,
+    /// A small "N/M" (file N of M) in the bottom-right corner of each page (设置 → 页码).
+    page_number: bool,
 }
 
 /// Where `flip` remembers reading positions (under /mnt/us: the only place the app writes).
@@ -220,6 +223,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         hold_place: false,
         out: None,
         crops: None,
+        page_number: false,
     };
     let mut it = args.iter();
     let val = |it: &mut std::slice::Iter<String>, k: &str| it.next().cloned().ok_or(format!("{k} needs a value"));
@@ -251,6 +255,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
                 }
             }
             "--no-crop" => o.crop = false,
+            "--page-number" => o.page_number = true,
             "--no-levels" => o.levels = false,
             "--luma" => o.color = false,
             "--sharpen" => {
@@ -1321,6 +1326,8 @@ struct Reader<'a> {
     /// (a broken picture fails every time; an online page may come once Wi-Fi is back). Turned
     /// to, a file is always tried.
     failed_ahead: HashMap<usize, Instant>,
+    /// For the page number (`Opts::page_number`), loaded the first time it is drawn.
+    fonts: Option<ui::Fonts>,
 }
 
 impl<'a> Reader<'a> {
@@ -1349,6 +1356,7 @@ impl<'a> Reader<'a> {
             failed_ahead: HashMap::new(),
             screen: 0,
             shown: Gray { w: 0, h: 0, px: Vec::new() },
+            fonts: None,
         }
     }
 
@@ -1555,6 +1563,14 @@ impl<'a> Reader<'a> {
         let tu = Instant::now();
         packed.unpack_into(&mut self.shown);
         let unpack_ms = tu.elapsed().as_secs_f64() * 1000.0;
+        if o.page_number {
+            if self.fonts.is_none() {
+                self.fonts = ui::Fonts::load().map_err(|e| elog!("page number: {e}")).ok();
+            }
+            if let Some(f) = &self.fonts {
+                stamp_corner(&mut self.shown, f, &page_label(p.0, o.pages.len()));
+            }
+        }
         let (g, dark) = (&self.shown, packed.dark);
         // Flash every N pages, or when leaving a heavy-black page for a much lighter one (ghosting).
         let flash = force_flash
@@ -2050,6 +2066,22 @@ fn drop_stale_taps(t: &mut TouchDevice, down_at: &mut Option<(usize, usize, Dura
         outln!("slow page: {taps} taps made meanwhile dropped");
     }
     Ok(())
+}
+
+/// What the page number says for file `file` (0-based) of `files`: "2/3".
+fn page_label(file: usize, files: usize) -> String {
+    format!("{}/{files}", file + 1)
+}
+
+/// `text` in a small white box in the bottom-right corner of `g`, black on white (drawn on the
+/// screen made, so the page made ahead and kept is not changed).
+fn stamp_corner(g: &mut Gray, f: &ui::Fonts, text: &str) {
+    let size = 26.0;
+    let (pad, lh) = (8, (size * 1.25) as usize);
+    let (bw, bh) = ((f.width(size, text) + 2 * pad).min(g.w), (lh + pad).min(g.h));
+    let r = ui::Rect::new(g.w - bw, g.h - bh, bw, bh);
+    ui::fill(g, r, 255);
+    f.draw(g, r.x + pad, r.y + pad / 2 + 2, size, 0, text, r);
 }
 
 /// Page file `file` (0-based) has to be downloaded first: a small box at the bottom says so (DU,
@@ -3039,6 +3071,67 @@ mod tests {
 
     /// A long strip `w` wide and `h` tall: panels 360 rows tall (grays from `lo` to 199) with
     /// 40-row gutters of `paper`.
+    /// 设置里“页码”开着：每页右下角一个小白框写着第几页（本书或这一话的第几个文件 / 共几个），
+    /// 关着（默认）什么都不加。
+    #[test]
+    fn the_page_number_is_shown_in_a_corner_when_asked() {
+        let dir = std::env::temp_dir().join(format!("kpw6-pagenum-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Pages all mid gray, so the white box and its black text stand out.
+        let files: Vec<String> = (1..=3)
+            .map(|i| {
+                let f = dir.join(format!("{i:02}.png"));
+                ui::write_png(&Gray { w: 600, h: 800, px: vec![128; 600 * 800] }, f.to_str().unwrap()).unwrap();
+                f.to_str().unwrap().to_string()
+            })
+            .collect();
+        struct Seen(Gray);
+        impl Screen for Seen {
+            fn present(&mut self, g: &Gray, _: u8, _: bool, _: bool) -> Result<f64, String> {
+                self.0 = g.clone();
+                Ok(0.0)
+            }
+        }
+        let corner = |g: &Gray| {
+            let (mut white, mut black) = (0, 0);
+            for y in g.h - 60..g.h {
+                for x in g.w - 160..g.w {
+                    let v = g.px[y * g.w + x];
+                    white += (v > 240) as usize;
+                    black += (v < 40) as usize;
+                }
+            }
+            (white, black)
+        };
+        let mut args = files.clone();
+        args.extend(["--no-crop".to_string(), "--dither".into(), "none".into()]);
+        let off = parse(&args).unwrap();
+        assert!(!off.page_number, "off unless asked");
+        let d = &mut Seen(Gray { w: 0, h: 0, px: Vec::new() });
+        Reader::new(&off, 1272, 1696).show(d, (1, 0), true, false).unwrap();
+        assert_eq!(corner(&d.0), (0, 0), "nothing drawn with it off");
+        args.push("--page-number".into());
+        let on = parse(&args).unwrap();
+        let mut r = Reader::new(&on, 1272, 1696);
+        r.show(d, (1, 0), true, false).unwrap();
+        let (white, black) = corner(&d.0);
+        assert!(white > 1000 && black > 50, "box {white} white, {black} black");
+        // The page itself is not changed elsewhere.
+        assert!(d.0.px[..d.0.w * (d.0.h - 100)].iter().all(|&v| v == d.0.px[0]));
+        assert_eq!(page_label(1, 3), "2/3");
+        // The setting reaches the reader.
+        let mut o = parse(&files).unwrap();
+        let mut s = settings::Settings::load(&dir);
+        let i = settings::ITEMS.iter().position(|i| i.key == "pagenum").expect("a 页码 setting");
+        while s.value("pagenum") != "on" {
+            s.cycle(i).unwrap();
+        }
+        s.apply(&mut o);
+        assert!(o.page_number);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     fn strip_file(dir: &Path, name: &str, w: usize, h: usize, lo: usize, paper: u8) -> std::path::PathBuf {
         let px = (0..w * h)
             .map(|i| {
