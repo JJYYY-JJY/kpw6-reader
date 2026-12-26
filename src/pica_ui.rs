@@ -2981,7 +2981,11 @@ impl App {
                         } else {
                             "CBZ"
                         };
-                        let mut at = kept.progress(it, table).map(|(p, _)| format!(" · 读到 {p}")).unwrap_or_default();
+                        let mut at = match kept.progress(it, table) {
+                            Some((p, total)) if crate::progress::finished(p - 1, total) => " · 读完".to_string(),
+                            Some((p, _)) => format!(" · 读到 {p}"),
+                            None => String::new(),
+                        };
                         match marks_of(it) {
                             0 => {}
                             m => at += &format!(" · 书签 {m} 个"),
@@ -7089,6 +7093,54 @@ mod tests {
         let Some(View::List(l)) = a.stack.last() else { panic!("no finds") };
         assert!(l.items.is_empty());
         a.render();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A book left on its last page says 读完 on the shelf (read from the start again, it says
+    /// how far again); a longer edition put in its place is read to where it was, not finished.
+    #[test]
+    fn a_finished_book_says_so_on_the_shelf() {
+        if Fonts::for_test().is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("kpw6-shelf-finished-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let shelf = dir.join("comics");
+        std::fs::create_dir_all(&shelf).unwrap();
+        let pages = |n: usize| -> Vec<u8> {
+            let names: Vec<String> = (1..=n).map(|i| format!("{i}.png")).collect();
+            let all: Vec<(&str, &[u8], bool)> = names.iter().map(|n| (n.as_str(), &b"x"[..], false)).collect();
+            crate::book::tests::zip(&all)
+        };
+        std::fs::write(shelf.join("a.cbz"), pages(3)).unwrap();
+        let mut a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
+        a.no_covers = true;
+        let book = shelf.join("a.cbz").to_string_lossy().into_owned();
+        let state = a.state.clone();
+        let at = |file: usize, sub: usize, name: &str| {
+            crate::progress::Progress::new(Path::new(&state), std::slice::from_ref(&book))
+                .save(file, sub, name)
+                .unwrap()
+        };
+        let line = |a: &mut App| -> String {
+            a.open_shelf(&shelf, "本地漫画").unwrap();
+            let Some(View::List(l)) = a.stack.pop() else { panic!("no shelf") };
+            l.items[0].author.clone()
+        };
+        at(1, 0, "a.cbz:2.png");
+        assert_eq!(line(&mut a), "CBZ · 3 页 · 读到 2");
+        at(2, 0, "a.cbz:3.png");
+        assert_eq!(line(&mut a), "CBZ · 3 页 · 读完");
+        // The last page a spread, left on either half of it: finished.
+        at(2, 1, "a.cbz:3.png");
+        assert_eq!(line(&mut a), "CBZ · 3 页 · 读完");
+        // Read from the start again.
+        at(0, 0, "a.cbz:1.png");
+        assert_eq!(line(&mut a), "CBZ · 3 页 · 读到 1");
+        // Finished, then a longer edition in its place: where it was is not its end now.
+        at(2, 0, "a.cbz:3.png");
+        std::fs::write(shelf.join("a.cbz"), pages(5)).unwrap();
+        assert_eq!(line(&mut a), "CBZ · 5 页 · 读到 3");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
