@@ -115,6 +115,8 @@ enum Act {
     Cached,
     /// The search screen.
     Search,
+    /// Search the local shelf folder on top by name.
+    ShelfSearch,
     /// Typing on the search screen: a character, backspace, clear.
     Key(char),
     Backspace,
@@ -150,6 +152,8 @@ enum Source {
     By(&'static str, String),
     /// A folder of the local shelf.
     Shelf(PathBuf),
+    /// Books and folders found by name (this word) under a folder of the local shelf.
+    Found(String),
     /// Comics in the cache.
     Cached,
     /// A keyword search.
@@ -262,6 +266,8 @@ struct SearchView {
     /// The server's hot words, and this Kindle's last searches.
     hot: Vec<String>,
     recent: Vec<String>,
+    /// A search of the local shelf under this folder (by name), not of the server.
+    local: Option<PathBuf>,
 }
 
 /// Signing in on the Kindle: an email and a password typed on the screen keyboard. The
@@ -1241,6 +1247,12 @@ impl App {
     }
 
     fn header(&mut self, title: &str, back: Option<&str>, right: &str) {
+        self.header_reserving(title, back, right, 0);
+    }
+
+    /// [`header`], the title kept clear of `reserve` more pixels left of the right end (for
+    /// another button there).
+    fn header_reserving(&mut self, title: &str, back: Option<&str>, right: &str, reserve: usize) {
         let w = self.w();
         let mut x = PAD;
         if let Some(b) = back {
@@ -1254,7 +1266,7 @@ impl App {
         if rw > 0 {
             self.text(w - PAD - rw, (HEAD - self.line_h(T_META)) / 2 + 4, T_META, GRAY, right, rw);
         }
-        let tw = w - x - PAD - if rw > 0 { rw + 30 } else { 0 };
+        let tw = w - x - PAD - if rw > 0 { rw + 30 } else { 0 } - reserve;
         self.text(x, (HEAD - self.line_h(T_HEAD)) / 2 + 6, T_HEAD, BLACK, title, tw);
         ui::fill(&mut self.canvas, Rect::new(0, HEAD - 4, w, 4), BLACK);
     }
@@ -1758,15 +1770,16 @@ impl App {
     /// it), and a keyboard for letters and digits.
     fn render_search(&mut self, v: &SearchView) {
         let w = self.w();
-        self.header("搜索", Some("返回"), "");
+        self.header(if v.local.is_some() { "搜索本地漫画" } else { "搜索" }, Some("返回"), "");
         let ir = self.search_input_rect();
         ui::frame(&mut self.canvas, ir, 3, BLACK);
         let ty = ir.y + (ir.h - self.line_h(T_TITLE)) / 2 + 4;
         if v.text.is_empty() && v.py.is_empty() {
-            let hint = if v.cn {
-                "打拼音选字，或者点下面的词"
-            } else {
-                "输入字母或数字，或者点下面的词"
+            let hint = match (v.local.is_some(), v.cn) {
+                (true, true) => "按书名找：打拼音选字",
+                (true, false) => "按书名找：输入字母或数字",
+                (false, true) => "打拼音选字，或者点下面的词",
+                (false, false) => "输入字母或数字，或者点下面的词",
             };
             self.text(ir.x + 24, ty, T_META, LIGHT, hint, ir.w - 48);
         } else {
@@ -1853,11 +1866,36 @@ impl App {
         word_lines(&self.dir.join("search.txt")).into_iter().filter(|w| seen.insert(w.clone())).collect()
     }
 
+    /// The words searched on the local shelf, newest first, each once.
+    fn shelf_search_history(&self) -> Vec<String> {
+        let mut seen = HashSet::new();
+        word_lines(&self.dir.join("shelf-search.txt")).into_iter().filter(|w| seen.insert(w.clone())).collect()
+    }
+
+    /// The local shelf under `dir` searched for `kw` by name (remembered as the server's
+    /// searches are, in a list of its own): the books and folders found, as a listing.
+    fn shelf_search(&mut self, dir: &Path, kw: &str) -> Result<Flow, String> {
+        let mut words = vec![kw.to_string()];
+        words.extend(self.shelf_search_history().into_iter().filter(|w| w != kw).take(11));
+        let _ = pica_cli::save(&self.dir.join("shelf-search.txt"), &(words.join("\n") + "\n"));
+        if let Some(View::Search(v)) = self.stack.last_mut() {
+            v.recent = words;
+        }
+        let v = self.found_view(dir, kw);
+        outln!("shelf search {kw}: {} found", v.local.len());
+        self.stack.push(View::List(v));
+        Ok(Flow::Redraw(true))
+    }
+
     /// Search for `kw` (remembered first, newest on top, 12 kept).
     fn search(&mut self, kw: &str) -> Result<Flow, String> {
         let kw = kw.trim().to_string();
         if kw.is_empty() {
             return Ok(Flow::Redraw(false));
+        }
+        if let Some(View::Search(SearchView { local: Some(dir), .. })) = self.stack.last() {
+            let dir = dir.clone();
+            return self.shelf_search(&dir, &kw);
         }
         let mut words = vec![kw.clone()];
         words.extend(self.search_history().into_iter().filter(|w| *w != kw).take(11));
@@ -1947,17 +1985,18 @@ impl App {
     fn render_list(&mut self, l: &ListView) {
         let w = self.w();
         // Comics read before (not the shelf's books or the cache's list, which say more).
-        let read = if matches!(l.src, Source::Shelf(_) | Source::Cached) {
+        let read = if matches!(l.src, Source::Shelf(_) | Source::Found(..) | Source::Cached) {
             HashMap::new()
         } else {
             pica_cli::last_eps(&self.dir)
         };
         // How many chapters each comic had when it was last read (from 最近阅读): more now is new.
-        let seen: HashMap<String, u64> = if matches!(l.src, Source::Shelf(_) | Source::Cached | Source::Recent) {
-            HashMap::new()
-        } else {
-            self.recent().into_iter().map(|c| (c.id, c.eps)).collect()
-        };
+        let seen: HashMap<String, u64> =
+            if matches!(l.src, Source::Shelf(_) | Source::Found(..) | Source::Cached | Source::Recent) {
+                HashMap::new()
+            } else {
+                self.recent().into_iter().map(|c| (c.id, c.eps)).collect()
+            };
         // A list the server can order: the order on the right, tap for the next one.
         let order = Self::sorts(&l.src).iter().find(|s| s.0 == l.sort);
         let right = match order {
@@ -1980,7 +2019,16 @@ impl App {
         } else {
             "清空".to_string()
         };
-        self.header(&l.title, Some("返回"), &right);
+        // The shelf: 搜索 left of its order, to find a book by name in it and its folders.
+        let search_w = if matches!(l.src, Source::Shelf(_)) { self.fonts.width(T_META, "搜索") + 40 } else { 0 };
+        self.header_reserving(&l.title, Some("返回"), &right, if search_w > 0 { search_w + 30 } else { 0 });
+        if search_w > 0 {
+            let rw = if right.is_empty() { 0 } else { self.fonts.width(T_META, &right).min(w / 3) + 20 };
+            let r = Rect::new(w - PAD - rw - 24 - search_w, 28, search_w, HEAD - 56);
+            ui::frame(&mut self.canvas, r, 2, GRAY);
+            self.centered(r, T_META, BLACK, "搜索");
+            self.hits.push((Rect::new(r.x, 0, r.w, HEAD - 4), Act::ShelfSearch));
+        }
         // Shown from its offline copy: 离线 · when is a button that asks the server again.
         let reload = order.is_none() && !(clear || random || fetch_new) && l.right.starts_with("离线");
         if order.is_some() || clear || random || fetch_new || reload {
@@ -2037,7 +2085,10 @@ impl App {
         }
         if l.items.is_empty() {
             let h = self.h();
-            if matches!(l.src, Source::Shelf(_)) {
+            if let Source::Found(kw) = &l.src {
+                let text = format!("书名里没有“{kw}”的书或文件夹（这个文件夹和里面的文件夹都找过了）。");
+                self.para(PAD, HEAD + 60, T_META, GRAY, &text, w - 2 * PAD, 6);
+            } else if matches!(l.src, Source::Shelf(_)) {
                 let text = format!("这里还没有漫画。\n\n用 USB 连上电脑，在 Kindle 盘的根目录建一个 comics 文件夹，把 CBZ / ZIP / EPUB 或者一话一个的图片文件夹拷进去；一个系列可以放在一个文件夹里。\n\n（{}）", shelf::root().display());
                 self.para(PAD, HEAD + 60, T_META, GRAY, &text, w - 2 * PAD, 12);
             } else if matches!(l.src, Source::Updates) {
@@ -2661,7 +2712,7 @@ impl App {
             Source::Rank(tt) => self.api()?.ranking(tt).map_err(err),
             Source::Cat(name) => self.api()?.comics_by("c", name, page, sort).map_err(err),
             Source::By(kind, v) => self.api()?.comics_by(kind, v, page, sort).map_err(err),
-            Source::Shelf(_) | Source::Cached => Err("本地书架和已下载不分页".into()),
+            Source::Shelf(_) | Source::Found(..) | Source::Cached => Err("本地书架和已下载不分页".into()),
             Source::Search(kw) => self.api()?.search(kw, page, sort).map_err(err),
             Source::All => self.api()?.comics_by("", "", page, sort).map_err(err),
             Source::Random => self.api()?.random().map_err(err),
@@ -2849,7 +2900,37 @@ impl App {
             let Some(name) = it.path.file_name() else { return 0 };
             mark_counts.get(&crate::progress::clean(&name.to_string_lossy())).copied().unwrap_or(0)
         };
-        let items: Vec<Comic> = local
+        let items = Self::shelf_rows(&local, &mut kept, &table, &marks_of, None);
+        kept.save();
+        let total = items.len();
+        Ok(ListView {
+            title: title.into(),
+            src: Source::Shelf(dir.to_path_buf()),
+            items,
+            total,
+            server_page: 1,
+            server_pages: 1,
+            screen: 0,
+            local,
+            right: String::new(),
+            confirm: None,
+            sort: self.shelf_sort,
+            stamp: std::fs::metadata(dir).and_then(|m| m.modified()).ok(),
+            dropped: 0,
+        })
+    }
+
+    /// The rows of shelf items `local`: what each is (a folder of N books, a book of N pages,
+    /// how far it was read and its bookmarks, or why it does not open) and its cover. `under`:
+    /// a search's folder, each row then saying the subfolder it is in.
+    fn shelf_rows(
+        local: &[shelf::Item],
+        kept: &mut shelf::Kept,
+        table: &crate::progress::Table,
+        marks_of: &dyn Fn(&shelf::Item) -> usize,
+        under: Option<&Path>,
+    ) -> Vec<Comic> {
+        local
             .iter()
             .map(|it| {
                 let (meta, thumb) = match it.kind {
@@ -2900,7 +2981,7 @@ impl App {
                         } else {
                             "CBZ"
                         };
-                        let mut at = kept.progress(it, &table).map(|(p, _)| format!(" · 读到 {p}")).unwrap_or_default();
+                        let mut at = kept.progress(it, table).map(|(p, _)| format!(" · 读到 {p}")).unwrap_or_default();
                         match marks_of(it) {
                             0 => {}
                             m => at += &format!(" · 书签 {m} 个"),
@@ -2913,6 +2994,11 @@ impl App {
                         (meta, format!("local:{}", it.arg()))
                     }
                 };
+                // A find: the folder it is in, under the one searched.
+                let meta = match under.and_then(|d| it.path.parent()?.strip_prefix(d).ok()) {
+                    Some(sub) if !sub.as_os_str().is_empty() => format!("{meta} · {}", sub.display()),
+                    _ => meta,
+                };
                 Comic {
                     id: format!("local:{}", it.arg()),
                     title: it.name.clone(),
@@ -2921,24 +3007,31 @@ impl App {
                     ..Comic::default()
                 }
             })
-            .collect();
+            .collect()
+    }
+
+    /// What a search of the local shelf under `dir` for `kw` found, as a listing.
+    fn found_view(&self, dir: &Path, kw: &str) -> ListView {
+        let mut kept = shelf::Kept::load(&self.dir.join("shelf-pages.tsv"));
+        let local = shelf::find(dir, kw, &mut kept);
+        let table = crate::progress::Table::read(Path::new(&self.state));
+        let items = Self::shelf_rows(&local, &mut kept, &table, &|_| 0, Some(dir));
         kept.save();
-        let total = items.len();
-        Ok(ListView {
-            title: title.into(),
-            src: Source::Shelf(dir.to_path_buf()),
+        ListView {
+            title: format!("找到 · {kw}"),
+            src: Source::Found(kw.to_string()),
+            total: items.len(),
             items,
-            total,
             server_page: 1,
             server_pages: 1,
             screen: 0,
             local,
             right: String::new(),
             confirm: None,
-            sort: self.shelf_sort,
-            stamp: std::fs::metadata(dir).and_then(|m| m.modified()).ok(),
+            sort: "name",
+            stamp: None,
             dropped: 0,
-        })
+        }
     }
 
     /// 已下载, on top, read again (a comic deleted or downloaded): the same screen of it, and a
@@ -3375,6 +3468,18 @@ impl App {
                         self.refresh_shelf();
                         return Err(Self::gone_from_shelf(&it.name));
                     }
+                    // A book found by a search: read from its own folder (opened under the
+                    // finds), so reading on goes to the next volume there.
+                    let found = matches!(self.stack.last(), Some(View::List(l)) if matches!(l.src, Source::Found(..)));
+                    if found && matches!(it.kind, shelf::Kind::Book(_)) {
+                        let parent = it.path.parent().ok_or("书架已经变了")?.to_path_buf();
+                        let title = parent.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                        let v = self.shelf_view(&parent, &title)?;
+                        let k = v.local.iter().position(|x| x.path == it.path).ok_or("书架已经变了")?;
+                        let n = self.rows_per_screen();
+                        self.stack.push(View::List(ListView { screen: k / n, ..v }));
+                        return self.act(Act::Open(k));
+                    }
                     return match it.kind {
                         shelf::Kind::Folder(_) => self.open_shelf(&it.path, &it.name),
                         // Listed as not opening: listed again (it may have been copied whole
@@ -3774,6 +3879,23 @@ impl App {
                     cand_page: 0,
                     hot,
                     recent,
+                    local: None,
+                }));
+                Ok(Flow::Redraw(true))
+            }
+            Act::ShelfSearch => {
+                let Some(View::List(l)) = self.stack.last() else { return Err("没有打开书架".into()) };
+                let Source::Shelf(dir) = &l.src else { return Err("没有打开书架".into()) };
+                let dir = dir.clone();
+                let recent = self.shelf_search_history();
+                self.stack.push(View::Search(SearchView {
+                    text: String::new(),
+                    py: String::new(),
+                    cn: true,
+                    cand_page: 0,
+                    hot: Vec::new(),
+                    recent,
+                    local: Some(dir),
                 }));
                 Ok(Flow::Redraw(true))
             }
@@ -4728,6 +4850,7 @@ pub fn shot(dir: &Path, args: &[String]) -> Result<(), String> {
         "settings" => Some(Act::Settings),
         "cached" => Some(Act::Cached),
         "search" => Some(Act::Search),
+        "shelf-search" => Some(Act::ShelfSearch),
         "calib" => {
             app.stack.push(View::Settings);
             Some(Act::Calib)
@@ -6908,6 +7031,64 @@ mod tests {
         assert_eq!(rows, ["打不开（没拷完整）", "打不开（没有图片，或者不是 ZIP）"]);
         let e = a.act(Act::Open(0)).err().unwrap();
         assert_eq!(e, format!("「a」打不开：{}。", crate::book::CUT_NOTE));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 搜索 on the shelf finds books and folders by name in it and its folders, typed on the
+    /// screen keyboard; a book found opens from its own folder.
+    #[test]
+    fn the_shelf_finds_books_by_name() {
+        if Fonts::for_test().is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("kpw6-shelf-search-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let shelf = dir.join("comics");
+        let z = crate::book::tests::zip(&[("1.png", &[7u8; 40][..], false), ("2.png", &[8u8; 40][..], false)]);
+        for p in ["One Piece/Vol 01.cbz", "One Piece/Vol 02.cbz", "杂志/ＯＮＥ ＰＩＥＣＥ 特别篇.cbz", "Naruto.cbz"]
+        {
+            let f = shelf.join(p);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, &z).unwrap();
+        }
+        let mut a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
+        a.no_covers = true;
+        a.open_shelf(&shelf, "本地漫画").unwrap();
+        a.render();
+        assert!(a.hits.iter().any(|(_, x)| *x == Act::ShelfSearch), "the shelf offers 搜索");
+        a.act(Act::ShelfSearch).unwrap();
+        a.render();
+        a.act(Act::ToggleCn).unwrap();
+        for c in "piece".chars() {
+            a.act(Act::Key(c)).unwrap();
+        }
+        a.act(Act::DoSearch).unwrap();
+        let Some(View::List(l)) = a.stack.last() else { panic!("no finds") };
+        assert_eq!(l.title, "找到 · piece");
+        let rows: Vec<(String, String)> = l.items.iter().map(|c| (c.title.clone(), c.author.clone())).collect();
+        assert_eq!(
+            rows,
+            [
+                ("One Piece".to_string(), "文件夹 · 2 本".to_string()),
+                ("ＯＮＥ ＰＩＥＣＥ 特别篇".to_string(), "CBZ · 2 页 · 杂志".to_string())
+            ]
+        );
+        a.render();
+        // The word is kept for next time; a word found nowhere says so.
+        assert_eq!(a.shelf_search_history(), ["piece"]);
+        // A book found: its own folder opens under the finds (no screen here to read it on).
+        let e = a.act(Act::Open(1)).err().unwrap();
+        assert!(e.contains("没有屏幕"), "{e}");
+        let Some(View::List(l)) = a.stack.last() else { panic!("no folder") };
+        assert!(matches!(&l.src, Source::Shelf(d) if *d == shelf.join("杂志")), "{:?}", l.src);
+        a.act(Act::Back).unwrap();
+        a.act(Act::Back).unwrap();
+        let Some(View::Search(v)) = a.stack.last() else { panic!("no search") };
+        assert!(v.local.is_some());
+        a.act(Act::SearchWord("bleach".into())).unwrap();
+        let Some(View::List(l)) = a.stack.last() else { panic!("no finds") };
+        assert!(l.items.is_empty());
+        a.render();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

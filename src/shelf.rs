@@ -410,6 +410,62 @@ fn scan_counting(dir: &Path, pages: &mut dyn FnMut(&Path) -> usize) -> Result<Ve
     Ok(items)
 }
 
+/// A name as searched: full-width letters, digits and signs as their half-width forms, the
+/// ideographic space as a space, any case as lower case.
+fn fold(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
+            '\u{3000}' => ' ',
+            c => c,
+        })
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// Books and folders found by name under the shelf folder `dir`, a search: every word of
+/// `query` in the name (in any case, full-width or half-width), folders first, then as the
+/// folders list them (by name, a folder's finds where it stands). Subfolders are looked in, to FIND_DEPTH; FIND_MAX are listed at most. A
+/// file book's page count is from `kept`.
+pub fn find(dir: &Path, query: &str, kept: &mut Kept) -> Vec<Item> {
+    let words: Vec<String> = fold(query).split_whitespace().map(String::from).collect();
+    let mut out = Vec::new();
+    if !words.is_empty() {
+        find_in(dir, &words, kept, 0, &mut out);
+    }
+    out.sort_by_key(|i| !matches!(i.kind, Kind::Folder(_)));
+    out
+}
+
+const FIND_DEPTH: usize = 6;
+const FIND_MAX: usize = 300;
+
+fn find_in(dir: &Path, words: &[String], kept: &mut Kept, depth: usize, out: &mut Vec<Item>) {
+    let Ok(entries) = list(dir) else { return };
+    for e in entries {
+        if out.len() >= FIND_MAX {
+            return;
+        }
+        let name = fold(&e.name);
+        let hit = words.iter().all(|w| name.contains(w.as_str()));
+        if e.file {
+            if hit {
+                out.push(Item { kind: Kind::Book(kept.pages(&e.path)), path: e.path, name: e.name });
+            }
+            continue;
+        }
+        let kind = if hit { dir_kind(&e.path, 0) } else { None };
+        let book = matches!(kind, Some(Kind::Book(_)));
+        if let Some(kind) = kind {
+            out.push(Item { path: e.path.clone(), name: e.name.clone(), kind });
+        }
+        // A folder of pictures is a book: nothing in it to find.
+        if !book && depth + 1 < FIND_DEPTH {
+            find_in(&e.path, words, kept, depth + 1, out);
+        }
+    }
+}
+
 /// The books among `items` in reading order (by name, as `scan` lists them), whatever order the
 /// shelf shows: reading on goes to the next volume, never to the one read before, and passes over
 /// one that does not open (no pages: a broken or half-copied archive).
@@ -855,6 +911,43 @@ mod tests {
     /// time), one changed in size or time is counted again, one that does not open is not
     /// kept, and the file keeps the books listed last, up to COUNTS_KEPT. Lines of #393 (no id,
     /// no place) still read.
+    #[test]
+    fn books_are_found_by_name_in_subfolders_in_any_case_and_width() {
+        let d = std::env::temp_dir().join(format!("kpw6-shelf-find-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let shelf = d.join("comics");
+        let one = book::tests::zip(&[("1.png", b"a", false)]);
+        for p in [
+            "One Piece/Vol 01.cbz",
+            "One Piece/Vol 02.cbz",
+            "杂志/ＯＮＥ　ＰＩＥＣＥ 特别篇.cbz",
+            "one piece 外传.cbz",
+            "Naruto 01.cbz",
+        ] {
+            let f = shelf.join(p);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, &one).unwrap();
+        }
+        // A folder of pictures named so: a book.
+        let pics = shelf.join("画集/One Piece 画集");
+        std::fs::create_dir_all(&pics).unwrap();
+        std::fs::write(pics.join("1.png"), b"x").unwrap();
+        let mut kept = Kept::load(&d.join("kept.tsv"));
+        let names =
+            |q: &str, kept: &mut Kept| -> Vec<String> { find(&shelf, q, kept).into_iter().map(|i| i.name).collect() };
+        assert_eq!(
+            names("one PIECE", &mut kept),
+            ["One Piece", "one piece 外传", "ＯＮＥ　ＰＩＥＣＥ 特别篇", "One Piece 画集"]
+        );
+        assert_eq!(names("ｖｏｌ 02", &mut kept), ["Vol 02"]);
+        assert_eq!(names("piece 外传", &mut kept), ["one piece 外传"]);
+        assert!(names("  ", &mut kept).is_empty());
+        assert!(names("bleach", &mut kept).is_empty());
+        let found = find(&shelf, "naruto", &mut kept);
+        assert_eq!(found[0].kind, Kind::Book(1));
+        assert_eq!(found[0].path, shelf.join("Naruto 01.cbz"));
+    }
+
     #[test]
     fn page_counts_are_kept_while_the_book_is_unchanged() {
         let d = std::env::temp_dir().join(format!("kpw6-shelf-counts-{}", std::process::id()));
