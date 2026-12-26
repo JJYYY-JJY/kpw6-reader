@@ -1865,7 +1865,7 @@ fn flip_loop(d: &mut Display, t: &mut TouchDevice, o: &Opts, bm: &Bookmark, ctx:
                     let page_name = names.get(cur.0).cloned().unwrap_or_default();
                     let mut mark = || {
                         let m = marks.as_ref()?;
-                        m.toggle(&page_name).map_err(|e| elog!("bookmark not saved: {e}")).ok()
+                        m.toggle(&page_name, &names).map_err(|e| elog!("bookmark not saved: {e}")).ok()
                     };
                     match menu::run(d, t, f, &info, &mut last_input, idle, &mut mark)? {
                         menu::Out::Quit => return Ok(Outcome::Quit),
