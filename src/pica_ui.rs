@@ -347,42 +347,132 @@ fn updated_label(when: Option<(i32, u32, u32)>, now: Option<(i32, u32, u32)>) ->
 }
 
 /// A list row's second line: author · how far it was read (or how many chapters) · new chapters
-/// since it was last read · pages · 完结 · likes. `read`: the chapter it was left at; `seen`:
-/// how many chapters it had then; `done`: that chapter was read to its last page. The last
-/// chapter there read to its end: 读完 when the comic is complete, else 已追到最新 (until a new
-/// chapter comes, which 追更 lists). `here`: chapters on the Kindle whole (they read offline;
-/// `pica_cli::complete_eps`): 已下载 N/M 话, or 已下载 when all are.
+/// since it was last read · chapters on the Kindle · pages · 完结 · likes, in full. `read`: the
+/// chapter it was left at; `seen`: how many chapters it had then; `done`: that chapter was read
+/// to its last page. The last chapter there read to its end: 读完 when the comic is complete,
+/// else 已追到最新 (until a new chapter comes, which 追更 lists). `here`: chapters on the Kindle
+/// whole (they read offline; `pica_cli::complete_eps`): 已下载 N/M 话, or 已下载 when all are.
+#[cfg(test)]
 fn row_meta(c: &Comic, read: Option<u64>, seen: Option<u64>, done: bool, here: usize) -> String {
-    let mut meta = Vec::new();
-    if !c.author.is_empty() {
-        meta.push(c.author.clone());
+    let parts = row_parts(c, read, seen, done, here);
+    join_parts(&parts, &vec![0; parts.len()])
+}
+
+/// The parts of `row_meta`, in its order, each with its forms: in full first, then shorter;
+/// "" leaves it out (`fit_parts`).
+fn row_parts(c: &Comic, read: Option<u64>, seen: Option<u64>, done: bool, here: usize) -> Vec<Vec<String>> {
+    let author = if c.author.is_empty() {
+        vec![String::new()]
+    } else {
+        let mut forms = vec![c.author.clone()];
+        for n in [8, 4] {
+            if c.author.chars().count() > n + 1 {
+                forms.push(c.author.chars().take(n).collect::<String>() + "…");
+            }
+        }
+        forms.push(String::new());
+        forms
+    };
+    let reading = match read {
+        Some(o) if c.eps > 0 && o >= c.eps && done => {
+            if c.finished {
+                vec!["读完".into()]
+            } else {
+                vec!["已追到最新".into(), "追到最新".into()]
+            }
+        }
+        Some(o) if c.eps > 0 => vec![format!("读到第 {o}/{} 话", c.eps), format!("读到 {o}/{}", c.eps)],
+        Some(o) => vec![format!("读到第 {o} 话"), format!("读到 {o}")],
+        None if c.eps > 0 => vec![format!("{} 话", c.eps)],
+        None => vec![String::new()],
+    };
+    let new = match seen.filter(|&s| s > 0 && c.eps > s) {
+        Some(was) => vec![format!("更新 {} 话", c.eps - was), format!("新 {} 话", c.eps - was)],
+        None => vec![String::new()],
+    };
+    let got = match here as u64 {
+        0 => vec![String::new()],
+        n if c.eps > 0 && n >= c.eps => vec!["已下载".into()],
+        n if c.eps > 0 => vec![format!("已下载 {n}/{} 话", c.eps), format!("已下 {n}/{}", c.eps)],
+        n => vec![format!("已下载 {n} 话"), format!("已下 {n} 话")],
+    };
+    let or_gone = |on: bool, s: String| if on { vec![s, String::new()] } else { vec![String::new()] };
+    vec![
+        author,
+        reading,
+        new,
+        got,
+        or_gone(c.pages > 0, format!("{} 页", c.pages)),
+        or_gone(c.finished, "完结".into()),
+        or_gone(c.likes > 0, format!("♥{}", c.likes)),
+    ]
+}
+
+/// Room for a row's second line at the Kindle's width (beside the cover).
+#[cfg(test)]
+const ROW_TEXT_W: usize = 1272 - PAD - (PAD + COVER.0 + 30);
+
+/// How `row_parts` give way, a step at a time, until the line fits: likes, pages, the author
+/// shortened twice, 完结, then the short forms of how far, what is new and 已下载, the author
+/// last.
+const ROW_STEPS: &[usize] = &[6, 4, 0, 0, 5, 1, 2, 3, 0];
+
+/// The parts of a shelf row's second line (`shelf_rows`, joined with " · "), each with its
+/// shorter forms, and the order they give way in: a find's folder to its last part, the
+/// bookmarks without 个, 正文看不了 as 无正文, then the kind of book and its pages left out. How
+/// far it was read, the bookmarks and the folder a find is in stay.
+fn shelf_parts(meta: &str) -> (Vec<Vec<String>>, Vec<usize>) {
+    let mut rank = Vec::new();
+    let parts = meta
+        .split(" · ")
+        .enumerate()
+        .map(|(i, t)| {
+            let t = t.to_string();
+            let (r, forms) = if let Some(n) = t.strip_prefix("书签 ").and_then(|r| r.strip_suffix(" 个")) {
+                (1, vec![t.clone(), format!("书签 {n}")])
+            } else if t == "正文看不了" {
+                (2, vec![t, "无正文".into()])
+            } else if matches!(t.as_str(), "CBZ" | "EPUB" | "CB7" | "CBT" | "图片") {
+                (3, vec![t, String::new()])
+            } else if t.ends_with(" 页") || t.ends_with(" 页插图") {
+                (4, vec![t, String::new()])
+            } else if let Some((_, last)) = t.rsplit_once('/') {
+                (0, vec![t.clone(), format!("…/{last}")])
+            } else {
+                (5, vec![t])
+            };
+            rank.push((r, i));
+            forms
+        })
+        .collect();
+    rank.sort();
+    (parts, rank.into_iter().filter(|r| r.0 < 5).map(|r| r.1).collect())
+}
+
+/// The parts at forms `at` (past the last form: the last), joined with " · ".
+fn join_parts(parts: &[Vec<String>], at: &[usize]) -> String {
+    parts
+        .iter()
+        .zip(at)
+        .map(|(p, &i)| p[i.min(p.len() - 1)].as_str())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+/// `parts` joined, shortened by `steps` one at a time until the line is `max_w` wide at
+/// `size`: each step the next form of that part; then cut with "…" if it still does not fit.
+fn fit_parts(f: &Fonts, size: f32, parts: &[Vec<String>], steps: &[usize], max_w: usize) -> String {
+    let mut at = vec![0; parts.len()];
+    for &k in steps {
+        if f.width(size, &join_parts(parts, &at)) <= max_w {
+            break;
+        }
+        if let Some(a) = at.get_mut(k) {
+            *a += 1;
+        }
     }
-    match read {
-        Some(o) if c.eps > 0 && o >= c.eps && done => meta.push(if c.finished { "读完" } else { "已追到最新" }.into()),
-        Some(o) if c.eps > 0 => meta.push(format!("读到第 {o}/{} 话", c.eps)),
-        Some(o) => meta.push(format!("读到第 {o} 话")),
-        None if c.eps > 0 => meta.push(format!("{} 话", c.eps)),
-        None => {}
-    }
-    if let Some(was) = seen.filter(|&s| s > 0 && c.eps > s) {
-        meta.push(format!("更新 {} 话", c.eps - was));
-    }
-    match here as u64 {
-        0 => {}
-        n if c.eps > 0 && n >= c.eps => meta.push("已下载".into()),
-        n if c.eps > 0 => meta.push(format!("已下载 {n}/{} 话", c.eps)),
-        n => meta.push(format!("已下载 {n} 话")),
-    }
-    if c.pages > 0 {
-        meta.push(format!("{} 页", c.pages));
-    }
-    if c.finished {
-        meta.push("完结".into());
-    }
-    if c.likes > 0 {
-        meta.push(format!("♥{}", c.likes));
-    }
-    meta.join(" · ")
+    f.fit(size, &join_parts(parts, &at), max_w)
 }
 
 /// The header's "name  Lv.N", from the server's profile.
@@ -2123,7 +2213,13 @@ impl App {
             } else {
                 self.chapters_here(&c.id)
             };
-            let meta = row_meta(c, last, seen.get(&c.id).copied(), done, here);
+            let shelf = matches!(l.src, Source::Shelf(_) | Source::Found(..));
+            let (parts, steps) = if shelf {
+                shelf_parts(&c.author)
+            } else {
+                (row_parts(c, last, seen.get(&c.id).copied(), done, here), ROW_STEPS.to_vec())
+            };
+            let meta = fit_parts(&self.fonts, T_META, &parts, &steps, tw);
             if let Some(&was) = seen.get(&c.id).filter(|&&s| s > 0 && c.eps > s) {
                 if std::env::var_os("KPW6_TAP_FIFO").is_some() {
                     outln!("new chapters {} +{}", c.id, c.eps - was);
@@ -5440,6 +5536,53 @@ mod tests {
         let mut a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
         assert_eq!((a.chapters_here(id), a.here_scans), (3, 0));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A row's second line fits the row at the Kindle's width with the longest marks there are
+    /// (and narrower, as the Kindle's own fonts are wider than these): the author's name, likes,
+    /// pages and 完结 give way first, then the marks take short forms; how far it was read,
+    /// what is new and 已下载 stay. On the shelf, how far, the bookmarks and a find's folder stay.
+    #[test]
+    fn a_long_second_line_keeps_what_matters() {
+        let Some(f) = Fonts::for_test() else { return };
+        let c = pica::Comic {
+            author: "某某某某某某某某某某（汉化组名字也很长）".into(),
+            eps: 456,
+            pages: 3456,
+            likes: 12345,
+            finished: true,
+            ..comic(1)
+        };
+        let parts = row_parts(&c, Some(123), Some(444), false, 123);
+        let full = row_meta(&c, Some(123), Some(444), false, 123);
+        assert!(f.width(T_META, &full) > ROW_TEXT_W, "the longest line fits anyway: {full}");
+        for w in [ROW_TEXT_W, 800, 650, 520] {
+            let m = fit_parts(&f, T_META, &parts, ROW_STEPS, w);
+            assert!(f.width(T_META, &m) <= w, "{w}: {m}");
+            assert!(!m.ends_with('…'), "{w}: cut short: {m}");
+            for want in ["123/456", "12 话", "已下"] {
+                assert!(m.contains(want), "{w}: no {want}: {m}");
+            }
+        }
+        // What fits stays as it is.
+        let short = pica::Comic { author: "作者".into(), eps: 12, pages: 240, likes: 7, ..comic(1) };
+        let parts = row_parts(&short, Some(9), Some(9), false, 5);
+        assert_eq!(
+            fit_parts(&f, T_META, &parts, ROW_STEPS, ROW_TEXT_W),
+            "作者 · 读到第 9/12 话 · 更新 3 话 · 已下载 5/12 话 · 240 页 · ♥7"
+        );
+        // The shelf: an EPUB with pictures in a find, read halfway, with bookmarks.
+        let meta = "EPUB · 1234 页插图 · 正文看不了 · 读到 1234 · 书签 12 个 · 某系列名字很长很长/第二部/番外篇";
+        for w in [ROW_TEXT_W, 800, 650, 520] {
+            let (parts, steps) = shelf_parts(meta);
+            let m = fit_parts(&f, T_META, &parts, &steps, w);
+            assert!(f.width(T_META, &m) <= w, "{w}: {m}");
+            for want in ["读到 1234", "书签 12", "番外篇"] {
+                assert!(m.contains(want), "{w}: no {want}: {m}");
+            }
+        }
+        let (parts, steps) = shelf_parts("CBZ · 24 页 · 读完");
+        assert_eq!(fit_parts(&f, T_META, &parts, &steps, ROW_TEXT_W), "CBZ · 24 页 · 读完");
     }
 
     /// A full Kindle: settings.txt cannot be saved. A tap still applies the choice; the first
