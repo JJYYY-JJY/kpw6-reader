@@ -173,6 +173,9 @@ struct Opts {
     /// Reading-position file (flip: default DEFAULT_STATE; sim: only when given).
     state: Option<String>,
     from_start: bool,
+    /// The place it opens at is not saved until a page is turned: a finished book opened again
+    /// at its start keeps its place (and the shelf its 读完) if it is closed straight away.
+    hold_place: bool,
     /// render: output directory.
     out: Option<String>,
 }
@@ -210,6 +213,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         refresh_ms: 250,
         state: None,
         from_start: false,
+        hold_place: false,
         out: None,
     };
     let mut it = args.iter();
@@ -1607,6 +1611,14 @@ impl Bookmark {
         Some(marks::Marks::new(&marks::beside(p.path()), &o.files).with_id(&book::identity(&o.pages)))
     }
 
+    /// The place the book opened at, saved unless it is to wait for a page turn
+    /// (`Opts::hold_place`).
+    fn save_opened(&self, o: &Opts, p: Pos) {
+        if !o.hold_place {
+            self.save(o, p);
+        }
+    }
+
     fn save(&self, o: &Opts, p: Pos) {
         if let (Some(b), Some(page)) = (&self.0, o.pages.get(p.0)) {
             if let Err(e) = b.save(p.0, p.1, &page.name()) {
@@ -1740,7 +1752,7 @@ fn flip_loop(d: &mut Display, t: &mut TouchDevice, o: &Opts, bm: &Bookmark, ctx:
         }
         Err(e) => return Err(e),
     };
-    bm.save(o, cur);
+    bm.save_opened(o, cur);
     let marks = bm.marks(o);
     // A book moved or renamed: its bookmarks follow it now, for the shelf to count where it is.
     if let Some(Err(e)) = marks.as_ref().map(marks::Marks::adopt) {
@@ -1875,7 +1887,11 @@ fn flip_loop(d: &mut Display, t: &mut TouchDevice, o: &Opts, bm: &Bookmark, ctx:
                         menu::Out::Quit => return Ok(Outcome::Quit),
                         menu::Out::Chapter(next) => return Ok(Outcome::Chapter(next)),
                         menu::Out::Goto(i) => return Ok(Outcome::Goto(i)),
-                        menu::Out::Direction => return Ok(Outcome::Direction),
+                        menu::Out::Direction => {
+                            // Opened again on the same page, after the switch: kept from here.
+                            bm.save(o, cur);
+                            return Ok(Outcome::Direction);
+                        }
                         menu::Out::Close => match r.show(d, cur, heading, false) {
                             Ok(_) => failed = None,
                             // Still the page that could not be shown (the book opened on it).
@@ -2152,6 +2168,34 @@ mod tests {
 
     /// A downloaded page that does not decode is dropped from the cache (downloaded again next
     /// time, not failing for good).
+    #[test]
+    fn a_held_place_is_not_saved_on_opening() {
+        let d = std::env::temp_dir().join(format!("kpw6-hold-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let book = d.join("a.cbz");
+        std::fs::write(&book, book::tests::zip(&[("1.png", b"a", false), ("2.png", b"b", false)])).unwrap();
+        let state = d.join("progress").to_string_lossy().into_owned();
+        let mut o = parse(&[]).unwrap();
+        o.files = vec![book.to_string_lossy().into_owned()];
+        o.pages = book::open(&o.files).unwrap();
+        o.state = Some(state.clone());
+        let bm = Bookmark::new(&o, None);
+        bm.save(&o, (1, 0));
+        // Opened again at its start, held: its place stays where it was.
+        o.from_start = true;
+        o.hold_place = true;
+        let bm = Bookmark::new(&o, None);
+        assert_eq!(bm.start(&o), (0, 0));
+        bm.save_opened(&o, (0, 0));
+        let saved = progress::Progress::new(Path::new(&state), &o.files).load().map(|s| s.0);
+        assert_eq!(saved, Some(1));
+        // Not held: saved as it opens.
+        o.hold_place = false;
+        bm.save_opened(&o, (0, 0));
+        assert_eq!(progress::Progress::new(Path::new(&state), &o.files).load().map(|s| s.0), Some(0));
+    }
+
     #[test]
     fn a_cached_page_that_does_not_decode_is_dropped() {
         struct Never;

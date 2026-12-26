@@ -3191,6 +3191,12 @@ impl App {
         Ok(Flow::Redraw(true))
     }
 
+    /// Whether book `it` opens at its start rather than where it was left: it was read to the
+    /// end (`progress::finished`, the rule of the shelf's 读完), so it is being read again.
+    fn read_again(&self, it: &shelf::Item) -> bool {
+        it.progress(Path::new(&self.state)).is_some_and(|(p, n)| crate::progress::finished(p - 1, n))
+    }
+
     /// Read local book `i` of the shelf listing on top; at its end go on to the next book there.
     fn read_local(&mut self, i: usize) -> Result<Flow, String> {
         let (books, dir) = match self.stack.last() {
@@ -3203,7 +3209,8 @@ impl App {
         let (Some(mut d), Some(mut t)) = (self.d.take(), self.t.take()) else {
             return Err("没有屏幕（shot 模式不能阅读）".into());
         };
-        let r = self.local_loop(&mut d, &mut t, &only, k);
+        let again = self.read_again(&only[k]);
+        let r = self.local_loop(&mut d, &mut t, &only, k, again);
         self.d = Some(d);
         self.t = Some(t);
         self.shown = None;
@@ -3221,8 +3228,11 @@ impl App {
         t: &mut TouchDevice,
         books: &[shelf::Item],
         mut i: usize,
+        again: bool,
     ) -> Result<Flow, String> {
-        let mut from_start = false;
+        // A finished book is read again from its start; its place (and 读完) kept until a page
+        // is turned, as for the next book that reading on opens.
+        let mut from_start = again;
         let mut gen = crate::warm_reset();
         loop {
             let b = &books[i];
@@ -3230,6 +3240,7 @@ impl App {
             o.files = vec![b.arg()];
             o.pages = book::open(&o.files)?;
             o.from_start = from_start;
+            o.hold_place = from_start;
             // Its folder's direction when one was picked, else what the book says it is.
             let key = local_dir_key(&b.path);
             if let Some(ltr) =
@@ -7251,6 +7262,27 @@ mod tests {
         assert_eq!(goes(&a), Some(("v10".into(), true)));
         save("v10", 1);
         assert_eq!(goes(&a), Some(("v10.cbz".into(), false)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A finished book opens at its start (held: its place kept until a page is turned); one
+    /// half read, or never read, where it was left.
+    #[test]
+    fn a_finished_book_is_read_again_from_its_start() {
+        let dir = std::env::temp_dir().join(format!("kpw6-read-again-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let book = dir.join("a.cbz");
+        std::fs::write(&book, crate::book::tests::zip(&[("1.png", &b"x"[..], false), ("2.png", &b"y"[..], false)]))
+            .unwrap();
+        let a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
+        let it = shelf::Item { path: book.clone(), name: "a".into(), kind: shelf::Kind::Book(2) };
+        assert!(!a.read_again(&it), "never read");
+        let p = crate::progress::Progress::new(Path::new(&a.state), &[book.to_string_lossy().into_owned()]);
+        p.save(0, 0, "a.cbz:1.png").unwrap();
+        assert!(!a.read_again(&it), "half read");
+        p.save(1, 0, "a.cbz:2.png").unwrap();
+        assert!(a.read_again(&it), "finished");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
