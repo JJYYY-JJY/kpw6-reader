@@ -126,13 +126,37 @@ impl Marks {
         if marked {
             ours.push(name);
         }
-        // This book's marks first (the ones kept when there are too many).
+        self.write(&ours, others)?;
+        Ok(marked)
+    }
+
+    /// The marks found under the book's old path (it was moved or renamed), kept under its path
+    /// now, where the shelf counts them; nothing written when there are none such.
+    pub fn adopt(&self) -> Result<(), String> {
+        let lines = self.lines();
+        let mine = self.mine(&lines);
+        let moved = lines.iter().zip(&mine).any(|(l, m)| *m && parse(l).is_some_and(|(k, _, _)| k != self.key));
+        if !moved {
+            return Ok(());
+        }
+        let (mut ours, mut others) = (Vec::new(), Vec::new());
+        for (l, m) in lines.into_iter().zip(mine) {
+            match (m, parse(&l)) {
+                (true, Some((_, _, n))) => ours.push(n.to_owned()),
+                _ => others.push(l),
+            }
+        }
+        self.write(&ours, others)
+    }
+
+    /// This book's marks `ours` (page names), first (the ones kept when there are too many),
+    /// then the other books' lines.
+    fn write(&self, ours: &[String], others: Vec<String>) -> Result<(), String> {
         let mut out: Vec<String> = ours.iter().map(|n| format!("{}\t{}\t{n}", self.key, self.id)).collect();
         out.extend(others);
         out.truncate(MAX_MARKS);
         let text: String = out.iter().map(|l| format!("{l}\n")).collect();
-        crate::atomic::write(&self.path, text.as_bytes()).map_err(|e| format!("{}: {e}", self.path.display()))?;
-        Ok(marked)
+        crate::atomic::write(&self.path, text.as_bytes()).map_err(|e| format!("{}: {e}", self.path.display()))
     }
 }
 
@@ -208,6 +232,13 @@ mod tests {
         // Another book that is not made the same way does not take them.
         let other = Marks::new(&file, &[d.join("c.cbz").to_string_lossy().into_owned()]).with_id("id2");
         assert_eq!(other.files(&names), Vec::<usize>::new());
+        // Opened where it is now: its marks are kept under the new path (the shelf counts them
+        // there) without being changed.
+        m.adopt().unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(!text.contains("old.cbz") && text.contains("new.cbz"), "{text}");
+        assert_eq!(m.files(&names), [1]);
+        assert_eq!(counts_in(&file, &d.canonicalize().unwrap()).get("new.cbz"), Some(&1));
         // Marking again keeps them under the new path.
         assert!(m.toggle("1.jpg", &names).unwrap());
         let text = std::fs::read_to_string(&file).unwrap();
