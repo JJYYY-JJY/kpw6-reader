@@ -9,10 +9,14 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Books remembered (oldest dropped first), of each kind: chapters read online ("pica:…" keys,
-/// one per chapter) and books on the Kindle. Counted apart, so reading a long series online does
-/// not push the local books' places out.
+/// Books on the Kindle remembered (the one read longest ago dropped first). Chapters read online
+/// ("pica:…" keys, one per chapter) are counted apart, so reading a long series online does not
+/// push the local books' places out.
 const MAX_BOOKS: usize = 200;
+/// Chapters read online remembered, all comics together. Over it, the comic with the most kept
+/// gives up its oldest chapter, so a long series does not push the other comics' chapters out.
+/// (The file is written on each page turn: 2000 chapters make it about 100 KB.)
+const MAX_CHAPTERS: usize = 2000;
 
 pub(crate) fn online(key: &str) -> bool {
     key.starts_with("pica:")
@@ -21,7 +25,10 @@ pub(crate) fn online(key: &str) -> bool {
 pub struct Progress {
     path: PathBuf,
     key: String,
+    /// Books on the Kindle kept.
     keep: usize,
+    /// Chapters read online kept.
+    keep_online: usize,
     /// What the book is made of (`book::identity`): its place is found by it when the book was
     /// moved or renamed. Empty: by its path only.
     id: String,
@@ -32,7 +39,13 @@ pub type Saved = (usize, usize, String);
 
 impl Progress {
     pub fn new(path: &Path, args: &[String]) -> Self {
-        Progress { path: path.to_path_buf(), key: key(args), keep: MAX_BOOKS, id: String::new() }
+        Progress {
+            path: path.to_path_buf(),
+            key: key(args),
+            keep: MAX_BOOKS,
+            keep_online: MAX_CHAPTERS,
+            id: String::new(),
+        }
     }
 
     /// Know the book by what it is made of too (`book::identity`), so a place saved under another
@@ -46,9 +59,9 @@ impl Progress {
         &self.path
     }
 
-    /// Remember `n` of each kind in this file instead of `MAX_BOOKS`.
+    /// Remember `n` of each kind in this file instead of `MAX_BOOKS` and `MAX_CHAPTERS`.
     pub fn keeping(self, n: usize) -> Self {
-        Progress { keep: n.max(1), ..self }
+        Progress { keep: n.max(1), keep_online: n.max(1), ..self }
     }
 
     fn lines(&self) -> Vec<String> {
@@ -85,18 +98,64 @@ impl Progress {
             let k = l.split('\t').next();
             k != Some(&self.key) && k != was.as_deref() && matches!(l.split('\t').count(), 4 | 5)
         });
-        let mut kept = [0usize; 2];
-        let body: Vec<String> = std::iter::once(mine)
+        let mut local = 0;
+        let mut body: Vec<String> = std::iter::once(mine)
             .chain(others)
             .filter(|l| {
-                let n = &mut kept[online(l.split('\t').next().unwrap_or_default()) as usize];
-                *n += 1;
-                *n <= self.keep
+                online(l.split('\t').next().unwrap_or_default()) || {
+                    local += 1;
+                    local <= self.keep
+                }
             })
             .collect();
+        drop_chapters(&mut body, self.keep_online);
         crate::atomic::write(&self.path, (body.join("\n") + "\n").as_bytes())
             .map_err(|e| format!("{}: {e}", self.path.display()))
     }
+}
+
+/// The comic a line is of, for a chapter read online: "pica:ID:order" is a chapter of comic ID,
+/// "pica:ID" (one line per comic) is its own. None for a book on the Kindle.
+fn comic_of(l: &str) -> Option<&str> {
+    let k = l.split('\t').next().filter(|k| online(k))?;
+    Some(match k.matches(':').count() {
+        2.. => &k[..k.rfind(':').unwrap_or(k.len())],
+        _ => k,
+    })
+}
+
+/// Down to `keep` chapters read online in `lines` (most recent first; the first is the one just
+/// saved and stays): each over it is the oldest of the comic with the most kept, the one read
+/// longest ago among the longest.
+fn drop_chapters(lines: &mut Vec<String>, keep: usize) {
+    let gone = {
+        let of: Vec<Option<&str>> = lines.iter().map(|l| comic_of(l)).collect();
+        let mut count: HashMap<&str, usize> = HashMap::new();
+        for c in of.iter().flatten() {
+            *count.entry(c).or_default() += 1;
+        }
+        let total: usize = count.values().sum();
+        if total <= keep {
+            return;
+        }
+        let mut gone = vec![false; lines.len()];
+        for _ in keep..total {
+            let most = count.values().copied().max().unwrap_or(0);
+            let Some(i) = (1..lines.len()).rev().find(|&i| !gone[i] && of[i].is_some_and(|c| count[c] == most)) else {
+                break;
+            };
+            gone[i] = true;
+            if let Some(n) = of[i].and_then(|c| count.get_mut(c)) {
+                *n -= 1;
+            }
+        }
+        gone
+    };
+    let mut k = 0;
+    lines.retain(|_| {
+        k += 1;
+        !gone[k - 1]
+    });
 }
 
 /// A book's key: its arguments made absolute.
@@ -356,21 +415,53 @@ mod tests {
         let local = Progress::new(&path, &["/books/a.cbz".into()]);
         local.save(4, 0, "p5").unwrap();
         let chapter = |i: usize| Progress::new(&path, &[format!("pica:{:024x}:{i}", 7)]);
-        for i in 1..=MAX_BOOKS + 30 {
-            chapter(i).save(9, 0, "0010.jpg").unwrap();
-        }
+        // As if chapters 1 to MAX_CHAPTERS + 29 had been read (newest first), then one more.
+        let older: String =
+            (1..MAX_CHAPTERS + 30).rev().map(|i| format!("pica:{:024x}:{i}\t9\t0\t0010.jpg\n", 7)).collect();
+        fs::write(&path, fs::read_to_string(&path).unwrap() + &older).unwrap();
+        chapter(MAX_CHAPTERS + 30).save(9, 0, "0010.jpg").unwrap();
         assert_eq!(local.load(), Some((4, 0, "p5".into())));
         assert_eq!(chapter(30).load(), None);
         assert_eq!(chapter(31).load(), Some((9, 0, "0010.jpg".into())));
-        assert_eq!(keys(&path).len(), MAX_BOOKS + 1);
-        assert!(keys(&path)[0].ends_with(&format!(":{}", MAX_BOOKS + 30)));
+        assert_eq!(keys(&path).len(), MAX_CHAPTERS + 1);
+        assert!(keys(&path)[0].ends_with(&format!(":{}", MAX_CHAPTERS + 30)));
         // Local books still fall off after MAX_BOOKS of their own.
         for i in 0..MAX_BOOKS {
             Progress::new(&path, &[format!("/books/v{i}.cbz")]).save(0, 0, "p").unwrap();
         }
         assert_eq!(local.load(), None);
         assert_eq!(chapter(31).load(), Some((9, 0, "0010.jpg".into())));
-        assert_eq!(keys(&path).len(), 2 * MAX_BOOKS);
+        assert_eq!(keys(&path).len(), MAX_BOOKS + MAX_CHAPTERS);
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A long series read online gives up its own oldest chapters first: the few chapters read
+    /// of other comics keep their places.
+    #[test]
+    fn a_long_series_does_not_push_other_comics_out() {
+        let d = std::env::temp_dir().join(format!("kpw6-progress-fair-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let path = d.join("progress.txt");
+        let chapter = |c: &str, i: usize| Progress::new(&path, &[format!("pica:{c}:{i}")]).keeping(20);
+        for i in 1..=3 {
+            chapter("b", i).save(i, 0, "p").unwrap();
+        }
+        for i in 1..=30 {
+            chapter("a", i).save(i, 0, "p").unwrap();
+        }
+        assert_eq!(keys(&path).len(), 20);
+        assert!((1..=3).all(|i| chapter("b", i).load().is_some()));
+        assert_eq!(chapter("a", 13).load(), None);
+        assert!((14..=30).all(|i| chapter("a", i).load().is_some()));
+        // Then the other gives way, while it is the longer.
+        for i in 4..=10 {
+            chapter("b", i).save(i, 0, "p").unwrap();
+        }
+        assert_eq!(keys(&path).len(), 20);
+        assert!((1..=10).all(|i| chapter("b", i).load().is_some()));
+        assert_eq!(chapter("a", 20).load(), None);
+        assert!((21..=30).all(|i| chapter("a", i).load().is_some()));
         fs::remove_dir_all(&d).unwrap();
     }
 
