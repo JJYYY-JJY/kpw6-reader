@@ -451,6 +451,7 @@ def main(argv=None):
         if "lock" in out("ls /var/tmp/kpw6/ 2>/dev/null || true").split():
             raise Fail("kpw6 正在运行：先在 Kindle 上退出阅读器再跑")
         light0 = out("lipc-get-prop com.lab126.powerd flIntensity").strip()
+        warm0 = out("lipc-get-prop com.lab126.powerd currentAmberLevel 2>/dev/null; true").strip()
         wifi0 = out("lipc-get-prop com.lab126.cmd wirelessEnable").strip()
         upload(a.bin)
         out(f"rm -rf {DEV_DIR} && mkdir -p {DEV_DIR}/shelf && printf TOKEN > {DEV_DIR}/token && rm -f {FIFO} && mkfifo {FIFO}")
@@ -762,6 +763,31 @@ def main(argv=None):
                 at = app.mark()
                 app.tap_menu("Light(-1)")
                 app.wait(r"^light (\d+) -> ", after=at)
+            # Warm light: one step and back, read from powerd each time; left as it was even if
+            # this fails half way (and once more at the end of the check).
+            text = app.log()
+            seen = re.findall(r"^menu warmth (None|Some\(\((\d+), (\d+)\)\))$", text, re.M)
+            if not seen or seen[-1][0] == "None":
+                numbers["暖光"] = f"菜单里没有暖光（powerd 的 currentAmberLevel 是 {warm0 or '读不到'}）"
+            else:
+                v, top = int(seen[-1][1]), int(seen[-1][2])
+                there, back = ("Warm(1)", "Warm(-1)") if v < top else ("Warm(-1)", "Warm(1)")
+                try:
+                    at = app.mark()
+                    app.tap_menu(there)
+                    text, end = app.wait(rf"^warmth {v} -> (\d+)$", after=at)
+                    nv = int(re.search(r"(\d+)$", text[:end]).group(1))
+                    now = out("lipc-get-prop com.lab126.powerd currentAmberLevel").strip()
+                    if nv == v or now != str(nv):
+                        raise Fail(f"warm light {v} -> {nv}, powerd says {now}")
+                    time.sleep(0.3)
+                    at = app.mark()
+                    app.tap_menu(back)
+                    app.wait(rf"^warmth {nv} -> {v}$", after=at)
+                    numbers["暖光"] = f"原来 {v}/{top}，调到 {nv}（powerd 读回 {now}），已改回 {v}"
+                finally:
+                    if out("lipc-get-prop com.lab126.powerd currentAmberLevel").strip() != str(v):
+                        ssh(f"lipc-set-prop -i com.lab126.powerd currentAmberLevel {v}")
             # The chapter list: the second screen, then a chapter from it.
             at = app.mark()
             app.tap_menu("Toc")
@@ -1767,6 +1793,11 @@ def main(argv=None):
             ssh("sh /var/tmp/kpw6/rescue.sh")
         if "light0" in locals() and light0.isdigit():
             ssh(f"lipc-set-prop -i com.lab126.powerd flIntensity {light0}")
+        # The warm light as it was, only if a step left it otherwise (the Kindle's own schedule
+        # is not touched).
+        if "warm0" in locals() and warm0.isdigit():
+            if out("lipc-get-prop com.lab126.powerd currentAmberLevel 2>/dev/null; true").strip() != warm0:
+                ssh(f"lipc-set-prop -i com.lab126.powerd currentAmberLevel {warm0}")
         if "wifi0" in locals() and wifi0 in ("0", "1"):
             ssh(f"lipc-set-prop com.lab126.cmd wirelessEnable {wifi0}")
         server.terminate()

@@ -66,6 +66,8 @@ enum Hit {
     Bar,
     Chapter(bool),
     Light(i32),
+    /// The warm light a step warmer (1) or cooler (-1).
+    Warm(i32),
     Close,
     /// The chapter list.
     Toc,
@@ -84,6 +86,45 @@ pub fn light() -> Option<(i32, i32)> {
     };
     Some((get("flIntensity")?, get("flMaxIntensity")?))
 }
+
+/// The warm light's level and its top (0..=top) through powerd, as KOReader does on these
+/// Kindles (currentAmberLevel); None without one, or off a Kindle. Never set but on a tap.
+pub fn warmth() -> Option<(i32, i32)> {
+    let get = |p: &str| -> Option<String> {
+        let o = std::process::Command::new("lipc-get-prop").args(["com.lab126.powerd", p]).output().ok()?;
+        o.status.success().then(|| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    };
+    warmth_from(get("currentAmberLevel").as_deref(), get("maxAmberLevel").as_deref())
+}
+
+/// The warm light from powerd's answers: the level, and the top it reports (none reported:
+/// 24, powerd's range as KOReader has it); None unless the level is a number in 0..=top and
+/// a top it reports is 1..=100.
+fn warmth_from(level: Option<&str>, top: Option<&str>) -> Option<(i32, i32)> {
+    let top = match top {
+        Some(t) => t.parse::<i32>().ok().filter(|t| (1..=100).contains(t))?,
+        None => 24,
+    };
+    let v = level?.parse::<i32>().ok().filter(|v| (0..=top).contains(v))?;
+    Some((v, top))
+}
+
+fn set_warmth(v: i32) -> bool {
+    std::process::Command::new("lipc-set-prop")
+        .args(["-i", "com.lab126.powerd", "currentAmberLevel", &v.to_string()])
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// The front light and the warm light, each level and top, as the menu shows them.
+#[derive(Clone, Copy, Debug, Default)]
+struct Lights {
+    front: Option<(i32, i32)>,
+    warm: Option<(i32, i32)>,
+}
+
+/// The rows the warm light adds to the bottom panel, above the progress bar.
+const WARM_ROW: usize = 170;
 
 fn set_light(v: i32) -> bool {
     std::process::Command::new("lipc-set-prop")
@@ -148,10 +189,11 @@ fn draw(
     page: &Gray,
     info: &Info,
     shown: usize,
-    light: Option<(i32, i32)>,
+    lights: Lights,
     marks: &[usize],
     status: &str,
 ) -> (Gray, Vec<(Rect, Hit)>) {
+    let Lights { front: light, warm } = lights;
     let mut g = page.clone();
     let (w, h) = (g.w, g.h);
     let mut hits = Vec::new();
@@ -189,9 +231,10 @@ fn draw(
     let tw = w - 260 - pw - PAD - 30;
     let title = f.fit(T_BIG, info.title, tw);
     f.draw(&mut g, 260, (TOP - 64) / 2, T_BIG, BLACK, &title, Rect::new(260, 0, tw, TOP));
-    // Bottom panel: progress bar, then chapter and light buttons.
-    let py = h - PANEL;
-    ui::fill(&mut g, Rect::new(0, py, w, PANEL), WHITE);
+    // Bottom panel: progress bar, then chapter and light buttons; with a warm light, its row
+    // above the bar (the panel that much taller).
+    let py = h - PANEL - if warm.is_some() { WARM_ROW } else { 0 };
+    ui::fill(&mut g, Rect::new(0, py, w, h - py), WHITE);
     ui::fill(&mut g, Rect::new(0, py, w, 4), BLACK);
     let label = format!("第 {} 页，共 {} 页", shown + 1, info.pages);
     f.draw(&mut g, PAD, py + 22, T_SMALL, GRAY, &label, Rect::new(0, py, w, PANEL));
@@ -253,6 +296,32 @@ fn draw(
         centered(f, &mut g, r, if i == 2 { T_SMALL } else { T_BIG }, if on || i == 2 { BLACK } else { LIGHT }, label);
         if let Some(hit) = hit {
             hits.push((r, hit));
+        }
+    }
+    if let Some((v, m)) = warm {
+        let wy = py + 75;
+        let row: [(String, Option<Hit>); 3] = [
+            ("冷".into(), (v > 0).then_some(Hit::Warm(-1))),
+            (format!("暖光 {v}/{m}"), None),
+            ("暖".into(), (v < m).then_some(Hit::Warm(1))),
+        ];
+        for (k, (label, hit)) in row.into_iter().enumerate() {
+            let r = Rect::new(PAD + (k + 1) * (bw + 20), wy, bw, 130);
+            let on = hit.is_some();
+            if k != 1 {
+                ui::frame(&mut g, r, 3, if on { BLACK } else { LIGHT });
+            }
+            centered(
+                f,
+                &mut g,
+                r,
+                if k == 1 { T_SMALL } else { T_BIG },
+                if on || k == 1 { BLACK } else { LIGHT },
+                &label,
+            );
+            if let Some(hit) = hit {
+                hits.push((r, hit));
+            }
         }
     }
     hits.push((Rect::new(0, TOP, w, py - TOP), Hit::Close));
@@ -587,6 +656,7 @@ pub fn run(
     // The whole screen (the page centred on white), not the page: the bars span the width.
     let page = &d.snapshot();
     let mut lt = light();
+    let mut wm = warmth();
     let mut shown = info.page;
     let mut marks: Vec<usize> = info.marks.unwrap_or_default().to_vec();
     // The clock and the battery as the menu opens (none of its own wakeups to keep them
@@ -595,9 +665,10 @@ pub fn run(
         (line, Some(_)) => format!("{line} · 记得充电"),
         (line, None) => line,
     };
-    let (g, mut hits) = draw(f, page, info, shown, lt, &marks, &status);
+    let (g, mut hits) = draw(f, page, info, shown, Lights { front: lt, warm: wm }, &marks, &status);
     show(d, &g, false)?;
     outln!("menu page {}/{} light {lt:?} status {}", info.page + 1, info.pages, status);
+    outln!("menu warmth {wm:?}");
     print_hits(&hits);
     let bar = bar_rect(d.w(), d.h());
     let mut down: Option<(usize, usize, Option<Hit>)> = None;
@@ -613,7 +684,7 @@ pub fn run(
                     let p = page_at(x, bar, info);
                     if p != shown {
                         shown = p;
-                        let (g, h) = draw(f, page, info, shown, lt, &marks, &status);
+                        let (g, h) = draw(f, page, info, shown, Lights { front: lt, warm: wm }, &marks, &status);
                         hits = h;
                         show(d, &g, true)?;
                     }
@@ -644,7 +715,8 @@ pub fn run(
                                 Some(k) if marks[k] == info.page => return Ok(Out::Close),
                                 Some(k) => return Ok(Out::Jump(marks[k])),
                                 None => {
-                                    let (g, h) = draw(f, page, info, shown, lt, &marks, &status);
+                                    let (g, h) =
+                                        draw(f, page, info, shown, Lights { front: lt, warm: wm }, &marks, &status);
                                     hits = h;
                                     show(d, &g, false)?;
                                     print_hits(&hits);
@@ -655,7 +727,8 @@ pub fn run(
                             Some(k) if k == info.current => return Ok(Out::Close),
                             Some(k) => return Ok(Out::Goto(k)),
                             None => {
-                                let (g, h) = draw(f, page, info, shown, lt, &marks, &status);
+                                let (g, h) =
+                                    draw(f, page, info, shown, Lights { front: lt, warm: wm }, &marks, &status);
                                 hits = h;
                                 show(d, &g, false)?;
                                 outln!("menu page {}/{} light {lt:?} status {}", info.page + 1, info.pages, status);
@@ -674,11 +747,27 @@ pub fn run(
                                     marks.push(info.page);
                                     marks.sort_unstable();
                                 }
-                                let (g, h) = draw(f, page, info, shown, lt, &marks, &status);
+                                let (g, h) =
+                                    draw(f, page, info, shown, Lights { front: lt, warm: wm }, &marks, &status);
                                 hits = h;
                                 show(d, &g, true)?;
                                 print_hits(&hits);
                                 outln!("mark page {} {}", info.page + 1, if on { "on" } else { "off" });
+                            }
+                        }
+                        Some(Hit::Warm(dv)) if at == first => {
+                            // Only on a tap, a step inside the range powerd reports; read back.
+                            if let Some((v, m)) = wm {
+                                let nv = (v + dv).clamp(0, m);
+                                if nv != v && set_warmth(nv) {
+                                    wm = warmth().or(Some((nv, m)));
+                                }
+                                let (g, h) =
+                                    draw(f, page, info, shown, Lights { front: lt, warm: wm }, &marks, &status);
+                                hits = h;
+                                show(d, &g, true)?;
+                                print_hits(&hits);
+                                outln!("warmth {v} -> {}", wm.map_or(v, |w| w.0));
                             }
                         }
                         Some(Hit::Light(dv)) if at == first => {
@@ -687,7 +776,8 @@ pub fn run(
                                 if set_light(nv) {
                                     lt = light().or(Some((nv, m)));
                                 }
-                                let (g, h) = draw(f, page, info, shown, lt, &marks, &status);
+                                let (g, h) =
+                                    draw(f, page, info, shown, Lights { front: lt, warm: wm }, &marks, &status);
                                 hits = h;
                                 show(d, &g, true)?;
                                 // Printed after the redraw: a test waits for this line, then taps.
@@ -746,6 +836,60 @@ mod tests {
     /// The chapter list has 跳到… (the bookmarks have not); a jump shows the screen of the one
     /// found, marked (grey, not opened), with what was found in place of the title. The keypad
     /// fits the screen.
+    /// The warm light's level and range as powerd reports them: the current level must be a
+    /// number inside the range; a range that powerd reports must make sense (none reported:
+    /// powerd's 0..=24, the one KOReader goes by on these Kindles).
+    #[test]
+    fn the_warm_light_is_read_as_powerd_has_it() {
+        assert_eq!(warmth_from(Some("5"), Some("24")), Some((5, 24)));
+        assert_eq!(warmth_from(Some("0"), None), Some((0, 24)));
+        assert_eq!(warmth_from(Some("30"), None), None, "outside the range");
+        assert_eq!(warmth_from(Some("5"), Some("0")), None, "a range that makes no sense");
+        assert_eq!(warmth_from(Some("5"), Some("x")), None);
+        assert_eq!(warmth_from(Some("-1"), Some("24")), None);
+        assert_eq!(warmth_from(Some(""), None), None);
+        assert_eq!(warmth_from(None, Some("24")), None, "no warm light");
+    }
+
+    /// With a warm light, a row of its own above the progress bar: 冷 and 暖 inside its range,
+    /// clear of everything else; without one, the menu as before.
+    #[test]
+    fn the_menu_has_the_warm_light_when_there_is_one() {
+        let Some(f) = Fonts::for_test() else { return };
+        let page = Gray::new(1272, 1696, 0x88);
+        let info = Info {
+            title: "t",
+            page: 0,
+            pages: 10,
+            chapters: &[],
+            current: 0,
+            rtl: true,
+            flip_dir: false,
+            marks: Some(&[]),
+            parts: &[],
+        };
+        let (_, plain) = draw(&f, &page, &info, 0, Lights { front: Some((5, 24)), warm: None }, &[], "");
+        assert!(!plain.iter().any(|(_, h)| matches!(h, Hit::Warm(_))));
+        let close = |hits: &[(Rect, Hit)]| hits.iter().find(|(_, h)| *h == Hit::Close).unwrap().0;
+        for (v, down, up) in [(5, true, true), (0, false, true), (24, true, false)] {
+            let (_, hits) = draw(&f, &page, &info, 0, Lights { front: Some((5, 24)), warm: Some((v, 24)) }, &[], "");
+            let has = |x: Hit| hits.iter().any(|(_, h)| *h == x);
+            assert_eq!((has(Hit::Warm(-1)), has(Hit::Warm(1))), (down, up), "at {v}");
+            for (i, (a, _)) in hits.iter().enumerate() {
+                assert!(a.x + a.w <= 1272 && a.y + a.h <= 1696, "{a:?}");
+                for (b, _) in hits.iter().skip(i + 1).filter(|(_, h)| *h != Hit::Close) {
+                    assert!(
+                        a.x + a.w <= b.x || b.x + b.w <= a.x || a.y + a.h <= b.y || b.y + b.h <= a.y,
+                        "{a:?} {b:?}"
+                    );
+                }
+            }
+            assert!(close(&hits).h < close(&plain).h, "the panel is taller, the page area shorter");
+            let (g, _) = draw(&f, &page, &info, 0, Lights { front: Some((5, 24)), warm: Some((v, 24)) }, &[], "");
+            assert_eq!(g.px[1690 * 1272 + 10], WHITE, "the panel white to the bottom");
+        }
+    }
+
     #[test]
     fn jumping_in_the_contents_marks_the_chapter() {
         let Some(f) = Fonts::for_test() else { return };
@@ -796,7 +940,8 @@ mod tests {
             marks: Some(&[5, 12]),
             parts: &[],
         };
-        let (g, hits) = draw(&f, &page, &info, 5, Some((0, 24)), &[5, 12], "21:05 · 电量 87%");
+        let (g, hits) =
+            draw(&f, &page, &info, 5, Lights { front: Some((0, 24)), warm: None }, &[5, 12], "21:05 · 电量 87%");
         assert_eq!((g.w, g.h), (1272, 1696));
         for (r, _) in &hits {
             assert!(r.x + r.w <= 1272 && r.y + r.h <= 1696, "{r:?}");
@@ -820,11 +965,12 @@ mod tests {
         assert_ne!(g.px[tick_y * 1272 + x_of(8, bar, &info)], BLACK);
         // No bookmarks here (none given): no button.
         let plain = Info { marks: None, ..info };
-        let (_, plain_hits) = draw(&f, &page, &plain, 5, None, &[], "");
+        let (_, plain_hits) = draw(&f, &page, &plain, 5, Lights { front: None, warm: None }, &[], "");
         assert!(!plain_hits.iter().any(|(_, h)| matches!(h, Hit::Mark | Hit::Marks)));
         // The list of bookmarks: its button only when there are some.
         assert!(has(Hit::Marks));
-        let (_, none) = draw(&f, &page, &Info { marks: Some(&[]), ..info }, 5, None, &[], "");
+        let (_, none) =
+            draw(&f, &page, &Info { marks: Some(&[]), ..info }, 5, Lights { front: None, warm: None }, &[], "");
         assert!(none.iter().any(|(_, h)| *h == Hit::Mark) && !none.iter().any(|(_, h)| *h == Hit::Marks));
         // Each bookmark on exactly one screen of its list, the page's own one dark.
         let many: Vec<usize> = (0..40).map(|i| i * 3).collect();

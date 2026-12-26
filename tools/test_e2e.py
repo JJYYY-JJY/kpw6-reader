@@ -132,6 +132,7 @@ class FakeKindle:
         answers = {
             "lipc-get-prop com.lab126.powerd state": "active",
             "lipc-get-prop com.lab126.powerd flIntensity": "12",
+            "lipc-get-prop com.lab126.powerd currentAmberLevel 2>/dev/null; true": "5",
             "lipc-get-prop com.lab126.cmd wirelessEnable": "1",
         }
         if cmd in answers:
