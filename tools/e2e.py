@@ -62,6 +62,22 @@ def setup_console():
 REPO = "JJYYY-JJY/kpw6-reader"
 
 
+def build():
+    """`cargo kbuild`. Its zig is the one on PATH, else the one pip installed (ziglang): where
+    no `python3 -m ziglang` works (Windows has `py` and `python`), cargo-zigbuild is told where
+    it is."""
+    env = dict(os.environ)
+    if not shutil.which("zig") and "CARGO_ZIGBUILD_ZIG_PATH" not in env:
+        try:
+            import ziglang
+            zig = os.path.join(os.path.dirname(ziglang.__file__), "zig.exe" if os.name == "nt" else "zig")
+            if os.path.exists(zig):
+                env["CARGO_ZIGBUILD_ZIG_PATH"] = zig
+        except ImportError:
+            pass
+    subprocess.run(["cargo", "kbuild"], cwd=ROOT, env=env, check=True)
+
+
 def ci_binary(dest):
     """The Kindle binary of main's latest passing CI run (its kindle-build artifact), into
     `dest`: for a computer that cannot build it (or would rather not)."""
@@ -320,7 +336,7 @@ def main(argv=None):
     a = ap.parse_args(argv)
     setup_console()
     if a.build:
-        subprocess.run(["cargo", "kbuild"], cwd=ROOT, check=True)
+        build()
     if a.from_ci:
         try:
             a.bin = ci_binary(os.path.join(ROOT, "target", "ci-kpw6"))

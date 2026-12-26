@@ -46,7 +46,8 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-zigbuild@0.25.0
-      - run: cargo kbuild
+      # As `e2e.py --build` does it (it finds the zig that pip installed).
+      - run: py -3 -c "import sys; sys.path.insert(0, 'tools'); import e2e; e2e.build()"
       - name: The binary is the Kindle's
         shell: bash
         run: |
