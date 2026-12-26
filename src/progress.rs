@@ -430,6 +430,12 @@ pub fn keys_with_ids(path: &Path) -> Vec<(String, String)> {
         .unwrap_or_default()
 }
 
+/// Every place kept (one line per book: key, file, page, page name and maybe identity, by
+/// tabs), the one read last first.
+pub fn lines(path: &Path) -> Vec<String> {
+    read_all(path).map(|r| r.lines).unwrap_or_default()
+}
+
 /// Every book's key, the one read last first.
 #[cfg(test)]
 pub fn keys(path: &Path) -> Vec<String> {

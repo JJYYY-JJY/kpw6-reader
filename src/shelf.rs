@@ -730,6 +730,51 @@ pub fn sort_arrived(items: &mut [Item], root: &Path, arrived: &mut Arrived, kept
     items.sort_by_key(|it| std::cmp::Reverse(rank.get(&it.path).copied().unwrap_or(0)));
 }
 
+/// One thing read, for the home screen's list of what was read before.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Read {
+    /// A book of the shelf, where it is now.
+    Book(PathBuf),
+    /// A comic read online (its id).
+    Comic(String),
+}
+
+/// What was read, the last first, up to `n`: the books of the shelf under `root` still there
+/// (where they are now when moved or renamed, `find_moved`; a book gone is passed over), and
+/// the comics chapters were read of, each once. Places whose whole line is in `hidden` (as
+/// they were when 最近阅读 was emptied) are left out.
+pub fn recent_reads(state: &Path, root: &Path, hidden: &std::collections::HashSet<String>, n: usize) -> Vec<Read> {
+    // (No shelf yet: the comics still.)
+    let root = std::fs::canonicalize(root).ok();
+    let mut out: Vec<Read> = Vec::new();
+    for l in crate::progress::lines(state) {
+        if out.len() >= n {
+            break;
+        }
+        let mut f = l.split('\t');
+        let k = f.next().unwrap_or_default();
+        let read = if let Some(rest) = k.strip_prefix("pica:") {
+            let id = rest.split(':').next().unwrap_or_default();
+            Read::Comic(id.to_string())
+        } else {
+            if hidden.contains(&l) || k.contains('|') {
+                continue;
+            }
+            let p = PathBuf::from(k);
+            let Some(root) = root.as_deref().filter(|r| p.starts_with(r)) else { continue };
+            let id = f.nth(3).unwrap_or_default();
+            match if p.exists() { Some(p) } else { find_moved(root, id) } {
+                Some(p) => Read::Book(p),
+                None => continue,
+            }
+        };
+        if !out.contains(&read) {
+            out.push(read);
+        }
+    }
+    out
+}
+
 /// The book under `root` read last (by `state`, the progress file) that is still there, unless a
 /// chapter online was read after it. A book deleted or renamed since is passed over for the one
 /// read before it, so 继续阅读 does not jump to an old comic while other books wait half read.
