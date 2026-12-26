@@ -190,6 +190,8 @@ struct Opts {
     page_number: bool,
     /// Pages shown inverted, light on dark (设置 → 反色; the reading menu switches it).
     invert: bool,
+    /// A tap on either side turns forward (设置 → 点按翻页 → 单手); swipes go back.
+    one_hand: bool,
 }
 
 /// Where `flip` remembers reading positions (under /mnt/us: the only place the app writes).
@@ -230,6 +232,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         crops: None,
         page_number: false,
         invert: false,
+        one_hand: false,
     };
     let mut it = args.iter();
     let val = |it: &mut std::slice::Iter<String>, k: &str| it.next().cloned().ok_or(format!("{k} needs a value"));
@@ -263,6 +266,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             "--no-crop" => o.crop = false,
             "--page-number" => o.page_number = true,
             "--invert" => o.invert = true,
+            "--one-hand" => o.one_hand = true,
             "--no-levels" => o.levels = false,
             "--luma" => o.color = false,
             "--sharpen" => {
@@ -1881,7 +1885,16 @@ enum Gesture {
 /// before, it was a tap where the finger came up, so on the right side it went back); a tap
 /// at the top middle quits, in the middle opens the menu, and on either side turns (manga: the
 /// left side is forward).
-fn gesture(dx: i64, dy: i64, at: (usize, usize), size: (usize, usize), held: Duration, ltr: bool) -> Gesture {
+/// What a touch on the page does (`one_hand`: a tap on either side turns forward).
+fn gesture(
+    dx: i64,
+    dy: i64,
+    at: (usize, usize),
+    size: (usize, usize),
+    held: Duration,
+    ltr: bool,
+    one_hand: bool,
+) -> Gesture {
     let ((mx, my), (w, h)) = (at, size);
     let still = dx.abs() < (w / 20) as i64 && dy.abs() < (h / 20) as i64;
     if still && held >= Duration::from_millis(500) {
@@ -1902,6 +1915,9 @@ fn gesture(dx: i64, dy: i64, at: (usize, usize), size: (usize, usize), held: Dur
         return Gesture::Menu;
     }
     let (left, right) = (mx < w * 2 / 5, mx > w * 3 / 5);
+    if one_hand && (left || right) {
+        return Gesture::Turn(true);
+    }
     match (left, right) {
         (true, _) => Gesture::Turn(!ltr),
         (_, true) => Gesture::Turn(ltr),
@@ -2010,7 +2026,7 @@ fn flip_loop(d: &mut Display, t: &mut TouchDevice, o: &Opts, bm: &Bookmark, ctx:
                 }
                 continue;
             }
-            let fwd = match gesture(dx, dy, (mx, my), (w, h), ev.ts.saturating_sub(t0), o.ltr) {
+            let fwd = match gesture(dx, dy, (mx, my), (w, h), ev.ts.saturating_sub(t0), o.ltr, o.one_hand) {
                 Gesture::Nothing => continue,
                 Gesture::Quit => {
                     outln!("quit");
@@ -4078,7 +4094,7 @@ mod tests {
         let (w, h) = (1272usize, 1696usize);
         let ms = Duration::from_millis;
         for ltr in [false, true] {
-            let g = |dx: i64, dy: i64, at: (usize, usize), held: u64| gesture(dx, dy, at, (w, h), ms(held), ltr);
+            let g = |dx: i64, dy: i64, at: (usize, usize), held: u64| gesture(dx, dy, at, (w, h), ms(held), ltr, false);
             // Taps: the left side is forward in manga order, the right side in book order.
             assert_eq!(g(0, 0, (100, 900), 80), Gesture::Turn(!ltr));
             assert_eq!(g(5, -5, (1200, 900), 80), Gesture::Turn(ltr));
@@ -4101,6 +4117,43 @@ mod tests {
             assert_eq!(g(200, -200, (100, 900), 150), Gesture::Turn(!ltr));
             assert_eq!(g(0, -150, (1200, 900), 150), Gesture::Turn(ltr));
         }
+    }
+
+    /// 单手翻页 (设置 → 点按翻页): a tap on either side turns forward, so one thumb reads on;
+    /// swipes still go back (and forward), the middle is still the menu, the top middle the way
+    /// out, a long press still zooms. Off unless chosen; the setting reaches the reader.
+    #[test]
+    fn one_handed_taps_both_turn_forward() {
+        let (w, h) = (1272usize, 1696usize);
+        let ms = Duration::from_millis;
+        for ltr in [false, true] {
+            let g = |dx: i64, dy: i64, at: (usize, usize), held: u64| gesture(dx, dy, at, (w, h), ms(held), ltr, true);
+            assert_eq!(g(0, 0, (100, 900), 80), Gesture::Turn(true), "left side");
+            assert_eq!(g(0, 0, (1200, 900), 80), Gesture::Turn(true), "right side");
+            assert_eq!(g(0, 0, (100, 1650), 80), Gesture::Turn(true), "bottom corner");
+            assert_eq!(g(0, 0, (636, 900), 80), Gesture::Menu);
+            assert_eq!(g(0, 0, (636, 50), 80), Gesture::Quit);
+            assert_eq!(g(0, 0, (636, 900), 600), Gesture::Zoom);
+            // Swipes as before: one way back.
+            assert_eq!(g(400, 30, (1000, 900), 150), Gesture::Turn(!ltr));
+            assert_eq!(g(-400, -30, (300, 900), 150), Gesture::Turn(ltr));
+            assert_eq!(g(-10, 500, (636, 1400), 200), Gesture::Turn(false));
+        }
+        let dir = std::env::temp_dir().join(format!("kpw6-one-hand-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("1.png");
+        ui::write_png(&Gray { w: 4, h: 4, px: vec![128; 16] }, f.to_str().unwrap()).unwrap();
+        let mut o = parse(&[f.to_str().unwrap().to_string()]).unwrap();
+        assert!(!o.one_hand, "off unless chosen");
+        let mut s = settings::Settings::load(&dir);
+        assert_eq!(s.value("taps"), "sides");
+        assert!(s.read_hint().contains("点左侧下一页"));
+        s.set("taps", "forward").unwrap();
+        settings::Settings::load(&dir).apply(&mut o);
+        assert!(o.one_hand);
+        assert!(s.read_hint().contains("点两边都是下一页"), "the home screen's hint says so");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
