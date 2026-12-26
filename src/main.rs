@@ -1649,7 +1649,15 @@ fn cmd_flip(o: &Opts) -> Result<(), String> {
         &mut t,
         o,
         &bm,
-        &ReadCtx { stop_at_end: false, title: &title, chapters: &[], current: 0, busy: &|| false, flip_dir: false },
+        &ReadCtx {
+            stop_at_end: false,
+            title: &title,
+            chapters: &[],
+            current: 0,
+            busy: &|| false,
+            flip_dir: false,
+            parts: &[],
+        },
     )?;
     Ok(())
 }
@@ -1668,6 +1676,9 @@ struct ReadCtx<'a> {
     busy: &'a dyn Fn() -> bool,
     /// The menu offers to switch the page direction (Outcome::Direction).
     flip_dir: bool,
+    /// How much of each of `chapters` was read (1.0 finished), where known: a line in the
+    /// menu's list.
+    parts: &'a [Option<f32>],
 }
 
 /// Why `flip_loop` returned.
@@ -1877,6 +1888,7 @@ fn flip_loop(d: &mut Display, t: &mut TouchDevice, o: &Opts, bm: &Bookmark, ctx:
                         rtl: !o.ltr,
                         flip_dir: ctx.flip_dir,
                         marks: marked.as_deref(),
+                        parts: ctx.parts,
                     };
                     let page_name = names.get(cur.0).cloned().unwrap_or_default();
                     let mut mark = || {

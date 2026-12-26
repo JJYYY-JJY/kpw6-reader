@@ -2412,13 +2412,7 @@ impl App {
         // read, or let go to keep the file small) or no page list here to measure it by.
         let table = crate::progress::Table::read(Path::new(&self.state));
         let read_part = |order: u64| -> Option<f32> {
-            let at = table.get(&[format!("pica:{}:{order}", c.id)])?.0;
-            let pages = self.chapter_pages(&c.id, order);
-            match pages {
-                0 => None,
-                _ if crate::progress::finished(at, pages) => Some(1.0),
-                _ => Some((at + 1) as f32 / pages as f32),
-            }
+            part_read(table.get(&[format!("pica:{}:{order}", c.id)])?.0, self.chapter_pages(&c.id, order))
         };
         let cw = (w - 2 * PAD - (EPS_COLS - 1) * 20) / EPS_COLS;
         let eps: Box<dyn Iterator<Item = &Ep>> =
@@ -2713,6 +2707,26 @@ impl App {
         let at =
             crate::progress::Progress::new(Path::new(&self.state), &[format!("pica:{id}:{order}")]).load().map(|s| s.0);
         (at, self.chapter_pages(id, order))
+    }
+
+    /// How much of each of chapters `orders` of comic `id` was read ([`part_read`]): for the
+    /// reader menu's list.
+    fn chapter_parts(&self, id: &str, orders: &[u64]) -> Vec<Option<f32>> {
+        let table = crate::progress::Table::read(Path::new(&self.state));
+        orders
+            .iter()
+            .map(|o| part_read(table.get(&[format!("pica:{id}:{o}")])?.0, self.chapter_pages(id, *o)))
+            .collect()
+    }
+
+    /// How much of each of the local `books` was read ([`part_read`]), the page counts and
+    /// places from what the shelf keeps.
+    fn book_parts(&self, books: &[shelf::Item]) -> Vec<Option<f32>> {
+        let table = crate::progress::Table::read(Path::new(&self.state));
+        let mut kept = shelf::Kept::load(&self.dir.join("shelf-pages.tsv"));
+        let parts = books.iter().map(|b| kept.progress(b, &table).and_then(|(p, n)| part_read(p - 1, n))).collect();
+        kept.save();
+        parts
     }
 
     /// How many pages chapter `order` of comic `id` has in its saved list (0: not known here).
@@ -3331,6 +3345,7 @@ impl App {
             let bm = crate::Bookmark::new(&o, Some(self.state.as_str()));
             outln!("reading local {} ({} files)", b.name, o.pages.len());
             let names: Vec<String> = books.iter().map(|b| b.name.clone()).collect();
+            let parts = self.book_parts(books);
             let dls = self.take_downloads();
             let busy = || dls.busy();
             let ctx = crate::ReadCtx {
@@ -3340,6 +3355,7 @@ impl App {
                 current: i,
                 busy: &busy,
                 flip_dir: true,
+                parts: &parts,
             };
             let out = crate::flip_loop(d, t, &o, &bm, &ctx);
             self.put_downloads(dls);
@@ -4587,6 +4603,7 @@ impl App {
             }
             self.add_recent(comic, orders.len());
             outln!("reading {id} chapter {order} ({} pages)", o.pages.len());
+            let parts = self.chapter_parts(id, orders);
             let dls = self.take_downloads();
             let busy = || dls.busy();
             let ctx = crate::ReadCtx {
@@ -4600,6 +4617,7 @@ impl App {
                 chapters: labels,
                 current: orders.iter().position(|&n| n == order).unwrap_or(0),
                 flip_dir: true,
+                parts: &parts,
             };
             let out = crate::flip_loop(d, t, &o, &bm, &ctx);
             self.put_downloads(dls);
@@ -4897,6 +4915,16 @@ fn resume_ep(eps: &[Ep], last: Option<u64>) -> Option<(&Ep, bool)> {
         .or_else(|| eps.iter().filter(|e| e.order < last).max_by_key(|e| e.order))
         .map(|e| (e, true))
         .or_else(|| eps.first().map(|e| (e, false)))
+}
+
+/// How much of a book or chapter of `pages` pages left on page `at` (0-based) was read: 1.0
+/// when finished (`progress::finished`); None with the page count not known.
+fn part_read(at: usize, pages: usize) -> Option<f32> {
+    match pages {
+        0 => None,
+        _ if crate::progress::finished(at, pages) => Some(1.0),
+        _ => Some((at + 1) as f32 / pages as f32),
+    }
 }
 
 /// The chapters of comic `id` as saved when its details were last fetched.
@@ -6223,6 +6251,40 @@ mod tests {
         assert_eq!((bar(2, 0.05), bar(2, 0.3), bar(2, 0.9)), (BLACK, BLACK, WHITE), "page 5 of 10: half way");
         assert_ne!(bar(3, 0.05), BLACK, "how far not known: nothing");
         assert_ne!(bar(4, 0.05), BLACK, "never read: nothing");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The reader menu's list knows how far each chapter (online) or book (a local folder) was
+    /// read: finished, part of the way, or not known.
+    #[test]
+    fn the_reader_list_knows_how_far_each_was_read() {
+        let dir = std::env::temp_dir().join(format!("kpw6-menu-parts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
+        let state = Path::new(&a.state);
+        for (o, at) in [(1u64, 9usize), (2, 4), (3, 1)] {
+            crate::progress::Progress::new(state, &[format!("pica:cc:{o}")]).save(at, 0, "x").unwrap();
+            if o < 3 {
+                let d = a.dir.join("cache").join("cc").join(o.to_string());
+                std::fs::create_dir_all(&d).unwrap();
+                let t = (1..=10).fold("title\tx\n".to_string(), |t, k| t + &format!("{k:04}.jpg\thttp://x/{k}\n"));
+                std::fs::write(d.join("pages.tsv"), t).unwrap();
+            }
+        }
+        assert_eq!(a.chapter_parts("cc", &[1, 2, 3, 4]), [Some(1.0), Some(0.5), None, None]);
+        let z = crate::book::tests::zip(&[("1.png", &b"x"[..], false), ("2.png", &b"y"[..], false)]);
+        let books: Vec<shelf::Item> = ["a", "b", "c"]
+            .iter()
+            .map(|n| {
+                let p = dir.join(format!("{n}.cbz"));
+                std::fs::write(&p, &z).unwrap();
+                shelf::Item { path: p, name: n.to_string(), kind: shelf::Kind::Book(2) }
+            })
+            .collect();
+        crate::progress::Progress::new(state, &[books[0].arg()]).save(1, 0, "a.cbz:2.png").unwrap();
+        crate::progress::Progress::new(state, &[books[1].arg()]).save(0, 0, "b.cbz:1.png").unwrap();
+        assert_eq!(a.book_parts(&books), [Some(1.0), Some(0.5), None]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
