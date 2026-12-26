@@ -20,6 +20,24 @@ fn words() -> &'static [(&'static str, &'static str)] {
     W.get_or_init(|| WORDS.lines().filter(|l| !l.starts_with('#')).filter_map(|l| l.split_once('\t')).collect())
 }
 
+/// The first letters of the readings of character `c` in the table, as bits (a: 1, b: 2, ...;
+/// 长 is chang and zhang: c and z); 0 for a character it does not have. Traditional characters
+/// are in the table too (樂: le, yue...).
+pub fn initials(c: char) -> u32 {
+    static I: OnceLock<HashMap<char, u32>> = OnceLock::new();
+    let map = I.get_or_init(|| {
+        let mut m: HashMap<char, u32> = HashMap::new();
+        for (syl, chars) in table() {
+            let Some(b) = syl.bytes().next().filter(u8::is_ascii_lowercase) else { continue };
+            for ch in chars.chars() {
+                *m.entry(ch).or_insert(0) |= 1 << (b - b'a');
+            }
+        }
+        m
+    });
+    map.get(&c).copied().unwrap_or(0)
+}
+
 /// Words shown for pinyin longer than a word spelled in full ("zhongguo" also offers 中国人…).
 const MORE_WORDS: usize = 40;
 
