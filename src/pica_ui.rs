@@ -1550,7 +1550,7 @@ impl App {
             self.button(Rect::new(w - PAD - 260, y, 260, 120), "登录", T_BTN, Some(Act::Login), true);
             y += 120 + 30;
         }
-        if let Some((dir, b, next)) = self.continue_local_in(&shelf::root()) {
+        if let Some((dir, b, go)) = self.continue_local_in(&shelf::root()) {
             // A book of the local shelf was read last: that one (the next one, when it was
             // finished).
             let r = Rect::new(PAD, y, bw, 200);
@@ -1560,7 +1560,8 @@ impl App {
             self.cover(&id, &id, cr);
             let tx = cr.x + cr.w + 30;
             let label = match b.progress(Path::new(&self.state)) {
-                _ if next => "继续阅读 · 本地 · 下一本".to_string(),
+                _ if go == Go::Next => "继续阅读 · 本地 · 下一本".to_string(),
+                _ if go == Go::Done => "读完了 · 本地 · 点开回到文件夹".to_string(),
                 Some((p, n)) => format!("继续阅读 · 本地 · {p}/{n}"),
                 None => "继续阅读 · 本地".to_string(),
             };
@@ -1582,22 +1583,18 @@ impl App {
             );
             self.hits.push((r, Act::Continue));
             y += 200 + 40;
-        } else if let Some((c, order)) = self.recent().into_iter().next().map(|c| {
+        } else if let Some((c, (order, go))) = self.recent().into_iter().next().map(|c| {
             // The chapter 继续阅读 opens (the next one when the last was finished), from the
             // chapters saved with the comic.
-            let o = self
-                .resume(&c.id, &saved_eps(&self.dir, &c.id))
-                .map(|(e, _)| e.order)
-                .or_else(|| pica_cli::last_ep(&self.dir, &c.id))
-                .unwrap_or(1);
-            (c, o)
+            let card = self.comic_card(&c);
+            (c, card)
         }) {
             let r = Rect::new(PAD, y, bw, 200);
             ui::fill(&mut self.canvas, r, BLACK);
             let cr = Rect::new(r.x + 20, r.y + 20, 120, 160);
             self.cover(&c.id, &c.thumb, cr);
             let tx = cr.x + cr.w + 30;
-            let label = self.continue_label(&c.id, order);
+            let label = self.card_label(&c, order, go);
             outln!("home {label}");
             self.text(tx, r.y + 28, T_BTN, WHITE, &label, r.x + r.w - tx - 20);
             self.para(tx, r.y + 28 + self.line_h(T_BTN) + 6, T_META, LIGHT, &c.title, r.x + r.w - tx - 20, 2);
@@ -2891,15 +2888,15 @@ impl App {
 
     /// What 继续阅读 goes on with on the shelf at `root`: the book read last, where it was left;
     /// or, when it was read to the end (`progress::finished`), the next book of its folder (as
-    /// reading on from its last page would), with true. The last book of a folder finished:
-    /// that book still.
-    fn continue_local_in(&self, root: &Path) -> Option<(PathBuf, shelf::Item, bool)> {
+    /// reading on from its last page would). The last book of a folder finished: that book,
+    /// done ([`Go::Done`]).
+    fn continue_local_in(&self, root: &Path) -> Option<(PathBuf, shelf::Item, Go)> {
         let (dir, b) = self.last_local_in(root)?;
         self.continue_from(dir, b)
     }
 
     /// [`App::continue_local_in`] for the book at `path`: its folder, and it or the next book.
-    fn continue_book(&self, path: &Path) -> Option<(PathBuf, shelf::Item, bool)> {
+    fn continue_book(&self, path: &Path) -> Option<(PathBuf, shelf::Item, Go)> {
         let path = std::fs::canonicalize(path).ok()?;
         let dir = path.parent()?.to_path_buf();
         let n = book::open(&[path.to_string_lossy().into_owned()]).ok()?.len();
@@ -2907,7 +2904,7 @@ impl App {
         (n > 0).then(|| self.continue_from(dir, shelf::Item { path, name, kind: shelf::Kind::Book(n) }))?
     }
 
-    fn continue_from(&self, dir: PathBuf, b: shelf::Item) -> Option<(PathBuf, shelf::Item, bool)> {
+    fn continue_from(&self, dir: PathBuf, b: shelf::Item) -> Option<(PathBuf, shelf::Item, Go)> {
         let done = b.progress(Path::new(&self.state)).is_some_and(|(p, n)| crate::progress::finished(p - 1, n));
         if done {
             let mut kept = shelf::Kept::load(&self.dir.join("shelf-pages.tsv"));
@@ -2916,14 +2913,16 @@ impl App {
             let real = |p: &Path| std::fs::canonicalize(p).ok();
             let at = books.iter().position(|it| real(&it.path) == real(&b.path));
             if let Some(next) = at.and_then(|i| books.get(i + 1)) {
-                return Some((dir, next.clone(), true));
+                return Some((dir, next.clone(), Go::Next));
             }
+            return Some((dir, b, Go::Done));
         }
-        Some((dir, b, false))
+        Some((dir, b, Go::Here))
     }
 
-    /// Open the shelf folder `dir` and read its book `b` (as 继续阅读 does).
-    fn go_on_local(&mut self, dir: &Path, b: &shelf::Item) -> Result<Flow, String> {
+    /// Open the shelf folder `dir` and read its book `b` (as 继续阅读 does); with the folder
+    /// done ([`Go::Done`]), only the folder, to pick what is next.
+    fn go_on_local(&mut self, dir: &Path, b: &shelf::Item, go: Go) -> Result<Flow, String> {
         let root = std::fs::canonicalize(shelf::root()).ok();
         let title = if Some(dir) == root.as_deref() {
             "本地漫画".to_string()
@@ -2931,6 +2930,10 @@ impl App {
             dir.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default()
         };
         self.open_shelf(dir, &title)?;
+        if go == Go::Done {
+            outln!("folder done");
+            return Ok(Flow::Redraw(true));
+        }
         let i = match self.stack.last() {
             Some(View::List(l)) => {
                 l.local.iter().position(|it| std::fs::canonicalize(&it.path).ok().as_ref() == Some(&b.path))
@@ -2943,7 +2946,13 @@ impl App {
     /// Open comic `id` and read on where it was left (the next chapter when that one was read
     /// to its end), as 继续阅读 does.
     fn go_on_comic(&mut self, id: &str) -> Result<Flow, String> {
+        let caught = self.recent().iter().find(|c| c.id == id).is_some_and(|c| self.comic_card(c).1 == Go::Done);
         self.open_comic(id)?;
+        if caught {
+            // Read to the end of the last chapter there is: the comic's page.
+            outln!("comic caught up");
+            return Ok(Flow::Redraw(true));
+        }
         // As the comic screen's button: a chapter since taken down is not asked for.
         let order = match self.stack.last() {
             Some(View::Comic(v)) => self.resume(id, &v.eps).map(|(e, _)| e.order),
@@ -3035,6 +3044,35 @@ impl App {
             }
         }
         Some((e, on))
+    }
+
+    /// What 继续阅读 goes on with in comic `c`, read last: the chapter ([`App::resume`], from the
+    /// chapters saved with the comic); its last one read to its end with none after it known
+    /// here, that one, [`Go::Done`], or [`Go::New`] when 追更 found more chapters than are saved.
+    fn comic_card(&self, c: &Comic) -> (u64, Go) {
+        let eps = saved_eps(&self.dir, &c.id);
+        let last = pica_cli::last_ep(&self.dir, &c.id);
+        let Some((e, _)) = self.resume(&c.id, &eps) else { return (last.unwrap_or(1), Go::Here) };
+        if Some(e.order) != last {
+            return (e.order, if last.is_some_and(|l| l < e.order) { Go::Next } else { Go::Here });
+        }
+        let (at, pages) = self.chapter_place(&c.id, e.order);
+        let done = at.is_some_and(|at| crate::progress::finished(at, pages));
+        if !done || eps.iter().any(|x| x.order > e.order) {
+            return (e.order, Go::Here);
+        }
+        let found = self.updates.borrow().as_ref().and_then(|u| u.get(&c.id).copied());
+        (e.order, if found.is_some_and(|n| n > eps.len() as u64) { Go::New } else { Go::Done })
+    }
+
+    /// The first line of the 继续阅读 card for comic `c` ([`App::comic_card`]).
+    fn card_label(&self, c: &Comic, order: u64, go: Go) -> String {
+        match go {
+            Go::Done if c.finished => "读完了 · 已完结".to_string(),
+            Go::Done => format!("追到最新 · 第 {order} 话"),
+            Go::New => "继续阅读 · 有新的一话".to_string(),
+            _ => self.continue_label(&c.id, order),
+        }
     }
 
     /// "继续阅读 · 第 3 话 · 12/30 页": where comic `id` was left (its chapter `order`), with the
@@ -3993,8 +4031,8 @@ impl App {
             Act::Continue => {
                 // A local book: its folder of the shelf, and on from where it was left (the next
                 // book, when it was finished).
-                if let Some((dir, b, _)) = self.continue_local_in(&shelf::root()) {
-                    return self.go_on_local(&dir, &b);
+                if let Some((dir, b, go)) = self.continue_local_in(&shelf::root()) {
+                    return self.go_on_local(&dir, &b, go);
                 }
                 let c = self.recent().into_iter().next().ok_or("还没有读过漫画")?;
                 self.go_on_comic(&c.id)
@@ -4002,8 +4040,8 @@ impl App {
             // One of what was read before, under 继续阅读: on with it as 继续阅读 would.
             Act::Again(i) => match self.recent_reads_in(&shelf::root()).into_iter().nth(i) {
                 Some(Recent::Book(p)) => {
-                    let (dir, b, _) = self.continue_book(&p).ok_or("这本书打不开了")?;
-                    self.go_on_local(&dir, &b)
+                    let (dir, b, go) = self.continue_book(&p).ok_or("这本书打不开了")?;
+                    self.go_on_local(&dir, &b, go)
                 }
                 Some(Recent::Comic(c)) => self.go_on_comic(&c.id),
                 None => Ok(Flow::Redraw(true)),
@@ -5216,6 +5254,21 @@ fn word_lines(path: &Path) -> Vec<String> {
 }
 
 /// The comics of `comic_tsv` lines (older files have only the first four or five fields).
+/// What 继续阅读 does with what was read last.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Go {
+    /// Goes on with it, where it was left.
+    Here,
+    /// It was read to its end: goes on with the next one (book, chapter), from its start.
+    Next,
+    /// It was read to its end and nothing after it is known here (the last book of its folder,
+    /// the last chapter there is): opens its folder or the comic's page instead.
+    Done,
+    /// The comic's last chapter was read to its end, and 追更 found more chapters than are saved
+    /// here: opens the comic, which goes on with the new one.
+    New,
+}
+
 fn comics_from_tsv(text: &str) -> Vec<Comic> {
     text.lines()
         .filter_map(|l| {
@@ -6788,6 +6841,51 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 继续阅读 of a comic read to the end of its last chapter: caught up (the card says so and
+    /// opens the comic), finished (完结) or not; back to going on once a chapter after it is
+    /// saved with the comic, or 追更 found more chapters than are saved here.
+    #[test]
+    fn a_comic_read_to_its_last_chapter_is_caught_up() {
+        let dir = std::env::temp_dir().join(format!("kpw6-caught-up-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
+        let mut c = comic(1);
+        let left = |order: u64, page: usize| {
+            pica_cli::last_ep_store(&a.dir, &c.id).save(order as usize, 0, "").unwrap();
+            crate::progress::Progress::new(Path::new(&a.state), &[format!("pica:{}:{order}", c.id)])
+                .save(page, 0, &format!("{:04}.jpg", page + 1))
+                .unwrap();
+            let d = a.dir.join("cache").join(&c.id).join(order.to_string());
+            std::fs::create_dir_all(&d).unwrap();
+            let t = (1..=10).fold("title\tx\n".to_string(), |t, k| t + &format!("{k:04}.jpg\thttp://x/{k}\n"));
+            std::fs::write(d.join("pages.tsv"), t).unwrap();
+        };
+        let eps = |n: u64| {
+            let t = (1..=n).fold(String::new(), |t, k| t + &format!("{k}\t第{k}话\n"));
+            std::fs::write(a.dir.join("cache").join(&c.id).join("eps.tsv"), t).unwrap();
+        };
+        left(3, 4);
+        eps(3);
+        assert_eq!(a.comic_card(&c), (3, Go::Here));
+        left(2, 9);
+        assert_eq!(a.comic_card(&c), (3, Go::Next));
+        left(3, 9);
+        assert_eq!(a.comic_card(&c), (3, Go::Done));
+        assert_eq!(a.card_label(&c, 3, Go::Done), "追到最新 · 第 3 话");
+        c.finished = true;
+        assert_eq!(a.card_label(&c, 3, Go::Done), "读完了 · 已完结");
+        c.finished = false;
+        // 追更 found a fourth chapter, not saved here yet: going on again.
+        a.got_updates(&[Comic { eps: 4, ..c.clone() }]);
+        assert_eq!(a.comic_card(&c), (3, Go::New));
+        assert_eq!(a.card_label(&c, 3, Go::New), "继续阅读 · 有新的一话");
+        // Saved with the comic (its page was opened): the next chapter.
+        eps(4);
+        assert_eq!(a.comic_card(&c), (4, Go::Next));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn going_on_with_a_comic_whose_last_chapter_was_taken_down() {
         let eps: Vec<Ep> = [1, 2, 3].iter().map(|&o| Ep { order: o, title: String::new() }).collect();
@@ -8040,7 +8138,7 @@ mod tests {
         match a.recent_reads_in(&shelf).get(2) {
             Some(Recent::Book(p)) => {
                 let (_, b, next) = a.continue_book(p).unwrap();
-                assert_eq!((b.name.as_str(), next), ("v2", true));
+                assert_eq!((b.name.as_str(), next), ("v2", Go::Next));
             }
             other => panic!("{:?}", other.map(Recent::name)),
         }
@@ -8110,7 +8208,8 @@ mod tests {
     }
 
     /// 继续阅读, with the book read last finished: the next book of its folder, from its start;
-    /// with the folder's last book finished, or a book not finished, that book.
+    /// a book not finished, that book; the folder's last book finished, the folder is done
+    /// (the card says so and opens the folder), until a new volume is copied in after it.
     #[test]
     fn continue_goes_on_to_the_next_book_when_the_last_was_finished() {
         let dir = std::env::temp_dir().join(format!("kpw6-continue-next-{}", std::process::id()));
@@ -8129,16 +8228,19 @@ mod tests {
                 .save(file, 0, &format!("{b}.cbz:{}.png", file + 1))
                 .unwrap();
         };
-        let goes = |a: &App| a.continue_local_in(&shelf).map(|(_, b, next)| (b.name, next));
+        let goes = |a: &App| a.continue_local_in(&shelf).map(|(_, b, go)| (b.name, go));
         save("v1", 0);
-        assert_eq!(goes(&a), Some(("v1.cbz".into(), false)));
+        assert_eq!(goes(&a), Some(("v1.cbz".into(), Go::Here)));
         save("v1", 1);
-        assert_eq!(goes(&a), Some(("v2".into(), true)));
-        // In reading order (v2 before v10), the last one finished: itself.
+        assert_eq!(goes(&a), Some(("v2".into(), Go::Next)));
+        // In reading order (v2 before v10).
         save("v2", 1);
-        assert_eq!(goes(&a), Some(("v10".into(), true)));
+        assert_eq!(goes(&a), Some(("v10".into(), Go::Next)));
         save("v10", 1);
-        assert_eq!(goes(&a), Some(("v10.cbz".into(), false)));
+        assert_eq!(goes(&a), Some(("v10.cbz".into(), Go::Done)));
+        // A new volume copied in after it: that one.
+        std::fs::write(series.join("v11.cbz"), &z).unwrap();
+        assert_eq!(goes(&a), Some(("v11".into(), Go::Next)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
