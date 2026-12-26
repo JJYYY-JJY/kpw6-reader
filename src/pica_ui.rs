@@ -350,8 +350,9 @@ fn updated_label(when: Option<(i32, u32, u32)>, now: Option<(i32, u32, u32)>) ->
 /// since it was last read · pages · 完结 · likes. `read`: the chapter it was left at; `seen`:
 /// how many chapters it had then; `done`: that chapter was read to its last page. The last
 /// chapter there read to its end: 读完 when the comic is complete, else 已追到最新 (until a new
-/// chapter comes, which 追更 lists).
-fn row_meta(c: &Comic, read: Option<u64>, seen: Option<u64>, done: bool) -> String {
+/// chapter comes, which 追更 lists). `here`: chapters on the Kindle whole (they read offline;
+/// `pica_cli::complete_eps`): 已下载 N/M 话, or 已下载 when all are.
+fn row_meta(c: &Comic, read: Option<u64>, seen: Option<u64>, done: bool, here: usize) -> String {
     let mut meta = Vec::new();
     if !c.author.is_empty() {
         meta.push(c.author.clone());
@@ -365,6 +366,12 @@ fn row_meta(c: &Comic, read: Option<u64>, seen: Option<u64>, done: bool) -> Stri
     }
     if let Some(was) = seen.filter(|&s| s > 0 && c.eps > s) {
         meta.push(format!("更新 {} 话", c.eps - was));
+    }
+    match here as u64 {
+        0 => {}
+        n if c.eps > 0 && n >= c.eps => meta.push("已下载".into()),
+        n if c.eps > 0 => meta.push(format!("已下载 {n}/{} 话", c.eps)),
+        n => meta.push(format!("已下载 {n} 话")),
     }
     if c.pages > 0 {
         meta.push(format!("{} 页", c.pages));
@@ -521,6 +528,24 @@ fn start_next(dir: &Path, dl: &mut Option<Download>, queue: &mut VecDeque<Queued
 /// The downloads while the reader is open: the reader asks `busy` (on each tap, and at least
 /// every 30 s while it is true), which also starts the next queued comic when one is done, so
 /// a queue keeps going through a long read and the reader stays awake until it is through.
+/// Where `App::chapters_here` keeps its counts, in the data directory.
+const HERE_FILE: &str = "chapters-here.tsv";
+
+/// The counts kept in `file` ("id TAB folders TAB stamp TAB chapters"), at most 2000 comics.
+fn load_here(file: &Path) -> HashMap<String, ((usize, u128), usize)> {
+    crate::atomic::read_text(file)
+        .unwrap_or_default()
+        .lines()
+        .take(2000)
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split('\t').collect();
+            let [id, k, t, n] = f[..] else { return None };
+            let ok = id.len() == 24 && id.bytes().all(|b| b.is_ascii_hexdigit());
+            ok.then_some((id.to_string(), ((k.parse().ok()?, t.parse().ok()?), n.parse().ok()?)))
+        })
+        .collect()
+}
+
 /// The local shelf's orders: by name, the last read first, the last copied in first
 /// (`shelf::Arrived`).
 const SHELF_SORTS: &[(&str, &str)] = &[("name", "名称"), ("recent", "最近读"), ("arrived", "新拷入")];
@@ -1007,6 +1032,11 @@ struct App {
     fetch: Arc<dyn Fetch>,
     covers: Covers,
     no_covers: bool,
+    /// Chapters of each comic on the Kindle whole (`chapters_here`), with what they were counted
+    /// from (`pica_cli::cache_stamp`).
+    here: HashMap<String, ((usize, u128), usize)>,
+    /// Times they were counted (for the tests).
+    here_scans: usize,
     user: Option<String>,
     /// Whether today's 打卡 is done (None: not known).
     punched: Option<bool>,
@@ -1122,6 +1152,8 @@ impl App {
             covers: Covers::new(dir.join("cache").join("covers"), fetch.clone()),
             fetch,
             no_covers: false,
+            here: HashMap::new(),
+            here_scans: 0,
             profile_rx,
             d,
             t,
@@ -2085,7 +2117,13 @@ impl App {
                     && o >= c.eps
                     && matches!(self.chapter_place(&c.id, o), (Some(at), pages) if crate::progress::finished(at, pages))
             });
-            let meta = row_meta(c, last, seen.get(&c.id).copied(), done);
+            // (A book of the shelf, or 已下载 itself, says so its own way.)
+            let here = if matches!(l.src, Source::Shelf(_) | Source::Found(..) | Source::Cached) {
+                0
+            } else {
+                self.chapters_here(&c.id)
+            };
+            let meta = row_meta(c, last, seen.get(&c.id).copied(), done, here);
             if let Some(&was) = seen.get(&c.id).filter(|&&s| s > 0 && c.eps > s) {
                 if std::env::var_os("KPW6_TAP_FIFO").is_some() {
                     outln!("new chapters {} +{}", c.id, c.eps - was);
@@ -2782,6 +2820,42 @@ impl App {
         if let Err(e) = pica_cli::save(&self.recent_path(), &text) {
             elog!("recent: {e}");
         }
+    }
+
+    /// How many chapters of comic `id` are on the Kindle whole (`pica_cli::complete_eps`),
+    /// counted again only when they changed.
+    fn chapters_here(&mut self, id: &str) -> usize {
+        if id.len() != 24 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return 0;
+        }
+        let Some((stamp, newest)) = pica_cli::cache_stamp(&self.dir, id) else {
+            self.here.remove(id);
+            return 0;
+        };
+        if self.here.is_empty() {
+            self.here = load_here(&self.dir.join(HERE_FILE));
+        }
+        if let Some(&(was, n)) = self.here.get(id) {
+            if was == stamp {
+                return n;
+            }
+        }
+        self.here_scans += 1;
+        let n = pica_cli::complete_eps(&self.dir, id).len();
+        // Changed within the last 2 s: not kept, as a filesystem that keeps whole seconds could
+        // see the next change (a page list renamed in) without a new time.
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        if now.abs_diff(newest) < 2_000_000_000 {
+            return n;
+        }
+        self.here.insert(id.to_string(), (stamp, n));
+        // Kept for the next start too: a comic of hundreds of chapters takes long to count
+        // (300 chapters of 30 pages: 0.09 s under qemu-arm).
+        let body: String = self.here.iter().map(|(id, ((k, t), n))| format!("{id}\t{k}\t{t}\t{n}\n")).collect();
+        if let Err(e) = crate::atomic::write(&self.dir.join(HERE_FILE), body.as_bytes()) {
+            elog!("{HERE_FILE}: {e}");
+        }
+        n
     }
 
     /// The orders a source can be listed in (the first is the default).
@@ -5281,22 +5355,91 @@ mod tests {
     #[test]
     fn rows_say_how_far_and_what_is_new() {
         let c = pica::Comic { author: "作者".into(), eps: 12, pages: 240, likes: 7, ..comic(1) };
-        assert_eq!(row_meta(&c, None, None, false), "作者 · 12 话 · 240 页 · ♥7");
-        assert_eq!(row_meta(&c, Some(9), Some(9), false), "作者 · 读到第 9/12 话 · 更新 3 话 · 240 页 · ♥7");
+        assert_eq!(row_meta(&c, None, None, false, 0), "作者 · 12 话 · 240 页 · ♥7");
+        assert_eq!(row_meta(&c, Some(9), Some(9), false, 0), "作者 · 读到第 9/12 话 · 更新 3 话 · 240 页 · ♥7");
         // As many as then (or fewer, or not known): nothing new.
         for seen in [Some(12), Some(20), Some(0), None] {
-            assert_eq!(row_meta(&c, Some(12), seen, false), "作者 · 读到第 12/12 话 · 240 页 · ♥7");
+            assert_eq!(row_meta(&c, Some(12), seen, false, 0), "作者 · 读到第 12/12 话 · 240 页 · ♥7");
         }
         // The last chapter read to its last page: up to date while it goes on, 读完 once the
         // server says it is complete; a new chapter since, how far again.
-        assert_eq!(row_meta(&c, Some(12), Some(12), true), "作者 · 已追到最新 · 240 页 · ♥7");
+        assert_eq!(row_meta(&c, Some(12), Some(12), true, 0), "作者 · 已追到最新 · 240 页 · ♥7");
         let done = pica::Comic { finished: true, ..c.clone() };
-        assert_eq!(row_meta(&done, Some(12), Some(12), true), "作者 · 读完 · 240 页 · 完结 · ♥7");
+        assert_eq!(row_meta(&done, Some(12), Some(12), true, 0), "作者 · 读完 · 240 页 · 完结 · ♥7");
         let more = pica::Comic { eps: 13, ..c.clone() };
-        assert_eq!(row_meta(&more, Some(12), Some(12), true), "作者 · 读到第 12/13 话 · 更新 1 话 · 240 页 · ♥7");
+        assert_eq!(row_meta(&more, Some(12), Some(12), true, 0), "作者 · 读到第 12/13 话 · 更新 1 话 · 240 页 · ♥7");
         // Chapters not known (a list without them): as before.
         let unknown = pica::Comic { eps: 0, ..c.clone() };
-        assert_eq!(row_meta(&unknown, Some(12), None, true), "作者 · 读到第 12 话 · 240 页 · ♥7");
+        assert_eq!(row_meta(&unknown, Some(12), None, true, 0), "作者 · 读到第 12 话 · 240 页 · ♥7");
+        // Chapters on the Kindle whole (#338: one listed short does not count): how many of
+        // them, or 已下载 when all are.
+        assert_eq!(
+            row_meta(&c, Some(9), Some(9), false, 5),
+            "作者 · 读到第 9/12 话 · 更新 3 话 · 已下载 5/12 话 · 240 页 · ♥7"
+        );
+        assert_eq!(row_meta(&c, None, None, false, 12), "作者 · 12 话 · 已下载 · 240 页 · ♥7");
+        assert_eq!(row_meta(&done, Some(12), Some(12), true, 12), "作者 · 读完 · 已下载 · 240 页 · 完结 · ♥7");
+        assert_eq!(
+            row_meta(&more, Some(12), Some(12), true, 12),
+            "作者 · 读到第 12/13 话 · 更新 1 话 · 已下载 12/13 话 · 240 页 · ♥7"
+        );
+        assert_eq!(row_meta(&unknown, None, None, false, 3), "作者 · 已下载 3 话 · 240 页 · ♥7");
+    }
+
+    /// The lists' 已下载 count is worked out once per comic and again only when its chapters on
+    /// the Kindle change (a chapter or a page added or removed: each is renamed into place), so
+    /// turning a list's screens reads no page lists again.
+    #[test]
+    fn the_chapters_here_are_counted_once_until_they_change() {
+        if Fonts::for_test().is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("kpw6-here-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let id = "cccccccccccccccccccccccc";
+        let jpg = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/jpeg/huff.jpg")).unwrap();
+        let chapter = |order: u64, list: &str| {
+            let e = dir.join("cache").join(id).join(order.to_string());
+            std::fs::create_dir_all(&e).unwrap();
+            std::fs::write(e.join("0001.jpg"), &jpg).unwrap();
+            let tmp = e.join(".list.tmp");
+            std::fs::write(&tmp, "title\tT\n0001.jpg\thttps://img.example/1.jpg\n").unwrap();
+            std::fs::rename(&tmp, e.join(list)).unwrap();
+        };
+        // Folders changed a while ago (counts of a change within 2 s are not kept).
+        let age = || {
+            for o in 1..=3 {
+                let e = dir.join("cache").join(id).join(o.to_string());
+                if let Ok(f) = std::fs::File::open(&e) {
+                    let _ = f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(60 * o));
+                }
+            }
+        };
+        chapter(1, "pages.tsv");
+        chapter(2, "pages.tsv");
+        chapter(3, pica_cli::PART);
+        age();
+        let mut a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
+        assert_eq!(a.chapters_here(id), 2, "the short chapter does not count");
+        assert_eq!(a.chapters_here(id), 2);
+        assert_eq!(a.here_scans, 1, "counted again with nothing changed");
+        // Chapter 3's whole list comes.
+        chapter(3, "pages.tsv");
+        // Just now: counted, not kept.
+        assert_eq!(a.chapters_here(id), 3);
+        assert_eq!(a.chapters_here(id), 3);
+        assert_eq!(a.here_scans, 3);
+        age();
+        assert_eq!(a.chapters_here(id), 3);
+        assert_eq!(a.chapters_here(id), 3);
+        assert_eq!(a.here_scans, 4);
+        // A comic with nothing here costs no count.
+        assert_eq!(a.chapters_here("dddddddddddddddddddddddd"), 0);
+        assert_eq!(a.here_scans, 4);
+        // Nor does the next start.
+        let mut a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
+        assert_eq!((a.chapters_here(id), a.here_scans), (3, 0));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A full Kindle: settings.txt cannot be saved. A tap still applies the choice; the first
