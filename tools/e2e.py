@@ -141,7 +141,7 @@ MANUAL = [
     ("下载时插 USB", "测完后拔掉 USB，在哔咔里开始下载一部漫画，再插上电脑选“传输文件”，过一会儿拔掉",
      "插着时不死机，拔掉后下载接着走，已下载里能看"),
     ("看截图", "打开输出文件夹里的截图",
-     "shelf-finished：第 10 卷标着“读完”；last-page-note：底下有“读完了：这是这个文件夹的最后一本”；home-folder-done：继续阅读写着“读完了”；home：标题旁有时间和电量，和 Kindle 自己显示的电量差不多；toc-jump：第12話标成灰色，顶上写“没有第 12.5 话，最近的是…”；kindle-home：是 Kindle 自己的主页；page-*：没有残影、白边裁得对；"
+     "shelf-finished：第 10 卷标着“读完”；last-page-note：底下有“读完了：这是这个文件夹的最后一本”；home-folder-done：继续阅读写着“读完了”；home：标题旁有时间和电量，和 Kindle 自己显示的电量差不多；toc-jump：第12話标成灰色，顶上写“没有第 12.5 话，最近的是…”；comic-jump：第30話标成灰色，列表上面写“第30話”；kindle-home：是 Kindle 自己的主页；page-*：没有残影、白边裁得对；"
      "crop-*：前 9 页画面一样大、第 9 页左边没有黑条、最后两张各是跨页的完整一半"),
 ]
 
@@ -943,6 +943,18 @@ def main(argv=None):
                     raise Fail(f"{want}: {sorted(k for k in app.hits() if k.startswith('Read('))}")
                 if newest:
                     app.shot("eps-newest-first")
+            # 跳到…: 30 on the keypad; the list moves to 第30話's screen and marks it, not opened.
+            at = app.mark()
+            app.tap_act("JumpEp", "comic")
+            app.wait(r'^eps pad ""$', after=at)
+            for key in ("Digit('3')", "Digit('0')"):
+                app.tap_act(f"PadKey({key})", "comic")
+            app.shot("comic-pad")
+            app.tap_act("PadKey(Go)", "comic")
+            app.wait(r"^eps jump 30 -> Exact\(29\) 第30話$", after=at)
+            if "Read(30)" not in app.hits():
+                raise Fail(f"第30話 is not on the screen shown: {sorted(k for k in app.hits() if k.startswith('Read('))}")
+            app.shot("comic-jump")
             app.tap_act("Back", "list")
             app.tap_act("Back", "home")
             app.tap_act("Cats", "cats")
