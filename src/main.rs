@@ -1732,6 +1732,7 @@ fn cmd_flip(o: &Opts) -> Result<(), String> {
             busy: &|| false,
             flip_dir: false,
             parts: &[],
+            end_note: None,
         },
     )?;
     Ok(())
@@ -1754,6 +1755,28 @@ struct ReadCtx<'a> {
     /// How much of each of `chapters` was read (1.0 finished), where known: a line in the
     /// menu's list.
     parts: &'a [Option<f32>],
+    /// Nothing comes after this one (the last book of its folder, the last chapter there is):
+    /// what a forward turn on its last page says first ([`end_step`]).
+    end_note: Option<&'a str>,
+}
+
+/// What a forward turn on the last page does ([`ReadCtx::end_note`], `warned`: it was said
+/// since the page was shown; `stop`: [`ReadCtx::stop_at_end`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EndStep {
+    /// Say the note.
+    Note,
+    /// End the loop (Outcome::End).
+    End,
+    Nothing,
+}
+
+fn end_step(note: Option<&str>, warned: bool, stop: bool) -> EndStep {
+    match (note, warned, stop) {
+        (Some(_), false, _) => EndStep::Note,
+        (_, _, true) => EndStep::End,
+        _ => EndStep::Nothing,
+    }
 }
 
 /// Why `flip_loop` returned.
@@ -1831,6 +1854,8 @@ fn flip_loop(d: &mut Display, t: &mut TouchDevice, o: &Opts, bm: &Bookmark, ctx:
                             // its error page, and the turns go on from there, instead of the book not opening at all.
     let start = bm.start(o);
     let mut failed: Option<Failed> = None;
+    // The last page's note was shown (`end_step`): said again once another page was shown.
+    let mut warned = false;
     let mut cur = match r.show(d, start, heading, false) {
         Ok(p) => p,
         Err(e) if !o.pages.is_empty() => {
@@ -2016,9 +2041,19 @@ fn flip_loop(d: &mut Display, t: &mut TouchDevice, o: &Opts, bm: &Bookmark, ctx:
             let last = failed.take();
             let target = target_after(&r, cur, last, fwd);
             let Some(target) = target else {
-                if fwd && ctx.stop_at_end {
-                    outln!("end");
-                    return Ok(Outcome::End);
+                if fwd {
+                    match end_step(ctx.end_note, warned, ctx.stop_at_end) {
+                        EndStep::Note => {
+                            warned = true;
+                            outln!("end note");
+                            show_box(d, &mut fonts, ctx.end_note.unwrap_or_default());
+                        }
+                        EndStep::End => {
+                            outln!("end");
+                            return Ok(Outcome::End);
+                        }
+                        EndStep::Nothing => {}
+                    }
                 }
                 continue;
             };
@@ -2028,7 +2063,7 @@ fn flip_loop(d: &mut Display, t: &mut TouchDevice, o: &Opts, bm: &Bookmark, ctx:
             }
             match r.show(d, target, fwd, after_error) {
                 Ok(p) => {
-                    (cur, heading) = (p, fwd);
+                    (cur, heading, warned) = (p, fwd, false);
                     bm.save(o, cur);
                 }
                 Err(e) => {
@@ -2122,21 +2157,30 @@ fn stamp_corner_turned(g: &mut Gray, f: &ui::Fonts, text: &str) {
 /// tap that did nothing.
 fn show_loading(d: &mut Display, fonts: &mut Option<ui::Fonts>, file: usize) {
     outln!("page {} loading", file + 1);
+    show_box(d, fonts, &format!("正在下载第 {} 页…", file + 1));
+}
+
+/// `text` in a small box at the bottom of the screen, over the page (DU, no flash; the next
+/// page covers it), in one or two lines.
+fn show_box(d: &mut Display, fonts: &mut Option<ui::Fonts>, text: &str) {
     if fonts.is_none() {
         *fonts = ui::Fonts::load().map_err(|e| elog!("menu: {e}")).ok();
     }
     let Some(f) = fonts.as_ref() else { return };
-    let text = format!("正在下载第 {} 页…", file + 1);
     let size = 34.0;
-    let (bw, bh) = ((f.width(size, &text) + 80).min(d.w()), 100);
+    let lh = (size * 1.3) as usize;
+    let lines = f.wrap(size, text, d.w() - 160, 2);
+    let tw = lines.iter().map(|l| f.width(size, l)).max().unwrap_or(0);
+    let (bw, bh) = ((tw + 80).min(d.w()), lines.len() * lh + 100 - lh);
     let mut g = Gray::new(bw, bh, 255);
     ui::frame(&mut g, ui::Rect::new(0, 0, bw, bh), 3, 0);
-    let lh = (size * 1.3) as usize;
-    f.draw(&mut g, 40, (bh.saturating_sub(lh)) / 2 + 4, size, 0, &text, ui::Rect::new(0, 0, bw, bh));
+    for (i, l) in lines.iter().enumerate() {
+        f.draw(&mut g, 40, (100 - lh) / 2 + 4 + i * lh, size, 0, l, ui::Rect::new(0, 0, bw, bh));
+    }
     let (x, y) = ((d.w() - bw) / 2, d.h().saturating_sub(bh + 80));
     d.blit(&g, x, y);
     if let Err(e) = d.refresh(x, y, bw, bh, wfm_by_name("DU").unwrap(), false, false) {
-        elog!("loading box: {e}");
+        elog!("box: {e}");
     }
 }
 
@@ -3200,6 +3244,19 @@ mod tests {
         assert_eq!((x1, y0), (g.w - 1, 0), "box at {x0}..{x1} x {y0}..{y1}");
         assert!(y1 - y0 > x1 - x0, "box {}x{}: not turned", x1 - x0 + 1, y1 - y0 + 1);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A forward turn on the last page of the last book of a folder, or of the last chapter
+    /// there is: the first one says so (a box at the bottom), the next one goes back (to the
+    /// shelf, to the comic; a book used to stay, a chapter to go back at once). With more after
+    /// it (no note): on at once; outside the shelf and the comics (no note, no stop): nothing.
+    #[test]
+    fn the_last_page_of_the_last_one_says_so_first() {
+        let note = Some("这是最后一话");
+        assert_eq!(end_step(note, false, true), EndStep::Note);
+        assert_eq!(end_step(note, true, true), EndStep::End);
+        assert_eq!(end_step(None, false, true), EndStep::End);
+        assert_eq!(end_step(None, false, false), EndStep::Nothing);
     }
 
     fn strip_file(dir: &Path, name: &str, w: usize, h: usize, lo: usize, paper: u8) -> std::path::PathBuf {

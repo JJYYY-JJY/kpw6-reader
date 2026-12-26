@@ -3675,13 +3675,14 @@ impl App {
             let dls = self.take_downloads();
             let busy = || dls.busy();
             let ctx = crate::ReadCtx {
-                stop_at_end: i + 1 < books.len(),
+                stop_at_end: true,
                 title: &b.name,
                 chapters: &names,
                 current: i,
                 busy: &busy,
                 flip_dir: true,
                 parts: &parts,
+                end_note: (i + 1 == books.len()).then_some("读完了：这是这个文件夹的最后一本。再往后翻一页回到书架。"),
             };
             let out = crate::flip_loop(d, t, &o, &bm, &ctx);
             self.put_downloads(dls);
@@ -4949,6 +4950,11 @@ impl App {
                 current: orders.iter().position(|&n| n == order).unwrap_or(0),
                 flip_dir: true,
                 parts: &parts,
+                end_note: orders.iter().all(|&n| n <= order).then_some(if comic.finished {
+                    "读完了：这是最后一话。再往后翻一页回到漫画。"
+                } else {
+                    "这是目前最后一话。再往后翻一页回到漫画。"
+                }),
             };
             let out = crate::flip_loop(d, t, &o, &bm, &ctx);
             self.put_downloads(dls);

@@ -141,7 +141,7 @@ MANUAL = [
     ("下载时插 USB", "测完后拔掉 USB，在哔咔里开始下载一部漫画，再插上电脑选“传输文件”，过一会儿拔掉",
      "插着时不死机，拔掉后下载接着走，已下载里能看"),
     ("看截图", "打开输出文件夹里的截图",
-     "shelf-finished：第 10 卷标着“读完”；kindle-home：是 Kindle 自己的主页；page-*：没有残影、白边裁得对；"
+     "shelf-finished：第 10 卷标着“读完”；last-page-note：底下有“读完了：这是这个文件夹的最后一本”；kindle-home：是 Kindle 自己的主页；page-*：没有残影、白边裁得对；"
      "crop-*：前 9 页画面一样大、第 9 页左边没有黑条、最后两张各是跨页的完整一半"),
 ]
 
@@ -1478,6 +1478,11 @@ def main(argv=None):
                 t = app.mark()
                 app.tap(150, 900)
                 app.wait(rf"^page {want}(\.\d)?/3 ", after=t)
+            # The last book of the folder: a turn past its last page says so first.
+            t = app.mark()
+            app.tap(150, 900)
+            app.wait(r"^end note$", after=t)
+            app.shot("last-page-note")
             time.sleep(0.5)
             journal = out(f"cat {DEV_DIR}/progress.txt.journal 2>/dev/null || true")
             if "第 10 卷.cbz" not in journal:
