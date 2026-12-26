@@ -50,6 +50,7 @@ pub const ITEMS: &[Item] = &[
     Item {
         key: "shelfdelete", label: "书架上删书", choices: &[("off", "关"), ("on", "长按一本书可以删除")]
     },
+    Item { key: "invert", label: "反色", choices: &[("off", "关"), ("on", "黑底白画（夜间）")] },
 ];
 
 /// The quantizer a stored "dither" value stands for.
@@ -156,9 +157,20 @@ impl Settings {
         ITEMS[i].choices[self.sel[i]].1
     }
 
+    /// Setting `key` to `value` (one of its choices), saved at once.
+    pub fn set(&mut self, key: &str, value: &str) -> Result<(), String> {
+        let i = ITEMS.iter().position(|it| it.key == key).ok_or(format!("no setting {key}"))?;
+        self.sel[i] = ITEMS[i].choices.iter().position(|c| c.0 == value).ok_or(format!("{key}: no {value}"))?;
+        self.save()
+    }
+
     /// Next choice of item `i`, saved at once (see `atomic::write`).
     pub fn cycle(&mut self, i: usize) -> Result<(), String> {
         self.sel[i] = (self.sel[i] + 1) % ITEMS[i].choices.len();
+        self.save()
+    }
+
+    fn save(&self) -> Result<(), String> {
         let body: String =
             ITEMS.iter().zip(&self.sel).map(|(it, &j)| format!("{}={}\n", it.key, it.choices[j].0)).collect();
         crate::atomic::write(&self.path, body.as_bytes()).map_err(|e| format!("{}: {e}", self.path.display()))
@@ -177,6 +189,7 @@ impl Settings {
         o.strip = self.value("strip") == "on";
         o.crop = self.value("crop") == "on";
         o.page_number = self.value("pagenum") == "on";
+        o.invert = self.value("invert") == "on";
     }
 
     /// How to turn pages, for the home screen.

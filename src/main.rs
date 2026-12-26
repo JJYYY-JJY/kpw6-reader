@@ -188,6 +188,8 @@ struct Opts {
     crops: Option<std::path::PathBuf>,
     /// A small "N/M" (file N of M) in the bottom-right corner of each page (设置 → 页码).
     page_number: bool,
+    /// Pages shown inverted, light on dark (设置 → 反色; the reading menu switches it).
+    invert: bool,
 }
 
 /// Where `flip` remembers reading positions (under /mnt/us: the only place the app writes).
@@ -227,6 +229,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         out: None,
         crops: None,
         page_number: false,
+        invert: false,
     };
     let mut it = args.iter();
     let val = |it: &mut std::slice::Iter<String>, k: &str| it.next().cloned().ok_or(format!("{k} needs a value"));
@@ -259,6 +262,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             }
             "--no-crop" => o.crop = false,
             "--page-number" => o.page_number = true,
+            "--invert" => o.invert = true,
             "--no-levels" => o.levels = false,
             "--luma" => o.color = false,
             "--sharpen" => {
@@ -1243,12 +1247,53 @@ const MAX_JOBS: usize = 2;
 trait Screen {
     /// Show `g` centred; returns the refresh time in ms.
     fn present(&mut self, g: &Gray, wfm: u8, flash: bool, hw_dither: bool) -> Result<f64, String>;
+
+    /// [`Screen::present`], the screen around `g` filled with `bg` (black when inverted).
+    fn present_on(&mut self, g: &Gray, bg: u8, wfm: u8, flash: bool, hw_dither: bool) -> Result<f64, String> {
+        let _ = bg;
+        self.present(g, wfm, flash, hw_dither)
+    }
 }
 
 impl Screen for Display {
     fn present(&mut self, g: &Gray, wfm: u8, flash: bool, hw_dither: bool) -> Result<f64, String> {
-        self.show_centered(g);
+        self.present_on(g, 0xFF, wfm, flash, hw_dither)
+    }
+
+    fn present_on(&mut self, g: &Gray, bg: u8, wfm: u8, flash: bool, hw_dither: bool) -> Result<f64, String> {
+        self.fill(bg);
+        self.blit(g, self.w().saturating_sub(g.w) / 2, self.h().saturating_sub(g.h) / 2);
         Ok(self.refresh(0, 0, 0, 0, wfm, flash, hw_dither).map_err(|e| e.to_string())?.complete_ms)
+    }
+}
+
+/// Light on dark (反色), in place: at display time only, never on a page kept made or on disk.
+fn invert(g: &mut Gray) {
+    for v in g.px.iter_mut() {
+        *v = !*v;
+    }
+}
+
+/// How dark (‰ black) a page made `dark` looks on the screen, inverted or not: what the flash
+/// after a heavy-black page goes by.
+fn shown_dark(dark: u32, inverted: bool) -> u32 {
+    if inverted {
+        1000u32.saturating_sub(dark)
+    } else {
+        dark
+    }
+}
+
+/// Pages shown inverted flash every this many at most, whatever 全屏刷新 says: the one place
+/// to change it once ghosting has been seen on the Kindle (None: as the setting).
+const INVERTED_FLASH_EVERY: Option<u32> = None;
+
+/// How often (pages) to flash: 全屏刷新's `setting`, or less far apart when inverted
+/// ([`INVERTED_FLASH_EVERY`]).
+fn flash_every(setting: u32, inverted: bool) -> u32 {
+    match INVERTED_FLASH_EVERY {
+        Some(n) if inverted => n.min(setting),
+        _ => setting,
     }
 }
 
@@ -1336,6 +1381,8 @@ struct Reader<'a> {
     failed_ahead: HashMap<usize, Instant>,
     /// For the page number (`Opts::page_number`), loaded the first time it is drawn.
     fonts: Option<ui::Fonts>,
+    /// Shown inverted (`Opts::invert`, switched from the reading menu while reading).
+    invert: bool,
 }
 
 impl<'a> Reader<'a> {
@@ -1365,6 +1412,7 @@ impl<'a> Reader<'a> {
             screen: 0,
             shown: Gray { w: 0, h: 0, px: Vec::new() },
             fonts: None,
+            invert: o.invert,
         }
     }
 
@@ -1588,13 +1636,17 @@ impl<'a> Reader<'a> {
                 }
             }
         }
-        let (g, dark) = (&self.shown, packed.dark);
+        if self.invert {
+            invert(&mut self.shown);
+        }
+        let (g, dark) = (&self.shown, shown_dark(packed.dark, self.invert));
         // Flash every N pages, or when leaving a heavy-black page for a much lighter one (ghosting).
+        let every = flash_every(o.flash_every, self.invert);
         let flash = force_flash
-            || self.since_flash.saturating_add(1) >= o.flash_every
+            || self.since_flash.saturating_add(1) >= every
             || (self.prev_dark > 200 && dark + 150 < self.prev_dark);
-        let refresh_ms =
-            d.present(g, if flash { wfm_by_name("GC16").unwrap() } else { self.wfm }, flash, o.hw_dither)?;
+        let wfm = if flash { wfm_by_name("GC16").unwrap() } else { self.wfm };
+        let refresh_ms = d.present_on(g, if self.invert { 0 } else { 0xFF }, wfm, flash, o.hw_dither)?;
         self.since_flash = if flash { 0 } else { self.since_flash.saturating_add(1) };
         self.prev_dark = dark;
         let part = if pages.total > 1 { format!(".{}", p.1 + 1) } else { String::new() };
@@ -1621,8 +1673,12 @@ impl<'a> Reader<'a> {
     }
 
     /// Show a zoomed view (a flash going in; leaving, the page is shown with a flash again).
-    fn present_zoom(&self, d: &mut dyn Screen, g: &Gray, flash: bool) -> Result<f64, String> {
-        d.present(g, if flash { wfm_by_name("GC16").unwrap() } else { self.wfm }, flash, self.o.hw_dither)
+    fn present_zoom(&self, d: &mut dyn Screen, g: &mut Gray, flash: bool) -> Result<f64, String> {
+        if self.invert {
+            invert(g);
+        }
+        let bg = if self.invert { 0 } else { 0xFF };
+        d.present_on(g, bg, if flash { wfm_by_name("GC16").unwrap() } else { self.wfm }, flash, self.o.hw_dither)
     }
 
     /// Keep the cache under CACHE_BYTES (long strips make many pages per file): drop the files
@@ -1737,6 +1793,7 @@ fn cmd_flip(o: &Opts) -> Result<(), String> {
             parts: &[],
             end_note: None,
             time_file: None,
+            on_invert: None,
         },
     )?;
     Ok(())
@@ -1764,6 +1821,8 @@ struct ReadCtx<'a> {
     end_note: Option<&'a str>,
     /// Where how long was read is kept ([`readtime`]); None: not kept.
     time_file: Option<&'a Path>,
+    /// 反色 switched in the reading menu: told the new state, to keep it (None: not kept).
+    on_invert: Option<&'a dyn Fn(bool)>,
 }
 
 /// What a forward turn on the last page does ([`ReadCtx::end_note`], `warned`: it was said
@@ -1936,8 +1995,8 @@ fn flip_loop(d: &mut Display, t: &mut TouchDevice, o: &Opts, bm: &Bookmark, ctx:
                     let along = |d: i64, big: bool| if big { -(d.signum() as f64) / 2.0 } else { 0.0 };
                     z.pan(along(dx, ax && dx.abs() >= dy.abs() / 2), along(dy, ay && dy.abs() >= dx.abs() / 2), w, h);
                     let t1 = Instant::now();
-                    let g = z.render(w, h, o);
-                    let ms = r.present_zoom(d, &g, false)?;
+                    let mut g = z.render(w, h, o);
+                    let ms = r.present_zoom(d, &mut g, false)?;
                     outln!(
                         "zoom pan to {:.0},{:.0} ({:.0} ms + refresh {ms:.0} ms)",
                         z.cx,
@@ -1966,8 +2025,8 @@ fn flip_loop(d: &mut Display, t: &mut TouchDevice, o: &Opts, bm: &Bookmark, ctx:
                     let plan = r.cache.get(&cur.0).and_then(|m| m.plan.clone());
                     match Zoom::new(o, cur.0, cur.1, fx, fy, w, h, plan.as_deref()) {
                         Ok(mut z) => {
-                            let g = z.render(w, h, o);
-                            let ms = r.present_zoom(d, &g, true)?;
+                            let mut g = z.render(w, h, o);
+                            let ms = r.present_zoom(d, &mut g, true)?;
                             outln!(
                                 "zoom {}.{} at {:.0},{:.0} ({:.0} ms + refresh {ms:.0} ms)",
                                 z.file + 1,
@@ -2000,6 +2059,7 @@ fn flip_loop(d: &mut Display, t: &mut TouchDevice, o: &Opts, bm: &Bookmark, ctx:
                         flip_dir: ctx.flip_dir,
                         marks: marked.as_deref(),
                         parts: ctx.parts,
+                        invert: r.invert,
                     };
                     let page_name = names.get(cur.0).cloned().unwrap_or_default();
                     let mut mark = || {
@@ -2010,6 +2070,15 @@ fn flip_loop(d: &mut Display, t: &mut TouchDevice, o: &Opts, bm: &Bookmark, ctx:
                         menu::Out::Quit => return Ok(Outcome::Quit),
                         menu::Out::Chapter(next) => return Ok(Outcome::Chapter(next)),
                         menu::Out::Goto(i) => return Ok(Outcome::Goto(i)),
+                        menu::Out::Invert => {
+                            // The page made stays; shown again the other way, with a flash.
+                            r.invert = !r.invert;
+                            outln!("invert {}", if r.invert { "on" } else { "off" });
+                            if let Some(save) = ctx.on_invert {
+                                save(r.invert);
+                            }
+                            r.show(d, cur, heading, true)?;
+                        }
                         menu::Out::Direction => {
                             // Opened again on the same page, after the switch: kept from here.
                             bm.save(o, cur);
@@ -3217,6 +3286,76 @@ mod tests {
         }
         s.apply(&mut o);
         assert!(o.page_number);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 反色: at display time only, the page dark and the screen around it too, its page number
+    /// with it; the pages made (and the files on disk) as they were, so switching back shows
+    /// them again without making them again. Off unless asked; the setting reaches the reader.
+    #[test]
+    fn inverted_reading_is_done_at_display_time() {
+        let dir = std::env::temp_dir().join(format!("kpw6-invert-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let files: Vec<String> = (1..=3)
+            .map(|i| {
+                let f = dir.join(format!("{i:02}.png"));
+                ui::write_png(&Gray { w: 600, h: 800, px: vec![64; 600 * 800] }, f.to_str().unwrap()).unwrap();
+                f.to_str().unwrap().to_string()
+            })
+            .collect();
+        struct Seen(Gray, u8);
+        impl Screen for Seen {
+            fn present(&mut self, g: &Gray, _: u8, _: bool, _: bool) -> Result<f64, String> {
+                (self.0, self.1) = (g.clone(), 255);
+                Ok(0.0)
+            }
+            fn present_on(&mut self, g: &Gray, bg: u8, _: u8, _: bool, _: bool) -> Result<f64, String> {
+                (self.0, self.1) = (g.clone(), bg);
+                Ok(0.0)
+            }
+        }
+        let mut args = files.clone();
+        args.extend(["--no-crop".to_string(), "--dither".into(), "none".into(), "--page-number".into()]);
+        let o = parse(&args).unwrap();
+        assert!(!o.invert, "off unless asked");
+        let d = &mut Seen(Gray { w: 0, h: 0, px: Vec::new() }, 0);
+        let mut r = Reader::new(&o, 1272, 1696);
+        r.show(d, (1, 0), true, false).unwrap();
+        // (As made: the pipeline's levels move the gray a little.)
+        let v0 = d.0.px[0];
+        assert!(d.0.px[..d.0.w * 600].iter().all(|&v| v == v0) && d.1 == 255);
+        let made = |r: &Reader| {
+            let mut g = Gray { w: 0, h: 0, px: Vec::new() };
+            r.cache[&1].get(0).unwrap().unpack_into(&mut g);
+            g.px[0]
+        };
+        r.invert = true;
+        r.show(d, (1, 0), true, true).unwrap();
+        assert_eq!((d.0.px[0], d.1), (255 - v0, 0), "the page and the screen around it dark");
+        let (w, h) = (d.0.w, d.0.h);
+        let corner_dark = (h - 60..h)
+            .flat_map(|y| (w - 160..w).map(move |x| (x, y)))
+            .filter(|&(x, y)| d.0.px[y * w + x] < 40)
+            .count();
+        assert!(corner_dark > 1000, "the page number's box inverted with it: {corner_dark}");
+        assert_eq!(made(&r), v0, "the page made is kept as it was");
+        // A zoomed view (a long press) too.
+        let mut z = Gray { w: 1272, h: 1696, px: vec![v0; 1272 * 1696] };
+        r.present_zoom(d, &mut z, true).unwrap();
+        assert_eq!((d.0.px[0], d.1), (255 - v0, 0), "zoomed in, inverted as well");
+        r.invert = false;
+        r.show(d, (1, 0), true, true).unwrap();
+        assert_eq!((d.0.px[0], d.1), (v0, 255));
+        assert_eq!(shown_dark(300, false), 300);
+        assert_eq!(shown_dark(300, true), 700);
+        // The setting.
+        let mut o = parse(&files).unwrap();
+        let mut s = settings::Settings::load(&dir);
+        assert_eq!(s.value("invert"), "off");
+        s.set("invert", "on").unwrap();
+        settings::Settings::load(&dir).apply(&mut o);
+        assert!(o.invert, "saved and applied");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

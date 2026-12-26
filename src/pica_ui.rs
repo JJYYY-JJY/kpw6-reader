@@ -3229,6 +3229,12 @@ impl App {
         }
     }
 
+    /// 反色 as the reading menu left it (saved there): for the settings screen and the next book.
+    fn sync_invert(&mut self) {
+        self.settings = Settings::load(&self.dir);
+        self.o.invert = self.settings.value("invert") == "on";
+    }
+
     /// The home screen's line of how long was read ([`crate::readtime::Tally::line`]); None
     /// when nothing was read in the last 7 days, or 阅读时长 is off.
     fn time_line(&self) -> Option<String> {
@@ -3819,6 +3825,7 @@ impl App {
         };
         let again = self.read_again(&only[k]);
         let r = self.local_loop(&mut d, &mut t, &only, k, again);
+        self.sync_invert();
         self.d = Some(d);
         self.t = Some(t);
         self.shown = None;
@@ -3842,8 +3849,18 @@ impl App {
         // is turned, as for the next book that reading on opens.
         let mut from_start = again;
         let mut gen = crate::warm_reset();
+        // 反色 switched in the reading menu: kept, and for the next book too.
+        let inverted = std::cell::Cell::new(self.o.invert);
+        let sdir = self.dir.clone();
+        let save_invert = |on: bool| {
+            inverted.set(on);
+            if let Err(e) = Settings::load(&sdir).set("invert", if on { "on" } else { "off" }) {
+                elog!("反色 not saved: {e}");
+            }
+        };
         loop {
             let b = &books[i];
+            self.o.invert = inverted.get();
             let mut o = self.o.clone();
             o.crops = Some(crate::steady::beside(Path::new(&self.state)));
             o.files = vec![b.arg()];
@@ -3878,6 +3895,7 @@ impl App {
             let busy = || dls.busy();
             let time_file = self.dir.join(crate::readtime::FILE);
             let ctx = crate::ReadCtx {
+                on_invert: Some(&save_invert),
                 stop_at_end: true,
                 title: &b.name,
                 chapters: &names,
@@ -5146,6 +5164,7 @@ impl App {
             return Err("没有屏幕（shot 模式不能阅读）".into());
         };
         let r = self.read_loop(&mut d, &mut t, &comic, &orders, &labels, order);
+        self.sync_invert();
         self.d = Some(d);
         self.t = Some(t);
         self.shown = None;
@@ -5203,6 +5222,15 @@ impl App {
         let mut from_start = false;
         // Pages made ahead before (with settings that may have changed since) are dropped.
         let mut gen = crate::warm_reset();
+        // 反色 switched in the reading menu: kept, and for the next chapter too.
+        let inverted = std::cell::Cell::new(self.o.invert);
+        let sdir = self.dir.clone();
+        let save_invert = |on: bool| {
+            inverted.set(on);
+            if let Err(e) = Settings::load(&sdir).set("invert", if on { "on" } else { "off" }) {
+                elog!("反色 not saved: {e}");
+            }
+        };
         loop {
             let r = self.draw_busy(&format!("正在打开第 {order} 话…"));
             let _ = push_rect(d, &self.canvas, r, "DU", false);
@@ -5212,6 +5240,7 @@ impl App {
                 return Err(format!("第 {order} 话没有图片"));
             }
             pica_cli::touch_chapter(&self.dir, id, order);
+            self.o.invert = inverted.get();
             let mut o = self.o.clone();
             o.crops = Some(crate::steady::beside(Path::new(&self.state)));
             o.files = vec![format!("pica:{id}:{order}")];
@@ -5247,6 +5276,7 @@ impl App {
             let busy = || dls.busy();
             let time_file = self.dir.join(crate::readtime::FILE);
             let ctx = crate::ReadCtx {
+                on_invert: Some(&save_invert),
                 busy: &busy,
                 stop_at_end: true,
                 title: &format!(
