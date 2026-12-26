@@ -2892,7 +2892,12 @@ impl App {
                             "CBZ"
                         };
                         let at = kept.progress(it, &table).map(|(p, _)| format!(" · 读到 {p}")).unwrap_or_default();
-                        (format!("{what} · {n} 页{at}"), format!("local:{}", it.arg()))
+                        let meta = if what == "EPUB" && kept.mostly_text(it) {
+                            format!("EPUB · {n} 页插图 · 正文看不了{at}")
+                        } else {
+                            format!("{what} · {n} 页{at}")
+                        };
+                        (meta, format!("local:{}", it.arg()))
                     }
                 };
                 Comic {
@@ -6894,7 +6899,8 @@ mod tests {
     }
 
     /// A CBZ whose pictures carry a password, or are packed in a way not read here, says so on
-    /// the shelf, and so does a text EPUB (a novel); tapped, it says what to do.
+    /// the shelf, and so does a text EPUB (a novel); tapped, it says what to do. A novel with
+    /// many illustrations opens as them, and its line says the text is not shown.
     #[test]
     fn a_locked_or_oddly_packed_cbz_says_why_on_the_shelf() {
         if Fonts::for_test().is_none() {
@@ -6920,12 +6926,16 @@ mod tests {
         }
         std::fs::write(shelf.join("b.cbz"), &bz).unwrap();
         std::fs::write(shelf.join("c.epub"), crate::book::tests::epub_of(12, 1)).unwrap();
+        std::fs::write(shelf.join("d.epub"), crate::book::tests::epub_of(20, 30)).unwrap();
         let mut a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
         a.no_covers = true;
         a.open_shelf(&shelf, "本地漫画").unwrap();
         let Some(View::List(l)) = a.stack.last() else { panic!("no shelf") };
         let rows: Vec<String> = l.items.iter().map(|c| c.author.clone()).collect();
-        assert_eq!(rows, ["打不开（有密码）", "打不开（压缩方式读不了）", "打不开（文字书）"]);
+        assert_eq!(
+            rows,
+            ["打不开（有密码）", "打不开（压缩方式读不了）", "打不开（文字书）", "EPUB · 30 页插图 · 正文看不了"]
+        );
         let e = a.act(Act::Open(2)).err().unwrap();
         assert_eq!(e, format!("「c」打不开：{}。", crate::book::TEXT_EPUB_NOTE));
         let e = a.act(Act::Open(0)).err().unwrap();

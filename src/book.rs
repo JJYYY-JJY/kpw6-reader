@@ -387,6 +387,14 @@ impl Page {
 
 /// Pages from every argument, in order.
 pub fn open(args: &[String]) -> Result<Vec<Page>, String> {
+    open_noting(args).map(|o| o.0)
+}
+
+/// As [`open`], and whether any of the books is an EPUB that opens as its pictures though it is
+/// mostly text (a light novel with many illustrations, [`Spine::is_illustrated`]): its text is
+/// not shown. Found from the same reading of its spine.
+pub fn open_noting(args: &[String]) -> Result<(Vec<Page>, bool), String> {
+    let mut text = false;
     let mut pages = Vec::new();
     for a in args {
         let p = Path::new(a);
@@ -448,6 +456,7 @@ pub fn open(args: &[String]) -> Result<Vec<Page>, String> {
             if spine.as_ref().is_some_and(Spine::is_text) {
                 return Err(format!("{a}: {TEXT_EPUB_NOTE}"));
             }
+            text |= spine.as_ref().is_some_and(Spine::is_illustrated);
             let entries = match spine.map(|s| s.pages).filter(|p| !p.is_empty()) {
                 Some(names) => {
                     let mut by_name: std::collections::HashMap<String, Entry> =
@@ -468,7 +477,7 @@ pub fn open(args: &[String]) -> Result<Vec<Page>, String> {
             return Err(format!("{a}: no JPEG, WebP, PNG or GIF pages"));
         }
     }
-    Ok(pages)
+    Ok((pages, text))
 }
 
 /// Why none of an archive's pictures can be read here, in plain words with what to do: they are
@@ -961,6 +970,13 @@ impl Spine {
     /// comic's contents page or afterword is not enough.
     fn is_text(&self) -> bool {
         self.text >= 3 && self.text * 2 > self.docs
+    }
+
+    /// A light novel with many illustrations: not a text book (it opens, as its pictures), but a
+    /// quarter of its spine or more is prose, a few chapters at least. A comic's few pages of
+    /// text are not.
+    fn is_illustrated(&self) -> bool {
+        !self.is_text() && self.text >= 3 && self.text * 4 > self.docs
     }
 }
 
@@ -2424,6 +2440,24 @@ pub(crate) mod tests {
         std::fs::write(&comic, epub_of(2, 20)).unwrap();
         assert_eq!(open(&[comic.to_string_lossy().into_owned()]).unwrap().len(), 20);
         assert_eq!(unreadable(&comic), None);
+    }
+
+    /// A light novel with many illustrations opens as its pictures (most of its spine is not
+    /// prose), but is known to be mostly text, for the shelf to say only its pictures show. A
+    /// comic with a few pages of text is not.
+    #[test]
+    fn an_illustrated_novel_is_known_to_be_mostly_text() {
+        let d = tmpdir("illustrated-epub");
+        let novel = d.join("novel.epub");
+        std::fs::write(&novel, epub_of(20, 30)).unwrap();
+        let (pages, text) = open_noting(&[novel.to_string_lossy().into_owned()]).unwrap();
+        assert_eq!((pages.len(), text), (30, true));
+        let comic = d.join("comic.epub");
+        std::fs::write(&comic, epub_of(4, 200)).unwrap();
+        assert!(!open_noting(&[comic.to_string_lossy().into_owned()]).unwrap().1);
+        let cbz = d.join("a.cbz");
+        std::fs::write(&cbz, zip(&[("1.png", b"a", false)])).unwrap();
+        assert!(!open_noting(&[cbz.to_string_lossy().into_owned()]).unwrap().1);
     }
 
     #[test]

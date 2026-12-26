@@ -205,8 +205,8 @@ pub fn scan(dir: &Path) -> Result<Vec<Item>, String> {
 
 /// The first line of what [`Kept`] writes: what an older version wrote (its pages in another
 /// order: cover pages first in their folders since #402, back covers last since #406, the
-/// Japanese names of both since #412) is not used.
-const KEPT_HEADER: &str = "#kept 4\n";
+/// Japanese names of both since #412; no mark for a mostly text book before #426) is not used.
+const KEPT_HEADER: &str = "#kept 5\n";
 
 /// How many books [`Kept`] keeps (the ones listed last).
 const COUNTS_KEPT: usize = 5000;
@@ -219,6 +219,8 @@ struct KeptBook {
     mtime: u128,
     pages: usize,
     id: String,
+    /// An EPUB that opens as its pictures though it is mostly text ([`book::open_noting`]).
+    text: bool,
     /// (hash of the saved place, the page it falls on, 0-based, if any).
     place: Option<(u64, Option<usize>)>,
     /// When it was listed: the ones listed last are kept first.
@@ -262,8 +264,8 @@ fn place_hash(saved: &crate::progress::Saved) -> u64 {
 
 impl Kept {
     /// What `file` keeps (nothing when it is missing, unreadable or written by an older
-    /// version). After KEPT_HEADER, lines are "size TAB mtime TAB pages TAB id TAB place TAB
-    /// path", place "hash:page" ("hash:-" when it falls on no page, "-" when not found yet).
+    /// version). After KEPT_HEADER, lines are "size TAB mtime TAB pages TAB id TAB text TAB
+    /// place TAB path" (text "t" for a mostly text book, else "-"), place "hash:page" ("hash:-" when it falls on no page, "-" when not found yet).
     pub fn load(file: &Path) -> Kept {
         let text = crate::atomic::read_text(file).unwrap_or_default();
         // What an older version kept (another page order, so other places and ids) is dropped.
@@ -271,12 +273,21 @@ impl Kept {
         let n = text.lines().count() as u64;
         let mut books = std::collections::HashMap::new();
         for (i, l) in text.lines().enumerate() {
-            let f: Vec<&str> = l.splitn(6, '\t').collect();
-            let [len, mtime, pages, id, place, path] = f[..] else { continue };
+            let f: Vec<&str> = l.splitn(7, '\t').collect();
+            let [len, mtime, pages, id, text, place, path] = f[..] else { continue };
+            let text = text == "t";
             let (Ok(len), Ok(mtime), Ok(pages)) = (len.parse(), mtime.parse(), pages.parse()) else { continue };
             let place = place.split_once(':').and_then(|(h, at)| Some((h.parse().ok()?, at.parse().ok())));
             let used = n - i as u64;
-            books.entry(path.to_string()).or_insert(KeptBook { len, mtime, pages, id: id.to_string(), place, used });
+            books.entry(path.to_string()).or_insert(KeptBook {
+                len,
+                mtime,
+                pages,
+                id: id.to_string(),
+                text,
+                place,
+                used,
+            });
         }
         Kept { file: file.to_path_buf(), books, names: Default::default(), opened: 0, tick: n, changed: false }
     }
@@ -291,8 +302,9 @@ impl Kept {
         let fresh = self.books.get(&key).is_some_and(|b| (b.len, b.mtime) == (len, mtime));
         if !fresh {
             self.opened += 1;
-            let pages = book::open(std::slice::from_ref(&key)).ok().filter(|p| !p.is_empty())?;
-            let b = KeptBook { len, mtime, pages: pages.len(), id: book::identity(&pages), place: None, used: tick };
+            let (pages, text) = book::open_noting(std::slice::from_ref(&key)).ok().filter(|o| !o.0.is_empty())?;
+            let b =
+                KeptBook { len, mtime, pages: pages.len(), id: book::identity(&pages), text, place: None, used: tick };
             self.names.insert(key.clone(), pages.iter().map(book::Page::name).collect());
             self.books.insert(key.clone(), b);
             self.changed = true;
@@ -346,6 +358,12 @@ impl Kept {
         at.map(|f| (f + 1, total))
     }
 
+    /// Whether the book file of `item` opens as its pictures though it is mostly text
+    /// ([`book::open_noting`]), as kept.
+    pub fn mostly_text(&mut self, item: &Item) -> bool {
+        !item.path.is_dir() && self.book(&item.path).is_some_and(|b| b.text)
+    }
+
     /// Writes what is kept, if anything changed: the books listed last first, up to
     /// COUNTS_KEPT.
     pub fn save(&mut self) {
@@ -362,7 +380,8 @@ impl Kept {
                     Some((h, None)) => format!("{h}:-"),
                     None => "-".into(),
                 };
-                format!("{}\t{}\t{}\t{}\t{place}\t{path}\n", b.len, b.mtime, b.pages, b.id)
+                let text = if b.text { "t" } else { "-" };
+                format!("{}\t{}\t{}\t{}\t{text}\t{place}\t{path}\n", b.len, b.mtime, b.pages, b.id)
             }))
             .collect();
         match crate::atomic::write(&self.file, out.as_bytes()) {
@@ -887,11 +906,11 @@ mod tests {
         // What an older version wrote (no header: other page order) is not used; many lines
         // are cut to COUNTS_KEPT.
         let (len, t) = stamp(&other.join("c.cbz")).unwrap();
-        let line = format!("{len}\t{t}\t7\tid\t-\t{}\n", p(&other, "c.cbz"));
+        let line = format!("{len}\t{t}\t7\tid\t-\t-\t{}\n", p(&other, "c.cbz"));
         std::fs::write(&counts, &line).unwrap();
         assert_eq!(kinds(&other), [Kind::Book(2)], "counted again");
         let mut many = format!("{KEPT_HEADER}{line}");
-        many += &(0..COUNTS_KEPT + 10).map(|i| format!("1\t1\t1\tid\t-\t/gone/{i}.cbz\n")).collect::<String>();
+        many += &(0..COUNTS_KEPT + 10).map(|i| format!("1\t1\t1\tid\t-\t-\t/gone/{i}.cbz\n")).collect::<String>();
         std::fs::write(&counts, many).unwrap();
         assert_eq!(kinds(&other), [Kind::Book(7)], "taken from the kept line");
         std::fs::write(other.join("c.cbz"), &three).unwrap();
