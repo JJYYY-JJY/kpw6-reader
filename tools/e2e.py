@@ -44,6 +44,7 @@ EXPECTED_MIN = 15
 # The 页码 row of the settings (its place in settings::ITEMS).
 PAGENUM = 10
 READTIME = 11
+SHELFDELETE = 12
 W, H = 1272, 1696
 
 
@@ -125,6 +126,7 @@ NAMES = {
     "local shelf": "本地书架",
     "shelf search + finished + journal": "书架搜索、读完标记、进度日志",
     "long reading": "长时间阅读的内存",
+    "delete a book": "书架上删书（只删自己拷进去的那本）",
     "settings": "设置",
     "downloads": "下载",
     "wifi off and on": "Wi-Fi 关了再开",
@@ -142,7 +144,7 @@ MANUAL = [
     ("下载时插 USB", "测完后拔掉 USB，在哔咔里开始下载一部漫画，再插上电脑选“传输文件”，过一会儿拔掉",
      "插着时不死机，拔掉后下载接着走，已下载里能看"),
     ("看截图", "打开输出文件夹里的截图",
-     "shelf-finished：第 10 卷标着“读完”；last-page-note：底下有“读完了：这是这个文件夹的最后一本”；home-folder-done：继续阅读写着“读完了”；home：标题旁有时间和电量，和 Kindle 自己显示的电量差不多；toc-jump：第12話标成灰色，顶上写“没有第 12.5 话，最近的是…”；comic-jump：第30話标成灰色，列表上面写“第30話”；home-ltr：继续阅读下面有一行小字“今天读了…”；kindle-home：是 Kindle 自己的主页；page-*：没有残影、白边裁得对；"
+     "shelf-finished：第 10 卷标着“读完”；last-page-note：底下有“读完了：这是这个文件夹的最后一本”；home-folder-done：继续阅读写着“读完了”；home：标题旁有时间和电量，和 Kindle 自己显示的电量差不多；toc-jump：第12話标成灰色，顶上写“没有第 12.5 话，最近的是…”；comic-jump：第30話标成灰色，列表上面写“第30話”；home-ltr：继续阅读下面有一行小字“今天读了…”；delete-ask：写着书名、文件夹、大小，确认删除不在手指按的地方；kindle-home：是 Kindle 自己的主页；page-*：没有残影、白边裁得对；"
      "crop-*：前 9 页画面一样大、第 9 页左边没有黑条、最后两张各是跨页的完整一半"),
 ]
 
@@ -1579,6 +1581,57 @@ def main(argv=None):
             app.wait(r"^folder done$", after=at)
             app.tap_act("Back", "home")
 
+        def shelf_delete():
+            # 书架上删书 (off unless turned on): on, a long press on a book asks, and only 确认删除,
+            # a while after, deletes. Tried on a book this check copies in itself, nothing else.
+            app.tap_act("Settings", "settings")
+            at = app.mark()
+            app.tap_act(f"Toggle({SHELFDELETE})", "settings")
+            app.wait(r"^setting shelfdelete=on$", after=at)
+            app.tap_act("Back", "home")
+            mine = f"{DEV_DIR}/shelf/要删的书.cbz"
+            out(f"cp '{DEV_DIR}/shelf/系列 A/第 1 卷.cbz' '{mine}' && touch -d '2001-01-01' '{mine}'")
+            before = out(f"ls {DEV_DIR}/shelf | wc -l").strip()
+            app.tap_act("Shelf", "list")
+            # By 新拷入 it is the first row.
+            at = app.mark()
+            app.tap_act("Sort", "list")
+            app.tap_act("Sort", "list")
+            text, end = app.wait(r"^shelf arrived: .+$", after=at)
+            order = text[text.rfind("\n", 0, end) + 1 : end].split(": ", 1)[1].split(" | ")
+            if order[0] != "要删的书":
+                raise Fail(f"the book to delete is not first by 新拷入: {order}")
+
+            def hold_first():
+                x, y, w, hh = app.hits()["Open(0)"]
+                at = app.mark()
+                app.send(f"hold {x + w // 2} {y + hh // 2} 900")
+                app.wait(r"^delete ask 要删的书\.cbz \(\d+ bytes\)$", after=at)
+                app.wait(r"^screen delete$", after=at)
+
+            hold_first()
+            app.shot("delete-ask")
+            app.tap_act("Back", "list")
+            if out(f"test -f '{mine}' && echo here").strip() != "here":
+                raise Fail("取消 deleted the book")
+            hold_first()
+            time.sleep(1.2)
+            at = app.mark()
+            app.tap_act("ConfirmDelete", "list")
+            app.wait(r"^deleted 要删的书\.cbz$", after=at)
+            after = out(f"ls {DEV_DIR}/shelf | wc -l").strip()
+            if out(f"test -e '{mine}' && echo here").strip() or int(after) != int(before) - 1:
+                raise Fail(f"after the delete: the book still there, or {before} files became {after}")
+            at = app.mark()
+            app.tap_act("Sort", "list")
+            app.wait(r"^sort name$", after=at)
+            app.tap_act("Back", "home")
+            app.tap_act("Settings", "settings")
+            at = app.mark()
+            app.tap_act(f"Toggle({SHELFDELETE})", "settings")
+            app.wait(r"^setting shelfdelete=off$", after=at)
+            app.tap_act("Back", "home")
+
         def long_reading():
             # Volume 1 back and forth, a.turns page turns: how much memory the app holds before
             # and after, and how long each turn takes.
@@ -1698,7 +1751,7 @@ def main(argv=None):
         else:
             steps = [("start", start), ("ranking + swipe", ranking), ("comic", comic_page), ("fav, author, tag, download", comic_extras), ("read + back", read),
                          ("next chapter", next_chapter), ("continue", resume), ("categories", categories), ("local shelf", local_shelf),
-                         ("shelf search + finished + journal", shelf_more), ("long reading", long_reading), ("settings", settings),
+                         ("shelf search + finished + journal", shelf_more), ("long reading", long_reading), ("settings", settings), ("delete a book", shelf_delete),
                          ("downloads", downloads), ("wifi off and on", wifi_off_and_on), ("search", search), ("login screen", login), ("quit", quit_),
                          ("crop pages", crop_pages), ("kindle ui back", kindle_ui_back)]
 

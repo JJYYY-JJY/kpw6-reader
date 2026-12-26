@@ -151,6 +151,17 @@ impl Marks {
 
     /// This book's marks `ours` (page names), first (the ones kept when there are too many),
     /// then the other books' lines.
+    /// Forget the book's marks (it was deleted); nothing written when it has none.
+    pub fn forget(&self) -> Result<(), String> {
+        let lines = self.lines();
+        let mine = self.mine(&lines);
+        if !mine.contains(&true) {
+            return Ok(());
+        }
+        let others = lines.into_iter().zip(mine).filter(|(_, m)| !m).map(|(l, _)| l).collect();
+        self.write(&[], others)
+    }
+
     fn write(&self, ours: &[String], others: Vec<String>) -> Result<(), String> {
         let mut out: Vec<String> = ours.iter().map(|n| format!("{}\t{}\t{n}", self.key, self.id)).collect();
         out.extend(others);
