@@ -1571,6 +1571,43 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// What 新拷入 keeps (shelf-arrived.tsv) when it is damaged: a flipped byte in a book's
+    /// line still knows that book (by what it is made of), a line cut short by a power cut costs
+    /// only itself, and a book copied in since is still new.
+    #[test]
+    fn a_damaged_arrival_file_makes_no_old_book_new() {
+        let d = std::env::temp_dir().join(format!("kpw6-shelf-arrived-bad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let root = d.join("comics");
+        std::fs::create_dir_all(&root).unwrap();
+        let zip = |tag: u8| crate::book::tests::zip(&[("1.png", &[tag][..], false), ("2.png", &[tag, 2][..], false)]);
+        for (n, t) in [("a.cbz", 1), ("b.cbz", 2), ("c.cbz", 3)] {
+            std::fs::write(root.join(n), zip(t)).unwrap();
+        }
+        let file = d.join("shelf-arrived.tsv");
+        let order = || {
+            let mut kept = Kept::load(&d.join("shelf-pages.tsv"));
+            let mut arrived = Arrived::load(&file);
+            let mut items = scan_kept(&root, &mut kept).unwrap();
+            sort_arrived(&mut items, &root, &mut arrived, &mut kept);
+            arrived.save();
+            kept.save();
+            items.iter().map(|i| i.name.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(order(), ["a", "b", "c"]);
+        std::fs::write(root.join("new.cbz"), zip(4)).unwrap();
+        assert_eq!(order(), ["new", "a", "b", "c"]);
+        // b's path damaged, and the last line cut short.
+        let text = crate::atomic::read_text(&file).unwrap();
+        let mut raw = text.replace("b.cbz", "b\u{fffd}cbz").into_bytes();
+        raw.truncate(raw.len() - 5);
+        std::fs::write(&file, raw).unwrap();
+        let got = order();
+        assert_eq!(got[0], "new", "{got:?}");
+        assert_eq!(&got[1..], ["a", "b", "c"]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     fn f_touch(p: &Path, t: std::time::SystemTime) {
         std::fs::OpenOptions::new().write(true).open(p).unwrap().set_modified(t).unwrap();
     }

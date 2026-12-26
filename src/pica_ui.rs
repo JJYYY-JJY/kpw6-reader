@@ -5682,6 +5682,16 @@ mod tests {
         // Nor does the next start.
         let mut a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
         assert_eq!((a.chapters_here(id), a.here_scans), (3, 0));
+        // A damaged count file (a bad line, a count that no longer fits the folders): counted
+        // again, not believed.
+        std::fs::write(dir.join(HERE_FILE), format!("{id}\t3\t1\t99\n\u{fffd}junk\n")).unwrap();
+        let mut a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
+        assert_eq!((a.chapters_here(id), a.here_scans), (3, 1));
+        // A chapter deleted (the reading cache made room), then the whole comic (已下载's 删除).
+        std::fs::remove_dir_all(dir.join("cache").join(id).join("2")).unwrap();
+        assert_eq!(a.chapters_here(id), 2);
+        std::fs::remove_dir_all(dir.join("cache").join(id)).unwrap();
+        assert_eq!(a.chapters_here(id), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
