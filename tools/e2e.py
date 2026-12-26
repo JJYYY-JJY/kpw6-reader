@@ -131,6 +131,11 @@ class App:
         last = text.rfind("menu-hit Quit ")
         return {m.group(1): tuple(map(int, m.group(2, 3, 4, 5))) for m in re.finditer(r"^menu-hit (.+) (\d+) (\d+) (\d+) (\d+)$", text[last:], re.M)}
 
+    def marks_hits(self):
+        text = self.log()
+        last = text.rfind("menu marks ")
+        return {m.group(1): tuple(map(int, m.group(2, 3, 4, 5))) for m in re.finditer(r"^marks-hit (.+) (\d+) (\d+) (\d+) (\d+)$", text[last:], re.M)}
+
     def toc_hits(self):
         text = self.log()
         last = text.rfind("menu toc ")
@@ -450,6 +455,17 @@ def main():
                 app.wait(rf"^mark page 10 {want}$", after=at)
                 if want == "on":
                     app.shot("menu-marked")
+                    # 书签 1 lists it; picking it (the page read) closes the menu on the page.
+                    at = app.mark()
+                    app.tap_menu("Marks")
+                    app.wait(r"^menu marks 1/1$", after=at)
+                    time.sleep(0.3)
+                    app.shot("marks")
+                    x, y, w, h = app.marks_hits()["Pick(0)"]
+                    at = app.mark()
+                    app.tap(x + w // 2, y + h // 2)
+                    app.wait(r"^page 10/12 ", after=at)
+                    continue
                 at = app.mark()
                 app.tap(W // 2, H // 2)
                 app.wait(r"^page 10/12 ", after=at)

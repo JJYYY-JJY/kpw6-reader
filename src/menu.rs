@@ -69,6 +69,8 @@ enum Hit {
     Direction,
     /// Bookmark this page, or take its bookmark away.
     Mark,
+    /// The list of bookmarks.
+    Marks,
 }
 
 /// Front light level 0..=max through powerd (None off a Kindle).
@@ -200,6 +202,17 @@ fn draw(
         f.draw(&mut g, w - PAD - pw, (TOP - 46) / 2, T_SMALL, GRAY, &pg, Rect::new(0, 0, w, TOP));
         pw
     };
+    // The bookmarks, when there are any: their list, left of that.
+    let pw = if marks.is_empty() || info.marks.is_none() {
+        pw
+    } else {
+        let x = w - pw - PAD - 230 - 20;
+        let r = Rect::new(x, 0, 230, TOP - 4);
+        ui::fill(&mut g, Rect::new(x - 2, 30, 2, TOP - 64), LIGHT);
+        centered(f, &mut g, r, T_BIG, BLACK, &format!("书签 {}", marks.len()));
+        hits.push((r, Hit::Marks));
+        pw + 250
+    };
     let tw = w - 260 - pw - PAD - 30;
     let title = f.fit(T_BIG, info.title, tw);
     f.draw(&mut g, 260, (TOP - 64) / 2, T_BIG, BLACK, &title, Rect::new(260, 0, tw, TOP));
@@ -290,32 +303,50 @@ fn toc_per_screen(h: usize) -> usize {
 }
 
 /// The chapter list, a screen at a time: the current one dark, a tap picks one.
-fn draw_toc(f: &Fonts, w: usize, h: usize, info: &Info, screen: usize) -> (Gray, Vec<(Rect, TocHit)>) {
+/// A list to pick from, a screen at a time: the chapters (目录), or the bookmarks.
+struct List<'a> {
+    title: String,
+    labels: &'a [String],
+    /// The one shown dark (the chapter read, the bookmark of the page read).
+    current: Option<usize>,
+    /// What the log calls it ("toc", "marks"), for the tests that tap it.
+    name: &'static str,
+}
+
+impl<'a> List<'a> {
+    fn toc(info: &Info<'a>) -> Self {
+        List {
+            title: format!("目录（共 {} 话）", info.chapters.len()),
+            labels: info.chapters,
+            current: Some(info.current),
+            name: "toc",
+        }
+    }
+}
+
+/// The labels of bookmarks on pages `marks` (0-based, in order).
+fn mark_labels(marks: &[usize]) -> Vec<String> {
+    marks.iter().map(|m| format!("第 {} 页", m + 1)).collect()
+}
+
+fn draw_toc(f: &Fonts, w: usize, h: usize, list: &List, screen: usize) -> (Gray, Vec<(Rect, TocHit)>) {
     let mut g = Gray::new(w, h, WHITE);
     let mut hits = Vec::new();
     let per = toc_per_screen(h);
-    let screens = info.chapters.len().div_ceil(per).max(1);
-    f.draw(
-        &mut g,
-        PAD,
-        (TOP - 64) / 2,
-        T_BIG,
-        BLACK,
-        &format!("目录（共 {} 话）", info.chapters.len()),
-        Rect::new(0, 0, w - 240, TOP),
-    );
+    let screens = list.labels.len().div_ceil(per).max(1);
+    f.draw(&mut g, PAD, (TOP - 64) / 2, T_BIG, BLACK, &list.title, Rect::new(0, 0, w - 240, TOP));
     let close = Rect::new(w - 230, 0, 230, TOP - 4);
     ui::fill(&mut g, Rect::new(w - 232, 30, 2, TOP - 64), LIGHT);
     centered(f, &mut g, close, T_BIG, BLACK, "关闭");
     hits.push((close, TocHit::Close));
     ui::fill(&mut g, Rect::new(0, TOP - 4, w, 4), BLACK);
     let cw = (w - 2 * PAD - (TOC_COLS - 1) * 20) / TOC_COLS;
-    for (k, label) in info.chapters.iter().enumerate().skip(screen * per).take(per) {
+    for (k, label) in list.labels.iter().enumerate().skip(screen * per).take(per) {
         let j = k - screen * per;
         // Down the first column, then the second: the list reads like a book's contents.
         let rows = per / TOC_COLS;
         let r = Rect::new(PAD + (j / rows) * (cw + 20), TOP + 30 + (j % rows) * TOC_ROW, cw, TOC_ROW - 20);
-        if k == info.current {
+        if Some(k) == list.current {
             ui::fill(&mut g, r, BLACK);
             centered(f, &mut g, r, T_SMALL, WHITE, label);
         } else {
@@ -346,25 +377,29 @@ fn draw_toc(f: &Fonts, w: usize, h: usize, info: &Info, screen: usize) -> (Gray,
     (g, hits)
 }
 
-/// The chapter list until one is picked (Some) or it is closed (None).
+/// A list (the chapters, the bookmarks) until one is picked (Some) or it is closed (None).
 fn toc(
     d: &mut Display,
     t: &mut TouchDevice,
     f: &Fonts,
-    info: &Info,
+    list: &List,
     last_input: &mut Instant,
     idle: Duration,
 ) -> Result<Option<usize>, String> {
     let per = toc_per_screen(d.h());
-    let mut screen = info.current / per;
-    let (g, mut hits) = draw_toc(f, d.w(), d.h(), info, screen);
-    show(d, &g, false)?;
-    outln!("menu toc {}/{}", screen + 1, info.chapters.len().div_ceil(per));
-    if std::env::var_os("KPW6_TAP_FIFO").is_some() {
-        for (r, h) in &hits {
-            outln!("toc-hit {h:?} {} {} {} {}", r.x, r.y, r.w, r.h);
+    let screens = list.labels.len().div_ceil(per).max(1);
+    let mut screen = list.current.unwrap_or(0) / per;
+    let say = |hits: &[(Rect, TocHit)], screen: usize| {
+        outln!("menu {} {}/{screens}", list.name, screen + 1);
+        if std::env::var_os("KPW6_TAP_FIFO").is_some() {
+            for (r, h) in hits {
+                outln!("{}-hit {h:?} {} {} {} {}", list.name, r.x, r.y, r.w, r.h);
+            }
         }
-    }
+    };
+    let (g, mut hits) = draw_toc(f, d.w(), d.h(), list, screen);
+    show(d, &g, false)?;
+    say(&hits, screen);
     let mut down: Option<Option<TocHit>> = None;
     while last_input.elapsed() < idle {
         // Nothing changes on its own here: wait for a tap or the idle timeout.
@@ -384,15 +419,10 @@ fn toc(
                         TocHit::Pick(k) => return Ok(Some(k)),
                         TocHit::Screen(fwd) => {
                             screen = if fwd { screen + 1 } else { screen.saturating_sub(1) };
-                            let (g, h) = draw_toc(f, d.w(), d.h(), info, screen);
+                            let (g, h) = draw_toc(f, d.w(), d.h(), list, screen);
                             hits = h;
                             show(d, &g, false)?;
-                            outln!("menu toc {}/{}", screen + 1, info.chapters.len().div_ceil(per));
-                            if std::env::var_os("KPW6_TAP_FIFO").is_some() {
-                                for (r, h) in &hits {
-                                    outln!("toc-hit {h:?} {} {} {} {}", r.x, r.y, r.w, r.h);
-                                }
-                            }
+                            say(&hits, screen);
                         }
                     }
                 }
@@ -488,7 +518,26 @@ pub fn run(
                         Some(Hit::Close) if at == first => return Ok(Out::Close),
                         Some(Hit::Chapter(n)) if at == first => return Ok(Out::Chapter(n)),
                         Some(Hit::Direction) if at == first => return Ok(Out::Direction),
-                        Some(Hit::Toc) if at == first => match toc(d, t, f, info, last_input, idle)? {
+                        Some(Hit::Marks) if at == first => {
+                            let labels = mark_labels(&marks);
+                            let list = List {
+                                title: format!("书签（共 {} 个）", marks.len()),
+                                labels: &labels,
+                                current: marks.iter().position(|&m| m == info.page),
+                                name: "marks",
+                            };
+                            match toc(d, t, f, &list, last_input, idle)? {
+                                Some(k) if marks[k] == info.page => return Ok(Out::Close),
+                                Some(k) => return Ok(Out::Jump(marks[k])),
+                                None => {
+                                    let (g, h) = draw(f, page, info, shown, lt, &marks);
+                                    hits = h;
+                                    show(d, &g, false)?;
+                                    print_hits(&hits);
+                                }
+                            }
+                        }
+                        Some(Hit::Toc) if at == first => match toc(d, t, f, &List::toc(info), last_input, idle)? {
                             Some(k) if k == info.current => return Ok(Out::Close),
                             Some(k) => return Ok(Out::Goto(k)),
                             None => {
@@ -514,6 +563,7 @@ pub fn run(
                                 marks.retain(|&m| m != info.page);
                                 if on {
                                     marks.push(info.page);
+                                    marks.sort_unstable();
                                 }
                                 let (g, h) = draw(f, page, info, shown, lt, &marks);
                                 hits = h;
@@ -616,7 +666,26 @@ mod tests {
         // No bookmarks here (none given): no button.
         let plain = Info { marks: None, ..info };
         let (_, plain_hits) = draw(&f, &page, &plain, 5, None, &[]);
-        assert!(!plain_hits.iter().any(|(_, h)| *h == Hit::Mark));
+        assert!(!plain_hits.iter().any(|(_, h)| matches!(h, Hit::Mark | Hit::Marks)));
+        // The list of bookmarks: its button only when there are some.
+        assert!(has(Hit::Marks));
+        let (_, none) = draw(&f, &page, &Info { marks: Some(&[]), ..info }, 5, None, &[]);
+        assert!(none.iter().any(|(_, h)| *h == Hit::Mark) && !none.iter().any(|(_, h)| *h == Hit::Marks));
+        // Each bookmark on exactly one screen of its list, the page's own one dark.
+        let many: Vec<usize> = (0..40).map(|i| i * 3).collect();
+        let labels = mark_labels(&many);
+        assert_eq!(labels[2], "第 7 页");
+        let list = List { title: "书签".into(), labels: &labels, current: Some(2), name: "marks" };
+        let per = toc_per_screen(1696);
+        let mut seen = vec![0; many.len()];
+        for screen in 0..many.len().div_ceil(per) {
+            for (_, h) in draw_toc(&f, 1272, 1696, &list, screen).1 {
+                if let TocHit::Pick(k) = h {
+                    seen[k] += 1;
+                }
+            }
+        }
+        assert!(seen.iter().all(|&n| n == 1), "{seen:?}");
         // No two targets overlap.
         for (i, (a, _)) in hits.iter().enumerate() {
             for (b, _) in hits.iter().skip(i + 1).filter(|(_, h)| *h != Hit::Close) {
@@ -631,7 +700,7 @@ mod tests {
         let screens = chapters.len().div_ceil(per);
         let mut seen = vec![0; chapters.len()];
         for screen in 0..screens {
-            let (_, hits) = draw_toc(&f, 1272, 1696, &info, screen);
+            let (_, hits) = draw_toc(&f, 1272, 1696, &List::toc(&info), screen);
             for (r, h) in &hits {
                 assert!(r.x + r.w <= 1272 && r.y + r.h <= 1696 - TOC_FOOT || !matches!(h, TocHit::Pick(_)), "{r:?}");
                 if let TocHit::Pick(k) = h {

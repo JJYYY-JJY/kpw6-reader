@@ -83,8 +83,10 @@ impl Marks {
     }
 
     /// Marks the page named `name`, or takes its mark away if it has one: whether it is marked
-    /// now. Marks found under the book's old path (moved) are kept under its path now.
-    pub fn toggle(&self, name: &str) -> Result<bool, String> {
+    /// now. Marks found under the book's old path (moved) are kept under its path now; marks on
+    /// pages the book no longer has (its file was replaced by another edition) are dropped, its
+    /// pages being `names`.
+    pub fn toggle(&self, name: &str, names: &[String]) -> Result<bool, String> {
         let name = crate::progress::clean(name);
         let lines = self.lines();
         let mine = self.mine(&lines);
@@ -96,6 +98,8 @@ impl Marks {
                 _ => others.push(l),
             }
         }
+        let have: std::collections::HashSet<String> = names.iter().map(|n| crate::progress::clean(n)).collect();
+        ours.retain(|n| have.contains(n));
         let had = ours.len();
         ours.retain(|n| *n != name);
         let marked = ours.len() == had;
@@ -134,16 +138,39 @@ mod tests {
         let ma = Marks::new(&file, &[a.to_string_lossy().into_owned()]);
         let mb = Marks::new(&file, &[b.to_string_lossy().into_owned()]);
         assert_eq!(ma.files(&names), Vec::<usize>::new());
-        assert!(ma.toggle("3.jpg").unwrap());
-        assert!(ma.toggle("1.jpg").unwrap());
-        assert!(mb.toggle("2.jpg").unwrap());
+        assert!(ma.toggle("3.jpg", &names).unwrap());
+        assert!(ma.toggle("1.jpg", &names).unwrap());
+        assert!(mb.toggle("2.jpg", &names).unwrap());
         assert_eq!(ma.files(&names), [0, 2]);
         assert_eq!(mb.files(&names), [1]);
-        assert!(!ma.toggle("3.jpg").unwrap());
+        assert!(!ma.toggle("3.jpg", &names).unwrap());
         assert_eq!(ma.files(&names), [0]);
         assert_eq!(mb.files(&names), [1]);
-        // A page the book no longer has: its mark is not shown.
+        // A page the book no longer has (another edition put in its place): its mark is not
+        // shown, and is dropped when the book's marks are next changed.
         assert_eq!(ma.files(&names[1..]), Vec::<usize>::new());
+        let other: Vec<String> = ["2.jpg", "3.jpg", "4.jpg"].map(String::from).to_vec();
+        assert!(ma.toggle("4.jpg", &other).unwrap());
+        assert_eq!(ma.files(&names), [3]);
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(text.lines().filter(|l| l.starts_with(&ma.key)).count(), 1, "{text}");
+    }
+
+    #[test]
+    fn marks_are_capped_the_book_marked_last_kept_first() {
+        let d = dir("cap");
+        let file = d.join("marks.tsv");
+        let lines: String = (0..MAX_MARKS + 50).map(|i| format!("/gone/{i}.cbz\tid{i}\tp.jpg\n")).collect();
+        std::fs::write(&file, lines).unwrap();
+        let a = d.join("a.cbz");
+        std::fs::write(&a, b"a").unwrap();
+        let names: Vec<String> = vec!["1.jpg".into()];
+        let m = Marks::new(&file, &[a.to_string_lossy().into_owned()]);
+        assert!(m.toggle("1.jpg", &names).unwrap());
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(text.lines().count(), MAX_MARKS);
+        assert!(text.starts_with(&m.key), "this book's mark first");
+        assert_eq!(m.files(&names), [0]);
     }
 
     #[test]
@@ -154,7 +181,7 @@ mod tests {
         std::fs::write(&old, b"x").unwrap();
         let names: Vec<String> = ["1.jpg", "2.jpg"].map(String::from).to_vec();
         let m = Marks::new(&file, &[old.to_string_lossy().into_owned()]).with_id("id1");
-        assert!(m.toggle("2.jpg").unwrap());
+        assert!(m.toggle("2.jpg", &names).unwrap());
         std::fs::rename(&old, &new).unwrap();
         let m = Marks::new(&file, &[new.to_string_lossy().into_owned()]).with_id("id1");
         assert_eq!(m.files(&names), [1]);
@@ -162,7 +189,7 @@ mod tests {
         let other = Marks::new(&file, &[d.join("c.cbz").to_string_lossy().into_owned()]).with_id("id2");
         assert_eq!(other.files(&names), Vec::<usize>::new());
         // Marking again keeps them under the new path.
-        assert!(m.toggle("1.jpg").unwrap());
+        assert!(m.toggle("1.jpg", &names).unwrap());
         let text = std::fs::read_to_string(&file).unwrap();
         assert!(!text.contains("old.cbz"), "{text}");
         assert_eq!(m.files(&names), [0, 1]);
