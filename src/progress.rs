@@ -11,7 +11,8 @@
 //! holds [`JOURNAL_MAX`] lines, when a book closes ([`Progress::settle`]) and when a book moved
 //! since its place was saved takes that place over. A journal line counts once its newline is
 //! on disk and its check sum matches, so a power cut or a full disk while it is added costs that
-//! line only; one cut while folding in leaves a journal whose places the file already has.
+//! line only; one cut while folding in leaves a journal whose places the file already has (a
+//! page turn that folds adds its line to the journal first).
 
 use std::collections::HashMap;
 use std::fs;
@@ -31,6 +32,11 @@ const JOURNAL_MAX: usize = 100;
 
 /// Saves (and folds) one at a time: a background chapter's and the one read.
 static SAVING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Tests: a power cut right after a fold wrote the file, before the journal's removal (under
+/// these folders).
+#[cfg(test)]
+static CUT_BEFORE_REMOVAL: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
 
 /// The journal beside the file `path`: `progress.txt.journal`.
 pub(crate) fn journal_of(path: &Path) -> PathBuf {
@@ -192,6 +198,10 @@ impl Progress {
         let r = if was.is_none() && read.journal < JOURNAL_MAX {
             self.add(&journal, &mine, read.torn)
         } else {
+            // In the journal first, too: a power cut after the file is written can leave the
+            // journal (its removal is not waited for), and its older lines for this book would
+            // then read as newer than the file's.
+            let _ = self.add(&journal, &mine, read.torn);
             self.fold(Some(mine), read.lines, was)
         };
         self.saved.store(r.is_ok(), Relaxed);
@@ -243,8 +253,13 @@ impl Progress {
         drop_chapters(&mut body, self.keep_online, ours);
         crate::atomic::write(&self.path, (body.join("\n") + "\n").as_bytes())
             .map_err(|e| format!("{}: {e}", self.path.display()))?;
-        // Now in the file. (Left by a cut here, it holds only places the file has.)
+        // Now in the file. (Left by a cut here, it holds only places the file has, the one just
+        // saved last.)
         let journal = journal_of(&self.path);
+        #[cfg(test)]
+        if CUT_BEFORE_REMOVAL.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|d| journal.starts_with(d)) {
+            return Ok(());
+        }
         match fs::remove_file(&journal) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                 // Its places would read as newer than the file's: empty it at least.
@@ -734,6 +749,36 @@ mod tests {
         b.save(4, 0, "b5").unwrap();
         a.settle();
         assert_eq!((a.load(), b.load()), (Some((8, 0, "a9".into())), Some((4, 0, "b5".into()))));
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// The page turn that folds a full journal in: a power cut before the journal's removal is
+    /// on disk (it is not synced) leaves the journal there, and that turn's place must still win
+    /// over the journal's older ones for the same book.
+    #[test]
+    fn a_cut_after_folding_a_full_journal_keeps_that_page() {
+        let d = std::env::temp_dir().join(format!("kpw6-progress-foldcut-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let path = d.join("progress.txt");
+        let p = Progress::new(&path, &["/books/a.cbz".into()]);
+        for page in 0..JOURNAL_MAX {
+            p.save(page, 0, &format!("{page:04}.jpg")).unwrap();
+        }
+        // This one folds the journal in, and the cut comes before the journal's removal.
+        CUT_BEFORE_REMOVAL.lock().unwrap().push(d.clone());
+        let r = p.save(JOURNAL_MAX, 0, "0100.jpg");
+        CUT_BEFORE_REMOVAL.lock().unwrap().retain(|x| *x != d);
+        r.unwrap();
+        assert!(journal_of(&path).exists());
+        let want = (JOURNAL_MAX, 0, "0100.jpg".to_string());
+        assert_eq!(Progress::new(&path, &["/books/a.cbz".into()]).load(), Some(want.clone()));
+        assert_eq!(Table::read(&path).get(&["/books/a.cbz".into()]), Some(&want));
+        // The next turn after the restart, and the book closing, keep going from there.
+        let p = Progress::new(&path, &["/books/a.cbz".into()]);
+        p.save(JOURNAL_MAX + 1, 0, "0101.jpg").unwrap();
+        p.settle();
+        assert_eq!(p.load(), Some((JOURNAL_MAX + 1, 0, "0101.jpg".into())));
         fs::remove_dir_all(&d).unwrap();
     }
 
