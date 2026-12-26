@@ -31,6 +31,9 @@ pub struct Info<'a> {
     pub flip_dir: bool,
     /// The bookmarked pages (0-based), shown on the progress bar; None: no bookmarks here.
     pub marks: Option<&'a [usize]>,
+    /// How much of each chapter (as `chapters`) was read, 1.0 finished, for a line under it in
+    /// the list; None for one not known (empty: none known).
+    pub parts: &'a [Option<f32>],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -311,6 +314,8 @@ struct List<'a> {
     current: Option<usize>,
     /// What the log calls it ("toc", "marks"), for the tests that tap it.
     name: &'static str,
+    /// How much of each was read (a line along the bottom of its box), where known.
+    parts: &'a [Option<f32>],
 }
 
 impl<'a> List<'a> {
@@ -320,6 +325,7 @@ impl<'a> List<'a> {
             labels: info.chapters,
             current: Some(info.current),
             name: "toc",
+            parts: info.parts,
         }
     }
 }
@@ -346,12 +352,18 @@ fn draw_toc(f: &Fonts, w: usize, h: usize, list: &List, screen: usize) -> (Gray,
         // Down the first column, then the second: the list reads like a book's contents.
         let rows = per / TOC_COLS;
         let r = Rect::new(PAD + (j / rows) * (cw + 20), TOP + 30 + (j % rows) * TOC_ROW, cw, TOC_ROW - 20);
-        if Some(k) == list.current {
+        let dark = Some(k) == list.current;
+        if dark {
             ui::fill(&mut g, r, BLACK);
             centered(f, &mut g, r, T_SMALL, WHITE, label);
         } else {
             ui::frame(&mut g, r, 3, BLACK);
             centered(f, &mut g, r, T_SMALL, BLACK, label);
+        }
+        // How far it was read: a line along the bottom, inside the frame.
+        if let Some(Some(part)) = list.parts.get(k) {
+            let len = ((r.w - 28) as f32 * part.clamp(0.0, 1.0)).round() as usize;
+            ui::fill(&mut g, Rect::new(r.x + 14, r.y + r.h - 14, len.max(6), 6), if dark { WHITE } else { BLACK });
         }
         hits.push((r, TocHit::Pick(k)));
     }
@@ -525,6 +537,7 @@ pub fn run(
                                 labels: &labels,
                                 current: marks.iter().position(|&m| m == info.page),
                                 name: "marks",
+                                parts: &[],
                             };
                             match toc(d, t, f, &list, last_input, idle)? {
                                 Some(k) if marks[k] == info.page => return Ok(Out::Close),
@@ -603,16 +616,34 @@ mod tests {
     fn bar_maps_both_ways_in_both_directions() {
         let bar = bar_rect(1272, 1696);
         for rtl in [false, true] {
-            let info =
-                Info { title: "t", page: 0, pages: 37, chapters: &[], current: 0, rtl, flip_dir: false, marks: None };
+            let info = Info {
+                title: "t",
+                page: 0,
+                pages: 37,
+                chapters: &[],
+                current: 0,
+                rtl,
+                flip_dir: false,
+                marks: None,
+                parts: &[],
+            };
             for p in 0..37 {
                 assert_eq!(page_at(x_of(p, bar, &info), bar, &info), p);
             }
             let left = page_at(0, bar, &info);
             assert_eq!(left, if rtl { 36 } else { 0 });
         }
-        let one =
-            Info { title: "t", page: 0, pages: 1, chapters: &[], current: 0, rtl: true, flip_dir: false, marks: None };
+        let one = Info {
+            title: "t",
+            page: 0,
+            pages: 1,
+            chapters: &[],
+            current: 0,
+            rtl: true,
+            flip_dir: false,
+            marks: None,
+            parts: &[],
+        };
         assert_eq!(page_at(700, bar, &one), 0);
     }
 
@@ -640,6 +671,7 @@ mod tests {
             rtl: true,
             flip_dir: true,
             marks: Some(&[5, 12]),
+            parts: &[],
         };
         let (g, hits) = draw(&f, &page, &info, 5, Some((0, 24)), &[5, 12]);
         assert_eq!((g.w, g.h), (1272, 1696));
@@ -675,7 +707,7 @@ mod tests {
         let many: Vec<usize> = (0..40).map(|i| i * 3).collect();
         let labels = mark_labels(&many);
         assert_eq!(labels[2], "第 7 页");
-        let list = List { title: "书签".into(), labels: &labels, current: Some(2), name: "marks" };
+        let list = List { title: "书签".into(), labels: &labels, current: Some(2), name: "marks", parts: &[] };
         let per = toc_per_screen(1696);
         let mut seen = vec![0; many.len()];
         for screen in 0..many.len().div_ceil(per) {
@@ -710,5 +742,18 @@ mod tests {
             assert_eq!(hits.iter().any(|(_, h)| *h == TocHit::Screen(true)), screen + 1 < screens);
         }
         assert!(seen.iter().all(|&n| n == 1), "{seen:?}");
+        // How far each chapter was read: a line along the bottom of its box, whole, part, none.
+        let parts = [Some(1.0), Some(0.5), None];
+        let three = &chapters[..3];
+        let info = Info { chapters: three, current: 2, parts: &parts, ..info };
+        let (g, hits) = draw_toc(&f, 1272, 1696, &List::toc(&info), 0);
+        let at = |k: usize, frac: f32| {
+            let r = hits.iter().find(|(_, h)| *h == TocHit::Pick(k)).unwrap().0;
+            g.px[(r.y + r.h - 12) * 1272 + r.x + 14 + ((r.w - 30) as f32 * frac) as usize]
+        };
+        assert_eq!((at(0, 0.05), at(0, 0.95)), (BLACK, BLACK));
+        assert_eq!((at(1, 0.3), at(1, 0.9)), (BLACK, WHITE));
+        // The current one is dark: nothing drawn on it here (no part known).
+        assert_eq!(at(2, 0.05), BLACK);
     }
 }
