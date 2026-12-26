@@ -106,8 +106,9 @@ fn median(v: &[Share]) -> Share {
 }
 
 /// `own`, the content box of `part` of page `page` of book `book` (of `owner`: a comic for its
-/// chapters), widened to the book's typical box of its `class`; `own` itself when none is known
-/// yet. Pages not seen before teach it.
+/// chapters), widened to the book's typical box of its `class` (inside `bounds`: the part
+/// without a scan's dark edges); `own` itself when none is known yet. Pages not seen before
+/// teach it.
 #[allow(clippy::too_many_arguments)]
 pub fn content(
     file: &Path,
@@ -116,6 +117,7 @@ pub fn content(
     page: &str,
     class: &str,
     part: Rect,
+    bounds: Rect,
     own: Rect,
     strip: bool,
 ) -> Rect {
@@ -130,7 +132,7 @@ pub fn content(
     };
     let mut b = b.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(&share) = b.known.get(class) {
-        return widen(part, own, share, strip);
+        return widen(part, bounds, own, share, strip);
     }
     // Rounded up, so a page of the typical box fits in it whole.
     let share = (
@@ -152,9 +154,9 @@ pub fn content(
 /// keeps its own crop rather than being shown much smaller.
 const MAX_GROWTH: usize = 120;
 
-/// `own` widened inside `part` to `share` of it, around its centre (moved in where it would
-/// leave the part); `own` when that would widen it by more than `MAX_GROWTH`.
-pub fn widen(part: Rect, own: Rect, share: Share, strip: bool) -> Rect {
+/// `own` widened to `share` of `part`, around its centre, inside `bounds` (moved in where it
+/// would leave them); `own` when that would widen it by more than `MAX_GROWTH`.
+pub fn widen(part: Rect, bounds: Rect, own: Rect, share: Share, strip: bool) -> Rect {
     let size = |of: usize, s: u32| ((of as u64 * s as u64).div_ceil(1000) as usize).min(of);
     let far = |len: usize, of: usize, s: u32| size(of, s).saturating_sub(len) * 1000 > of * MAX_GROWTH;
     if far(own.w, part.w, share.0) || !strip && far(own.h, part.h, share.1) {
@@ -166,8 +168,8 @@ pub fn widen(part: Rect, own: Rect, share: Share, strip: bool) -> Rect {
         let start = centre.saturating_sub(len2 / 2).clamp(p0, p0 + plen - len2);
         (start, len2)
     };
-    let (x, w) = side(own.x, own.w, part.x, part.w, size(part.w, share.0));
-    let (y, h) = if strip { (own.y, own.h) } else { side(own.y, own.h, part.y, part.h, size(part.h, share.1)) };
+    let (x, w) = side(own.x, own.w, bounds.x, bounds.w, size(part.w, share.0));
+    let (y, h) = if strip { (own.y, own.h) } else { side(own.y, own.h, bounds.y, bounds.h, size(part.h, share.1)) };
     Rect { x, y, w, h }
 }
 
@@ -238,34 +240,38 @@ pub(crate) mod tests {
         let share = ((typical.w * 1000).div_ceil(1800) as u32, (typical.h * 1000).div_ceil(2560) as u32);
         let own =
             [typical, Rect { x: 110, ..typical }, Rect { h: 2093, ..typical }, Rect { x: 110, h: 2140, ..typical }];
-        let s0 = scale(widen(part, own[0], share, false));
+        let s0 = scale(widen(part, part, own[0], share, false));
         for r in own {
-            let v = widen(part, r, share, false);
+            let v = widen(part, part, r, share, false);
             assert!((scale(v) - s0).abs() < 0.001, "{r:?} → {v:?}: {} vs {s0}", scale(v));
             assert!(v.x <= r.x && v.y <= r.y && v.x + v.w >= r.x + r.w && v.y + v.h >= r.y + r.h, "cut into {r:?}");
         }
         // Mirrored margins keep their own place.
-        assert_ne!(widen(part, own[0], share, false).x, widen(part, own[1], share, false).x);
+        assert_ne!(widen(part, part, own[0], share, false).x, widen(part, part, own[1], share, false).x);
         // Larger than typical: its own box, so nothing of it is cut.
         let bleed = Rect { x: 0, y: 0, w: 1800, h: 2560 };
-        assert_eq!(widen(part, bleed, share, false), bleed);
+        assert_eq!(widen(part, part, bleed, share, false), bleed);
         let low = Rect { y: 160, h: 2400, ..typical };
-        let v = widen(part, low, share, false);
+        let v = widen(part, part, low, share, false);
         assert_eq!((v.y, v.h), (160, 2400));
         // Near an edge: moved in, never out of the page.
         let edge = Rect { x: 300, y: 400, w: 1500, h: 2000 };
-        let v = widen(part, edge, share, false);
+        let v = widen(part, part, edge, share, false);
         assert!(v.x + v.w <= 1800 && v.y + v.h <= 2560 && v.w >= typical.w && v.h >= typical.h, "{v:?}");
         // Much smaller content (more than 12% of the page to add): its own crop.
         let small = Rect { x: 300, y: 300, w: 1300, h: 2000 };
-        assert_eq!(widen(part, small, share, false), small);
+        assert_eq!(widen(part, part, small, share, false), small);
         // A half of a spread: inside its half.
         let half = Rect { x: 900, y: 0, w: 900, h: 2560 };
-        let v = widen(half, Rect { x: 1000, y: 200, w: 700, h: 2100 }, (850, 880), false);
+        let v = widen(half, half, Rect { x: 1000, y: 200, w: 700, h: 2100 }, (850, 880), false);
         assert!(v.x >= 900 && v.x + v.w <= 1800 && v.w == 765, "{v:?}");
+        // Not into a scan's dark edge (left of x = 60 here).
+        let bounds = Rect { x: 60, ..part };
+        let v = widen(part, bounds, Rect { x: 70, ..typical }, share, false);
+        assert!(v.x >= 60 && v.w >= typical.w, "{v:?}");
         // A long strip: its width only.
         let strip = Rect { x: 0, y: 0, w: 800, h: 20000 };
-        let v = widen(strip, Rect { x: 60, y: 0, w: 700, h: 20000 }, (950, 0), true);
+        let v = widen(strip, strip, Rect { x: 60, y: 0, w: 700, h: 20000 }, (950, 0), true);
         assert_eq!(v, Rect { x: 30, y: 0, w: 760, h: 20000 });
     }
 
@@ -283,8 +289,9 @@ pub(crate) mod tests {
         let c = class(part, false);
         let own = |h: usize| Rect { x: 150, y: 160, w: 1540, h };
         let hold = Hold("pica:cc:1".into());
-        let look =
-            |book: &str, page: usize, r: Rect| content(&file, "pica:cc", book, &format!("p{page}"), &c, part, r, false);
+        let look = |book: &str, page: usize, r: Rect| {
+            content(&file, "pica:cc", book, &format!("p{page}"), &c, part, part, r, false)
+        };
         // The cover first, then pages of three heights; one page twice.
         assert_eq!(look("pica:cc:1", 0, part), part);
         for p in 1..SAMPLES {
@@ -309,7 +316,7 @@ pub(crate) mod tests {
         // Another shape (a page of half the width) learns apart, and another comic has none.
         let narrow = Rect { w: 900, ..part };
         assert_ne!(class(narrow, false), c);
-        assert_eq!(content(&file, "pica:other", "pica:other:1", "p1", &c, part, own(2093), false), own(2093));
+        assert_eq!(content(&file, "pica:other", "pica:other:1", "p1", &c, part, part, own(2093), false), own(2093));
         Hold("pica:other:1".into());
         let _ = std::fs::remove_dir_all(&d);
     }

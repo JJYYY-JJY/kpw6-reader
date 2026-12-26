@@ -633,12 +633,15 @@ fn chunk_from_rows(
 }
 
 /// What of `part` of `page` (decoded as `g`) is shown on a (`w`, `h`) screen: its content
-/// without the white margins (with `crop`), widened to its book's typical box (`steady`).
+/// without a scan's dark edges and the white margins (with `crop`), widened to its book's
+/// typical box (`steady`).
 fn content_box(g: &Gray, part: pipeline::Rect, page: &book::Page, o: &Opts, w: usize, h: usize) -> pipeline::Rect {
     if !o.crop {
         return part;
     }
-    let own = pipeline::autocrop_in(g, part, 235, 5, 12);
+    // A scan's dark edges first, then the white margins inside them.
+    let inner = pipeline::dark_edges(g, part);
+    let own = pipeline::autocrop_in(g, inner, 235, 5, 12);
     let Some(file) = &o.crops else { return own };
     let strip = is_strip(own, w, h, o);
     let book = progress::key(&o.files);
@@ -647,7 +650,7 @@ fn content_box(g: &Gray, part: pipeline::Rect, page: &book::Page, o: &Opts, w: u
         Some(rest) if o.files.len() == 1 => format!("pica:{}", rest.split(':').next().unwrap_or_default()),
         _ => book.rsplit_once('/').map_or(book.clone(), |(dir, _)| dir.to_owned()),
     };
-    steady::content(file, &owner, &book, &page.key(), &steady::class(part, strip), part, own, strip)
+    steady::content(file, &owner, &book, &page.key(), &steady::class(part, strip), part, inner, own, strip)
 }
 
 /// The screens of `page`: all of them, or for a long strip of more than `STRIP_CHUNK` screens
@@ -3156,6 +3159,12 @@ mod tests {
                 ui::write_png(g, dir.join(vol).join(format!("p{i:02}.png")).to_str().unwrap()).unwrap();
             }
             ui::write_png(&spread, dir.join(vol).join("p09.png").to_str().unwrap()).unwrap();
+            // A scanned page with the scanner's dark edge down its left side.
+            let mut scanned = sample_page(900, 1280, odd, false, None, 0);
+            for y in 0..1280 {
+                scanned.px[y * 900..y * 900 + 30].fill(25);
+            }
+            ui::write_png(&scanned, dir.join(vol).join("p10.png").to_str().unwrap()).unwrap();
         }
         let open = |vol: &str| {
             let mut o = parse(&[dir.join(vol).to_str().unwrap().to_string()]).unwrap();
@@ -3182,7 +3191,7 @@ mod tests {
         let key = progress::key(&o.files);
         let (first, back) = {
             let _open = steady::Hold(key.clone());
-            (widths(&o, &mut (0..10)), widths(&o, &mut (0..10).rev()))
+            (widths(&o, &mut (0..11)), widths(&o, &mut (0..11).rev()))
         };
         // Before the box is known: as each page is cropped on its own, the same back and forth.
         assert_eq!(first, back);
@@ -3205,9 +3214,19 @@ mod tests {
             let before = mine().len();
             let one = widths(&o, &mut [4].into_iter());
             assert_eq!(mine()[before..], [o.pages[4].key()], "made from itself alone");
-            let v = widths(&o, &mut (0..10));
+            let v = widths(&o, &mut (0..11));
             assert_eq!(one[4], v[4]);
-            assert_eq!(v, widths(&o, &mut (0..10).rev()));
+            assert_eq!(v, widths(&o, &mut (0..11).rev()));
+            // The scanned page: none of its dark edge on screen, so just as the same page
+            // without it.
+            let made = |i: usize| {
+                prepare(&o.pages[i], w, h, &o, &mut Timings::default())
+                    .unwrap()
+                    .into_iter()
+                    .map(|g| (g.w, g.h, g.px))
+                    .collect::<Vec<_>>()
+            };
+            assert!(made(10) == made(1), "the scanned page is not shown as the same page without its edge");
             let plain = v[1][0];
             for (i, s) in v.iter().enumerate().filter(|&(i, _)| ![0, 7].contains(&i)) {
                 assert!(s.iter().all(|&x| x.abs_diff(plain) <= 2), "page {i}: {s:?} vs {plain} ({v:?})");
