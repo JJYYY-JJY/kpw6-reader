@@ -43,6 +43,7 @@ FIFO = "/var/tmp/kpw6-e2e-taps"
 EXPECTED_MIN = 15
 # The 页码 row of the settings (its place in settings::ITEMS).
 PAGENUM = 10
+READTIME = 11
 W, H = 1272, 1696
 
 
@@ -141,7 +142,7 @@ MANUAL = [
     ("下载时插 USB", "测完后拔掉 USB，在哔咔里开始下载一部漫画，再插上电脑选“传输文件”，过一会儿拔掉",
      "插着时不死机，拔掉后下载接着走，已下载里能看"),
     ("看截图", "打开输出文件夹里的截图",
-     "shelf-finished：第 10 卷标着“读完”；last-page-note：底下有“读完了：这是这个文件夹的最后一本”；home-folder-done：继续阅读写着“读完了”；home：标题旁有时间和电量，和 Kindle 自己显示的电量差不多；toc-jump：第12話标成灰色，顶上写“没有第 12.5 话，最近的是…”；comic-jump：第30話标成灰色，列表上面写“第30話”；kindle-home：是 Kindle 自己的主页；page-*：没有残影、白边裁得对；"
+     "shelf-finished：第 10 卷标着“读完”；last-page-note：底下有“读完了：这是这个文件夹的最后一本”；home-folder-done：继续阅读写着“读完了”；home：标题旁有时间和电量，和 Kindle 自己显示的电量差不多；toc-jump：第12話标成灰色，顶上写“没有第 12.5 话，最近的是…”；comic-jump：第30話标成灰色，列表上面写“第30話”；home-ltr：继续阅读下面有一行小字“今天读了…”；kindle-home：是 Kindle 自己的主页；page-*：没有残影、白边裁得对；"
      "crop-*：前 9 页画面一样大、第 9 页左边没有黑条、最后两张各是跨页的完整一半"),
 ]
 
@@ -1107,7 +1108,11 @@ def main(argv=None):
             at = app.mark()
             app.tap_act(f"Toggle({PAGENUM})", "settings")
             app.wait(r"^setting pagenum=on$", after=at)
+            at = app.mark()
             app.tap_act("Back", "home")
+            # Books and chapters were read in the steps before: how long, on the home screen.
+            text, end = app.wait(r"^home time 今天读了 .+ · 近 7 天 .+$", after=at)
+            numbers["阅读时长"] = text[text.rfind("\n", 0, end) + 1 : end].removeprefix("home time ")
             app.shot("home-ltr")
             # (继续阅读 is the local image book now: read last in the shelf step.)
             at = app.mark()
@@ -1130,6 +1135,18 @@ def main(argv=None):
             at = app.mark()
             app.tap_act(f"Toggle({PAGENUM})", "settings")
             app.wait(r"^setting pagenum=off$", after=at)
+            # 阅读时长 off: the home screen leaves the line out; then on again.
+            at = app.mark()
+            app.tap_act(f"Toggle({READTIME})", "settings")
+            app.wait(r"^setting readtime=off$", after=at)
+            at = app.mark()
+            app.tap_act("Back", "home")
+            if "home time " in app.log()[at:]:
+                raise Fail("阅读时长 off, and the home screen still says how long was read")
+            app.tap_act("Settings", "settings")
+            at = app.mark()
+            app.tap_act(f"Toggle({READTIME})", "settings")
+            app.wait(r"^setting readtime=on$", after=at)
             saved = out(f"cat {DEV_DIR}/settings.txt")
             if "direction=rtl" not in saved or "sharpen=0.5" not in saved:
                 raise Fail(f"settings.txt: {saved!r}")

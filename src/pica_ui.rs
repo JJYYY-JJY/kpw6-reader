@@ -1636,6 +1636,12 @@ impl App {
             self.hits.push((r, Act::Continue));
             y += 200 + 40;
         }
+        // How long was read, small (its setting can hide it).
+        if let Some(t) = self.time_line() {
+            outln!("home time {t}");
+            self.text(PAD, y, T_META, GRAY, &t, bw);
+            y += self.line_h(T_META) + 30;
+        }
         let third = (bw - 2 * 30) / 3;
         let news = self.news();
         if news > 0 {
@@ -3153,6 +3159,16 @@ impl App {
         }
     }
 
+    /// The home screen's line of how long was read ([`crate::readtime::Tally::line`]); None
+    /// when nothing was read in the last 7 days, or 阅读时长 is off.
+    fn time_line(&self) -> Option<String> {
+        if self.settings.value("readtime") == "off" {
+            return None;
+        }
+        let (today, _) = crate::readtime::today()?;
+        crate::readtime::Tally::load(&self.dir.join(crate::readtime::FILE)).line(today)
+    }
+
     /// "继续阅读 · 第 3 话 · 12/30 页": where comic `id` was left (its chapter `order`), with the
     /// page when it is known.
     fn continue_label(&self, id: &str, order: u64) -> String {
@@ -3790,6 +3806,7 @@ impl App {
             let parts = self.book_parts(books);
             let dls = self.take_downloads();
             let busy = || dls.busy();
+            let time_file = self.dir.join(crate::readtime::FILE);
             let ctx = crate::ReadCtx {
                 stop_at_end: true,
                 title: &b.name,
@@ -3798,6 +3815,7 @@ impl App {
                 busy: &busy,
                 flip_dir: true,
                 parts: &parts,
+                time_file: Some(&time_file),
                 end_note: (i + 1 == books.len()).then_some("读完了：这是这个文件夹的最后一本。再往后翻一页回到书架。"),
             };
             let out = crate::flip_loop(d, t, &o, &bm, &ctx);
@@ -4010,7 +4028,9 @@ impl App {
                     elog!("recent: {e}");
                 }
                 let left = self.dir.join("last-ep.txt");
-                for f in [self.recent_path(), crate::progress::journal_of(&left), left] {
+                // How long was read goes with it.
+                let time = self.dir.join(crate::readtime::FILE);
+                for f in [self.recent_path(), crate::progress::journal_of(&left), left, time] {
                     match std::fs::remove_file(&f) {
                         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                             return Err(format!("{}: {e}", f.display()))
@@ -5105,6 +5125,7 @@ impl App {
             let parts = self.chapter_parts(id, orders);
             let dls = self.take_downloads();
             let busy = || dls.busy();
+            let time_file = self.dir.join(crate::readtime::FILE);
             let ctx = crate::ReadCtx {
                 busy: &busy,
                 stop_at_end: true,
@@ -5117,6 +5138,7 @@ impl App {
                 current: orders.iter().position(|&n| n == order).unwrap_or(0),
                 flip_dir: true,
                 parts: &parts,
+                time_file: Some(&time_file),
                 end_note: orders.iter().all(|&n| n <= order).then_some(if comic.finished {
                     "读完了：这是最后一话。再往后翻一页回到漫画。"
                 } else {
@@ -8329,6 +8351,40 @@ mod tests {
         a.render();
         assert_eq!(a.low_note, None, "said once at this level");
         crate::power::TEST_ROOT.with(|r| *r.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The home screen's line of how long was read: today and the last 7 days, from the
+    /// reader's file; hidden by its setting; gone with 清空 of 最近阅读.
+    #[test]
+    fn home_says_how_long_was_read() {
+        if Fonts::for_test().is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("kpw6-home-time-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
+        a.no_covers = true;
+        assert_eq!(a.time_line(), None, "nothing read");
+        let (today, _) = crate::readtime::today().unwrap();
+        let (y, m, d) = today;
+        std::fs::write(dir.join(crate::readtime::FILE), format!("{y:04}-{m:02}-{d:02}\t725\n")).unwrap();
+        assert_eq!(a.time_line().as_deref(), Some("今天读了 12 分钟 · 近 7 天 12 分钟"));
+        a.render();
+        check_hits(&a);
+        let i = crate::settings::ITEMS.iter().position(|i| i.key == "readtime").expect("a 阅读时长 setting");
+        while a.settings.value("readtime") != "off" {
+            a.settings.cycle(i).unwrap();
+        }
+        assert_eq!(a.time_line(), None, "hidden");
+        while a.settings.value("readtime") != "on" {
+            a.settings.cycle(i).unwrap();
+        }
+        // 清空, then 确认.
+        a.act(Act::ClearRecent).unwrap();
+        a.act(Act::ClearRecent).unwrap();
+        assert_eq!(a.time_line(), None, "cleared with 最近阅读");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
