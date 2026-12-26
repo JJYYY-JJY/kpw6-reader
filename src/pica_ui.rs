@@ -2407,13 +2407,37 @@ impl App {
             .copied()
             .collect();
         y += self.line_h(T_META) + 16;
+        // How far each chapter was read (the places kept, read once): all of it when finished
+        // (`progress::finished`), else the part up to its page; None with no place kept (never
+        // read, or let go to keep the file small) or no page list here to measure it by.
+        let table = crate::progress::Table::read(Path::new(&self.state));
+        let read_part = |order: u64| -> Option<f32> {
+            let at = table.get(&[format!("pica:{}:{order}", c.id)])?.0;
+            let pages = self.chapter_pages(&c.id, order);
+            match pages {
+                0 => None,
+                _ if crate::progress::finished(at, pages) => Some(1.0),
+                _ => Some((at + 1) as f32 / pages as f32),
+            }
+        };
         let cw = (w - 2 * PAD - (EPS_COLS - 1) * 20) / EPS_COLS;
         let eps: Box<dyn Iterator<Item = &Ep>> =
             if v.rev { Box::new(v.eps.iter().rev()) } else { Box::new(v.eps.iter()) };
-        for (k, e) in eps.skip(v.screen * per).take(per).enumerate() {
+        let shown: Vec<&Ep> = eps.skip(v.screen * per).take(per).collect();
+        let parts: Vec<Option<f32>> = shown.iter().map(|e| read_part(e.order)).collect();
+        for (k, (e, part)) in shown.into_iter().zip(parts).enumerate() {
             let r = Rect::new(PAD + (k % EPS_COLS) * (cw + 20), y + (k / EPS_COLS) * EPS_ROW, cw, EPS_ROW - 20);
             let dark = Some(e.order) == last;
             self.button(r, &ep_label(e), T_META, Some(Act::Read(e.order)), dark);
+            // How far it was read: a line along the bottom, inside the frame.
+            if let Some(f) = part {
+                let len = ((r.w - 28) as f32 * f.min(1.0)).round() as usize;
+                ui::fill(
+                    &mut self.canvas,
+                    Rect::new(r.x + 14, r.y + r.h - 14, len.max(6), 6),
+                    if dark { WHITE } else { BLACK },
+                );
+            }
             // Downloaded (reads offline): a small square in the corner.
             let mark = Rect::new(r.x + r.w - 26, r.y + 10, 16, 16);
             if v.done.contains(&e.order) {
@@ -2688,11 +2712,14 @@ impl App {
     fn chapter_place(&self, id: &str, order: u64) -> (Option<usize>, usize) {
         let at =
             crate::progress::Progress::new(Path::new(&self.state), &[format!("pica:{id}:{order}")]).load().map(|s| s.0);
-        let pages =
-            crate::atomic::read_text(&self.dir.join("cache").join(id).join(order.to_string()).join("pages.tsv"))
-                .map(|t| t.lines().skip(1).filter(|l| l.contains('\t')).count())
-                .unwrap_or(0);
-        (at, pages)
+        (at, self.chapter_pages(id, order))
+    }
+
+    /// How many pages chapter `order` of comic `id` has in its saved list (0: not known here).
+    fn chapter_pages(&self, id: &str, order: u64) -> usize {
+        crate::atomic::read_text(&self.dir.join("cache").join(id).join(order.to_string()).join("pages.tsv"))
+            .map(|t| t.lines().skip(1).filter(|l| l.contains('\t')).count())
+            .unwrap_or(0)
     }
 
     /// The chapter of comic `id` (of `eps`) to go on with ([`resume_ep`]): when the one read
@@ -6142,6 +6169,63 @@ mod tests {
     /// 继续阅读 of a comic whose chapter read last was read to its last page: the next chapter
     /// (as reading on from that page would); a chapter not finished, the last one, or one whose
     /// page count is not known here, that chapter.
+    /// The chapter list marks how far each chapter was read: a line along the bottom of its
+    /// button, whole when finished, part of the way when not; nothing for one with no record
+    /// (never read, or read so long ago that its place was let go).
+    #[test]
+    fn the_chapter_list_shows_how_far_each_chapter_was_read() {
+        if Fonts::for_test().is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("kpw6-ep-marks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
+        a.no_covers = true;
+        let c = comic(1);
+        for (order, page) in [(1u64, 9usize), (2, 4)] {
+            crate::progress::Progress::new(Path::new(&a.state), &[format!("pica:{}:{order}", c.id)])
+                .save(page, 0, &format!("{:04}.jpg", page + 1))
+                .unwrap();
+            let d = a.dir.join("cache").join(&c.id).join(order.to_string());
+            std::fs::create_dir_all(&d).unwrap();
+            let t = (1..=10).fold("title\tx\n".to_string(), |t, k| t + &format!("{k:04}.jpg\thttp://x/{k}\n"));
+            std::fs::write(d.join("pages.tsv"), t).unwrap();
+        }
+        // Chapter 3: a place, but no page list here: how far is not known.
+        crate::progress::Progress::new(Path::new(&a.state), &[format!("pica:{}:3", c.id)])
+            .save(2, 0, "0003.jpg")
+            .unwrap();
+        a.stack.push(View::Comic(ComicView {
+            comic: c.clone(),
+            desc: String::new(),
+            eps: (1..=4).map(|o| Ep { order: o, title: format!("第{o}话") }).collect(),
+            screen: 0,
+            offline: false,
+            fav: None,
+            liked: None,
+            done: HashSet::new(),
+            part: HashSet::new(),
+            comments: 0,
+            rev: false,
+            updated: String::new(),
+        }));
+        a.render();
+        let w = a.canvas.w;
+        // The chapter's own button (the last target that reads it: 开始阅读 comes first).
+        let rect = |o: u64| a.hits.iter().rev().find(|(_, h)| *h == Act::Read(o)).map(|(r, _)| *r).unwrap();
+        let bar = |o: u64, f: f32| {
+            let r = rect(o);
+            let x = r.x + 14 + ((r.w - 28) as f32 * f) as usize;
+            a.canvas.px[(r.y + r.h - 12) * w + x.min(r.x + r.w - 15)]
+        };
+        assert_eq!((bar(1, 0.05), bar(1, 0.95)), (BLACK, BLACK), "finished: all along");
+        assert_eq!((bar(2, 0.05), bar(2, 0.3), bar(2, 0.9)), (BLACK, BLACK, WHITE), "page 5 of 10: half way");
+        assert_ne!(bar(3, 0.05), BLACK, "how far not known: nothing");
+        assert_ne!(bar(4, 0.05), BLACK, "never read: nothing");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn going_on_with_the_next_chapter_when_the_last_was_finished() {
         let dir = std::env::temp_dir().join(format!("kpw6-next-ep-{}", std::process::id()));
