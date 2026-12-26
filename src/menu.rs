@@ -109,14 +109,6 @@ fn x_of(page: usize, bar: Rect, info: &Info) -> usize {
     bar.x + (f * (bar.w - 1) as f64).round() as usize
 }
 
-/// Local hour and minute (the Kindle's time zone: /etc/localtime, or $TZ).
-fn clock() -> Option<(u32, u32)> {
-    // SAFETY: time(NULL) only returns; localtime_r writes the tm we pass and nothing else.
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    let t = unsafe { libc::time(std::ptr::null_mut()) };
-    (!unsafe { libc::localtime_r(&t, &mut tm) }.is_null()).then_some((tm.tm_hour as u32, tm.tm_min as u32))
-}
-
 /// A time as local "12-15 09:30" (month-day hour:minute).
 pub fn day_time(t: std::time::SystemTime) -> String {
     // (`as _`: libc's time_t is the type localtime_r takes, whatever its width on this target.)
@@ -141,29 +133,6 @@ pub fn local_ymd(secs: Option<i64>) -> Option<(i32, u32, u32)> {
     ))
 }
 
-/// Battery level in percent, and whether it is charging (from /sys/class/power_supply).
-fn battery() -> Option<(u32, bool)> {
-    let dirs = std::fs::read_dir("/sys/class/power_supply").ok()?;
-    dirs.flatten().map(|d| d.path()).find_map(|p| {
-        let read = |f: &str| std::fs::read_to_string(p.join(f)).map(|s| s.trim().to_string());
-        (read("type").ok()? == "Battery").then_some(())?;
-        let level = read("capacity").ok()?.parse().ok()?;
-        Some((level, read("status").is_ok_and(|s| s == "Charging" || s == "Full")))
-    })
-}
-
-/// "21:05 · 电量 87%" ("充电 87%" while charging); parts that are unknown are left out.
-fn status_text(clock: Option<(u32, u32)>, battery: Option<(u32, bool)>) -> String {
-    let mut parts = Vec::new();
-    if let Some((h, m)) = clock {
-        parts.push(format!("{h}:{m:02}"));
-    }
-    if let Some((level, charging)) = battery {
-        parts.push(format!("{} {level}%", if charging { "充电" } else { "电量" }));
-    }
-    parts.join(" · ")
-}
-
 fn centered(f: &Fonts, g: &mut Gray, r: Rect, size: f32, color: u8, s: &str) {
     let line = f.fit(size, s, r.w.saturating_sub(16));
     let tw = f.width(size, &line);
@@ -181,6 +150,7 @@ fn draw(
     shown: usize,
     light: Option<(i32, i32)>,
     marks: &[usize],
+    status: &str,
 ) -> (Gray, Vec<(Rect, Hit)>) {
     let mut g = page.clone();
     let (w, h) = (g.w, g.h);
@@ -248,9 +218,8 @@ fn draw(
         f.draw(&mut g, r.x + 18, py + 22, T_SMALL, BLACK, text, r);
         hits.push((r, Hit::Mark));
     }
-    let status = status_text(clock(), battery());
-    let sw = f.width(T_SMALL, &status);
-    f.draw(&mut g, w - PAD - sw, py + 22, T_SMALL, GRAY, &status, Rect::new(w / 2, py, w / 2, PANEL));
+    let sw = f.width(T_SMALL, status);
+    f.draw(&mut g, w - PAD - sw, py + 22, T_SMALL, GRAY, status, Rect::new(w / 2, py, w / 2, PANEL));
     let bar = bar_rect(w, h);
     let line_y = bar.y + bar.h / 2;
     ui::fill(&mut g, Rect::new(bar.x, line_y - 3, bar.w, 6), LIGHT);
@@ -495,9 +464,15 @@ pub fn run(
     let mut lt = light();
     let mut shown = info.page;
     let mut marks: Vec<usize> = info.marks.unwrap_or_default().to_vec();
-    let (g, mut hits) = draw(f, page, info, shown, lt, &marks);
+    // The clock and the battery as the menu opens (none of its own wakeups to keep them
+    // current); the low battery note once per drop.
+    let status = match crate::power::status() {
+        (line, Some(_)) => format!("{line} · 记得充电"),
+        (line, None) => line,
+    };
+    let (g, mut hits) = draw(f, page, info, shown, lt, &marks, &status);
     show(d, &g, false)?;
-    outln!("menu page {}/{} light {lt:?} status {}", info.page + 1, info.pages, status_text(clock(), battery()));
+    outln!("menu page {}/{} light {lt:?} status {}", info.page + 1, info.pages, status);
     print_hits(&hits);
     let bar = bar_rect(d.w(), d.h());
     let mut down: Option<(usize, usize, Option<Hit>)> = None;
@@ -513,7 +488,7 @@ pub fn run(
                     let p = page_at(x, bar, info);
                     if p != shown {
                         shown = p;
-                        let (g, h) = draw(f, page, info, shown, lt, &marks);
+                        let (g, h) = draw(f, page, info, shown, lt, &marks, &status);
                         hits = h;
                         show(d, &g, true)?;
                     }
@@ -543,7 +518,7 @@ pub fn run(
                                 Some(k) if marks[k] == info.page => return Ok(Out::Close),
                                 Some(k) => return Ok(Out::Jump(marks[k])),
                                 None => {
-                                    let (g, h) = draw(f, page, info, shown, lt, &marks);
+                                    let (g, h) = draw(f, page, info, shown, lt, &marks, &status);
                                     hits = h;
                                     show(d, &g, false)?;
                                     print_hits(&hits);
@@ -554,15 +529,10 @@ pub fn run(
                             Some(k) if k == info.current => return Ok(Out::Close),
                             Some(k) => return Ok(Out::Goto(k)),
                             None => {
-                                let (g, h) = draw(f, page, info, shown, lt, &marks);
+                                let (g, h) = draw(f, page, info, shown, lt, &marks, &status);
                                 hits = h;
                                 show(d, &g, false)?;
-                                outln!(
-                                    "menu page {}/{} light {lt:?} status {}",
-                                    info.page + 1,
-                                    info.pages,
-                                    status_text(clock(), battery())
-                                );
+                                outln!("menu page {}/{} light {lt:?} status {}", info.page + 1, info.pages, status);
                                 print_hits(&hits);
                             }
                         },
@@ -578,7 +548,7 @@ pub fn run(
                                     marks.push(info.page);
                                     marks.sort_unstable();
                                 }
-                                let (g, h) = draw(f, page, info, shown, lt, &marks);
+                                let (g, h) = draw(f, page, info, shown, lt, &marks, &status);
                                 hits = h;
                                 show(d, &g, true)?;
                                 print_hits(&hits);
@@ -591,7 +561,7 @@ pub fn run(
                                 if set_light(nv) {
                                     lt = light().or(Some((nv, m)));
                                 }
-                                let (g, h) = draw(f, page, info, shown, lt, &marks);
+                                let (g, h) = draw(f, page, info, shown, lt, &marks, &status);
                                 hits = h;
                                 show(d, &g, true)?;
                                 // Printed after the redraw: a test waits for this line, then taps.
@@ -648,16 +618,6 @@ mod tests {
     }
 
     #[test]
-    fn status_line() {
-        assert_eq!(status_text(Some((9, 5)), Some((87, false))), "9:05 · 电量 87%");
-        assert_eq!(status_text(Some((21, 30)), Some((100, true))), "21:30 · 充电 100%");
-        assert_eq!(status_text(None, Some((5, false))), "电量 5%");
-        assert_eq!(status_text(Some((0, 0)), None), "0:00");
-        let (h, m) = clock().expect("a clock");
-        assert!(h < 24 && m < 60);
-    }
-
-    #[test]
     fn menu_draws_inside_the_page() {
         let Some(f) = Fonts::for_test() else { return };
         let page = Gray::new(1272, 1696, 0x88);
@@ -673,7 +633,7 @@ mod tests {
             marks: Some(&[5, 12]),
             parts: &[],
         };
-        let (g, hits) = draw(&f, &page, &info, 5, Some((0, 24)), &[5, 12]);
+        let (g, hits) = draw(&f, &page, &info, 5, Some((0, 24)), &[5, 12], "21:05 · 电量 87%");
         assert_eq!((g.w, g.h), (1272, 1696));
         for (r, _) in &hits {
             assert!(r.x + r.w <= 1272 && r.y + r.h <= 1696, "{r:?}");
@@ -697,11 +657,11 @@ mod tests {
         assert_ne!(g.px[tick_y * 1272 + x_of(8, bar, &info)], BLACK);
         // No bookmarks here (none given): no button.
         let plain = Info { marks: None, ..info };
-        let (_, plain_hits) = draw(&f, &page, &plain, 5, None, &[]);
+        let (_, plain_hits) = draw(&f, &page, &plain, 5, None, &[], "");
         assert!(!plain_hits.iter().any(|(_, h)| matches!(h, Hit::Mark | Hit::Marks)));
         // The list of bookmarks: its button only when there are some.
         assert!(has(Hit::Marks));
-        let (_, none) = draw(&f, &page, &Info { marks: Some(&[]), ..info }, 5, None, &[]);
+        let (_, none) = draw(&f, &page, &Info { marks: Some(&[]), ..info }, 5, None, &[], "");
         assert!(none.iter().any(|(_, h)| *h == Hit::Mark) && !none.iter().any(|(_, h)| *h == Hit::Marks));
         // Each bookmark on exactly one screen of its list, the page's own one dark.
         let many: Vec<usize> = (0..40).map(|i| i * 3).collect();

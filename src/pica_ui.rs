@@ -1216,6 +1216,8 @@ struct App {
     dl_rect: Option<Rect>,
     /// The comics of 追更 as last looked (at the start, or the list opened): id, chapters now.
     updates: RefCell<Option<HashMap<String, u64>>>,
+    /// The low battery note on the home screen ([`crate::power::status`]), until the next tap.
+    low_note: Option<String>,
     updates_rx: Option<mpsc::Receiver<Vec<Comic>>>,
     /// Comics taken out of the favourites since the app started (and not added back): the look
     /// at 追更 begun then may still find them.
@@ -1282,6 +1284,7 @@ impl App {
             logged_out: false,
             dl_saved: None,
             updates: RefCell::new(None),
+            low_note: None,
             updates_rx: None,
             fav_off: HashSet::new(),
             settings,
@@ -1541,8 +1544,25 @@ impl App {
         if punch {
             self.header_chip(&right, Act::Punch);
         }
+        // The clock and the battery beside the title, as the screen is drawn; the low battery
+        // note once per drop, kept until the next tap.
+        let (status, note) = crate::power::status();
+        if note.is_some() {
+            self.low_note = note;
+        }
+        let sx = PAD + self.fonts.width(T_HEAD, "哔咔漫画") + 40;
+        let rw = if right.is_empty() { 0 } else { self.fonts.width(T_META, right.as_str()).min(w / 3) + 50 };
+        let room = w.saturating_sub(sx + PAD + rw);
+        if !status.is_empty() && room > 100 {
+            self.text(sx, (HEAD - self.line_h(T_META)) / 2 + 4, T_META, GRAY, &status, room);
+        }
         let bw = w - 2 * PAD;
         let mut y = HEAD + 40;
+        if let Some(n) = self.low_note.clone() {
+            outln!("home note {n}");
+            self.text(PAD, y, T_BTN, BLACK, &n, bw);
+            y += self.line_h(T_BTN) + 30;
+        }
         if !self.api.logged_in() || self.user.as_deref() == Some("登录已过期") {
             let hint =
                 if self.api.logged_in() { "登录已过期：再登录一次就好。" } else { "还没有登录。" };
@@ -3870,6 +3890,7 @@ impl App {
     // ------------------------------------------------------------------ actions
 
     fn act(&mut self, a: Act) -> Result<Flow, String> {
+        self.low_note = None;
         // The shelf folder on screen changed since it was listed (books copied in or out with the
         // reader running): listed again first. A tapped row that now holds another book only
         // shows the new listing, so the tap never opens a book it was not aimed at.
@@ -8080,6 +8101,41 @@ mod tests {
     /// is passed over, one moved or renamed is where it is now, a comic of a hidden category is
     /// left out, and 清空 (最近阅读) empties it until a book is read again. A tap goes on with it
     /// as 继续阅读 would: the next book of its folder when it was finished.
+    /// The home screen has the clock and the battery beside its title, and says once when the
+    /// battery is low: the note stays until the next tap, and does not come back at the same
+    /// level.
+    #[test]
+    fn home_says_once_when_the_battery_is_low() {
+        if Fonts::for_test().is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("kpw6-home-low-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bat = dir.join("power").join("bd71827_bat");
+        std::fs::create_dir_all(&bat).unwrap();
+        std::fs::write(bat.join("capacity"), "18\n").unwrap();
+        std::fs::write(bat.join("charging"), "0\n").unwrap();
+        crate::power::TEST_ROOT.with(|r| *r.borrow_mut() = Some(dir.join("power")));
+        let mut a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
+        a.no_covers = true;
+        a.render();
+        check_hits(&a);
+        assert_eq!(a.low_note.as_deref(), Some("电量只剩 18%，记得充电"));
+        // Drawn again (a cover came, say): still there.
+        a.render();
+        assert!(a.low_note.is_some());
+        let dark =
+            |a: &App| (HEAD + 40..HEAD + 90).any(|y| (PAD..PAD + 300).any(|x| a.canvas.px[y * a.canvas.w + x] < 128));
+        assert!(dark(&a), "the note is drawn under the header");
+        a.act(Act::Search).unwrap();
+        assert_eq!(a.low_note, None, "a tap ends it");
+        a.stack.truncate(1);
+        a.render();
+        assert_eq!(a.low_note, None, "said once at this level");
+        crate::power::TEST_ROOT.with(|r| *r.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn home_lists_what_was_read_before() {
         let dir = std::env::temp_dir().join(format!("kpw6-home-recent-{}", std::process::id()));

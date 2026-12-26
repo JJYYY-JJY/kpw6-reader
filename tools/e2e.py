@@ -141,7 +141,7 @@ MANUAL = [
     ("下载时插 USB", "测完后拔掉 USB，在哔咔里开始下载一部漫画，再插上电脑选“传输文件”，过一会儿拔掉",
      "插着时不死机，拔掉后下载接着走，已下载里能看"),
     ("看截图", "打开输出文件夹里的截图",
-     "shelf-finished：第 10 卷标着“读完”；last-page-note：底下有“读完了：这是这个文件夹的最后一本”；home-folder-done：继续阅读写着“读完了”；kindle-home：是 Kindle 自己的主页；page-*：没有残影、白边裁得对；"
+     "shelf-finished：第 10 卷标着“读完”；last-page-note：底下有“读完了：这是这个文件夹的最后一本”；home-folder-done：继续阅读写着“读完了”；home：标题旁有时间和电量，和 Kindle 自己显示的电量差不多；kindle-home：是 Kindle 自己的主页；page-*：没有残影、白边裁得对；"
      "crop-*：前 9 页画面一样大、第 9 页左边没有黑条、最后两张各是跨页的完整一半"),
 ]
 
@@ -456,6 +456,15 @@ def main(argv=None):
             app.wait(r"^screen home$")
             app.wait(r"^hit Fav ")
             app.shot("home")
+            # The battery beside the title: what the app read (the raw value, the file), and the
+            # file where KOReader reads it on this model, read here too, both for the summary.
+            text, end = app.wait(r"^battery (none|\d+% .*)$")
+            line = text[text.rfind("\n", 0, end) + 1 : end]
+            raw = out("cat /sys/class/power_supply/bd71827_bat/capacity /sys/class/power_supply/bd71827_bat/status"
+                      " 2>/dev/null | tr '\\n' ' '; true").strip()
+            got = "读不到" if line == "battery none" else line.removeprefix("battery ")
+            numbers["电量"] = f"应用读到 {got}；bd71827_bat 里是 {raw or '（没有这个文件）'}"
+            print(f"      battery: {numbers['电量']}", flush=True)
 
         def ranking():
             at = app.mark()
