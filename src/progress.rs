@@ -41,6 +41,11 @@ impl Progress {
         Progress { id: clean(&id), ..self }
     }
 
+    /// The file the places are kept in.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// Remember `n` of each kind in this file instead of `MAX_BOOKS`.
     pub fn keeping(self, n: usize) -> Self {
         Progress { keep: n.max(1), ..self }
@@ -95,7 +100,7 @@ impl Progress {
 }
 
 /// A book's key: its arguments made absolute.
-fn key(args: &[String]) -> String {
+pub(crate) fn key(args: &[String]) -> String {
     let key = args
         .iter()
         .map(|a| fs::canonicalize(a).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| a.clone()))
@@ -217,7 +222,7 @@ pub fn resolve(saved: &Saved, names: &[String]) -> Option<(usize, usize)> {
 }
 
 /// Tabs and newlines would break the line format.
-fn clean(s: &str) -> String {
+pub(crate) fn clean(s: &str) -> String {
     s.replace(['\t', '\n', '\r'], " ")
 }
 
