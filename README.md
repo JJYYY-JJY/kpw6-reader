@@ -139,6 +139,25 @@ py -3 -I tools/e2e.py --build --manual
   `rustup target add armv7-unknown-linux-musleabihf`、`py -3 -m pip install ziglang==0.17.1 pillow`、
   `cargo install cargo-zigbuild --version 0.25.0 --locked`。
 - 不想在电脑上编：把 `--build` 换成 `--from-ci`，用 main 上 CI 最近一次编好的程序（要装 GitHub CLI 并 `gh auth login`）。
+
+### 快速检查（约 4 分钟）
+
+只想先看最新的改动在真机上对不对，用快速模式。它先跑最可能和电脑上不一样的：启动和退出（各用了几秒）、
+电量（读的是哪个文件、原始值）、暖光（调一档再改回去）、反色后的刷新（截图看残影）、翻页耗时，
+再跑最后一本的结尾提示、继续阅读“读完了”、目录的“跳到…”、阅读时长、书架上删书（只删它自己拷进去的那本）。
+最后的中文小结很短，可以直接贴进聊天。
+
+Windows（PowerShell，在仓库文件夹里，用 CI 编好的程序，不用在电脑上编）：
+
+```
+py -3 -I tools/e2e.py --from-ci --only quick
+```
+
+Linux / macOS：
+
+```
+python3 -I tools/e2e.py --from-ci --only quick
+```
 - WSL 里照 Linux 的命令跑也行，但 `ssh kindle` 要在 WSL 里也能连上。
 
 ## 第三方代码

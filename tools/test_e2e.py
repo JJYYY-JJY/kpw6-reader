@@ -356,5 +356,20 @@ class Summary(unittest.TestCase):
         self.assertIn("1. 下载时插 USB", text)
 
 
+    def test_the_quick_summary_is_short(self):
+        steps = [(n, None) for n in e2e.QUICK]
+        results = [(n, True, "2.0s") for n in e2e.QUICK]
+        numbers = {"启动用时": "3.2 秒", "电量": "应用读到 80%", "暖光": "原来 5/24", "翻页": "中位 400 毫秒"}
+        text = e2e.summary(results, steps, numbers, set(), "/tmp/x", quick=True)
+        self.assertIn("== kpw6 真机检查（快速）==", text)
+        self.assertIn(f"自动检查：{len(e2e.QUICK)} 项，通过 {len(e2e.QUICK)} 项", text)
+        self.assertNotIn("下载时插 USB", text, "the full check's hands-on items stay out")
+        self.assertIn("page-inverted", text)
+        self.assertLess(len(text.splitlines()), 25, "short enough to paste into a chat")
+        self.assertTrue(all(n in e2e.NAMES for n in e2e.QUICK), [n for n in e2e.QUICK if n not in e2e.NAMES])
+        self.assertEqual(e2e.QUICK[0], "start")
+        self.assertEqual(e2e.QUICK[-2:], ["quit", "kindle ui back"])
+
+
 if __name__ == "__main__":
     unittest.main()

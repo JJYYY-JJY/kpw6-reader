@@ -41,6 +41,9 @@ FIFO = "/var/tmp/kpw6-e2e-taps"
 # Minutes a whole run is expected to take (not counting --build), said when it starts; the
 # summary says how long it took.
 EXPECTED_MIN = 15
+# The quick check (--only quick): what is newest and most likely to differ on the Kindle.
+QUICK_MIN = 4
+QUICK = ["start", "quick reading", "quick end", "delete a book", "quit", "kindle ui back"]
 # The 页码 row of the settings (its place in settings::ITEMS).
 PAGENUM = 10
 READTIME = 11
@@ -136,7 +139,17 @@ NAMES = {
     "kindle ui back": "Kindle 界面恢复",
     "crop pages": "裁边、黑边、跨页中缝",
     "touch by hand": "手指点按和滑动",
+    "quick reading": "翻页耗时、亮度、暖光、反色、跳到…",
+    "quick end": "最后一本的结尾提示、继续阅读、阅读时长",
 }
+
+# What a person looks at after the quick check.
+QUICK_MANUAL = [
+    ("看截图", "打开输出文件夹里的截图",
+     "page-inverted、page-inverted-turned：黑底白画，翻页后残影多不多；toc-jump：第 2 卷标成灰色；"
+     "last-page-note：底下有“读完了”；home-folder-done：继续阅读写着“读完了”，下面一行“今天读了…”，标题旁有时间和电量；"
+     "delete-ask：确认删除不在手指按的地方；kindle-home：是 Kindle 自己的主页"),
+]
 
 # What only a person can check: (name, what to do, how to know it is right).
 MANUAL = [
@@ -188,10 +201,10 @@ def crop_check(first, second):
     return True, f"9 页都是 {w0}×{h0}，黑边页从 x={x9} 起，跨页拆在 {right[0]}"
 
 
-def summary(results, steps, numbers, manual_done, out_dir):
+def summary(results, steps, numbers, manual_done, out_dir, quick=False):
     """The summary in Chinese: automatic checks (passed, failed, not run), the numbers worth
-    knowing, then what a person still has to look at or do."""
-    lines = ["", "== kpw6 真机检查 =="]
+    knowing, then what a person still has to look at or do (`quick`: of the quick check)."""
+    lines = ["", "== kpw6 真机检查（快速）==" if quick else "== kpw6 真机检查 =="]
     ran = {name for name, _, _ in results}
     ok = sum(1 for _, good, _ in results if good)
     lines.append(f"自动检查：{len(steps)} 项，通过 {ok} 项" + ("" if ok == len(steps) else f"，没过 {len(steps) - ok} 项"))
@@ -204,7 +217,7 @@ def summary(results, steps, numbers, manual_done, out_dir):
     if numbers:
         lines.append("数字：")
         lines.extend(f"  {k}：{v}" for k, v in numbers.items())
-    left = [m for m in MANUAL if m[0] not in manual_done]
+    left = [m for m in (QUICK_MANUAL if quick else MANUAL) if m[0] not in manual_done]
     if left:
         lines.append("需要人看或动手：")
         for i, (name, do, right) in enumerate(left, 1):
@@ -393,7 +406,7 @@ def main(argv=None):
     ap.add_argument("--host", default="192.168.15.201")
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--out", default=os.path.join(ROOT, "target", "e2e"))
-    ap.add_argument("--only", choices=["idle", "start", "queue", "resume"], help="idle: with --secs 60, a slow download keeps the app up past it (about 4 min); start: start and quit (startup timing); queue: queued downloads move on while reading; resume: downloads left at quit go on at the next start")
+    ap.add_argument("--only", choices=["quick", "idle", "start", "queue", "resume"], help="quick: about 4 min, the newest and most hardware-bound checks (start and exit, battery, warm light, inverted refresh, page turns, then the rest); idle: with --secs 60, a slow download keeps the app up past it (about 4 min); start: start and quit (startup timing); queue: queued downloads move on while reading; resume: downloads left at quit go on at the next start")
     ap.add_argument("--build", action="store_true", help="build the Kindle binary first (cargo kbuild)")
     ap.add_argument("--from-ci", action="store_true", help="use the binary main's CI built (needs the GitHub CLI, signed in)")
     ap.add_argument("--manual", action="store_true", help="also the checks that need a person's hands")
@@ -401,8 +414,9 @@ def main(argv=None):
     ap.add_argument("--turns", type=int, default=200, help="page turns of the long reading check")
     a = ap.parse_args(argv)
     setup_console()
-    if not a.only:
-        print(f"kpw6 真机检查：预计约 {EXPECTED_MIN} 分钟{'（先编译，另算）' if a.build else ''}", flush=True)
+    expected = QUICK_MIN if a.only == "quick" else EXPECTED_MIN
+    if a.only in (None, "quick"):
+        print(f"kpw6 真机检查{'（快速）' if a.only else ''}：预计约 {expected} 分钟{'（先编译，另算）' if a.build else ''}", flush=True)
     started = time.time()
     if a.build:
         build()
@@ -462,7 +476,7 @@ def main(argv=None):
         secs = 60 if a.only == "idle" else 600
 
         def launch(log=">"):
-            took.append(True)
+            took.append(time.time())
             out(f"cd / && {env} setsid sh /mnt/us/kpw6/kpw6-run.sh {DEV_BIN} pica ui --state {DEV_DIR}/progress.txt --secs {secs} {log} {DEV_DIR}/ui.log 2>&1 < /dev/null &")
 
         launch()
@@ -605,6 +619,65 @@ def main(argv=None):
             n = out(f"ls {DEV_DIR}/cache/c00000000000000000000007/1 {DEV_DIR}/cache/c00000000000000000000007/2 | grep -c '^0'").strip()
             if n != "24":
                 raise Fail(f"{n} pages in the cache, want 24")
+
+        def light_steps(pages):
+            """With the reading menu open (a book of `pages` files): the front light a step up and
+            back, the warm light a step and back (put back even if this fails half way), then 反色
+            on, a page turned so, and off. Leaves the menu closed."""
+            m = app.menu_hits()
+            if "Light(1)" in m:
+                at = app.mark()
+                app.tap_menu("Light(1)")
+                app.wait(r"^light (\d+) -> ", after=at)
+                time.sleep(0.5)
+                at = app.mark()
+                app.tap_menu("Light(-1)")
+                app.wait(r"^light (\d+) -> ", after=at)
+            # Warm light: one step and back, read from powerd each time; left as it was even if
+            # this fails half way (and once more at the end of the check).
+            text = app.log()
+            seen = re.findall(r"^menu warmth (None|Some\(\((\d+), (\d+)\)\))$", text, re.M)
+            if not seen or seen[-1][0] == "None":
+                numbers["暖光"] = f"菜单里没有暖光（powerd 的 currentAmberLevel 是 {warm0 or '读不到'}）"
+            else:
+                v, top = int(seen[-1][1]), int(seen[-1][2])
+                there, back = ("Warm(1)", "Warm(-1)") if v < top else ("Warm(-1)", "Warm(1)")
+                try:
+                    at = app.mark()
+                    app.tap_menu(there)
+                    text, end = app.wait(rf"^warmth {v} -> (\d+)$", after=at)
+                    nv = int(re.search(r"(\d+)$", text[:end]).group(1))
+                    now = out("lipc-get-prop com.lab126.powerd currentAmberLevel").strip()
+                    if nv == v or now != str(nv):
+                        raise Fail(f"warm light {v} -> {nv}, powerd says {now}")
+                    time.sleep(0.3)
+                    at = app.mark()
+                    app.tap_menu(back)
+                    app.wait(rf"^warmth {nv} -> {v}$", after=at)
+                    numbers["暖光"] = f"原来 {v}/{top}，调到 {nv}（powerd 读回 {now}），已改回 {v}"
+                finally:
+                    if out("lipc-get-prop com.lab126.powerd currentAmberLevel").strip() != str(v):
+                        ssh(f"lipc-set-prop -i com.lab126.powerd currentAmberLevel {v}")
+            # 反色 from the menu (still open): the page shown again light on dark (with a flash),
+            # then back.
+            at = app.mark()
+            app.tap_menu("Invert")
+            _, pos = app.wait(r"^invert on$", after=at)
+            app.wait(rf"^page \d+(\.\d)?/{pages} .* flash=true ", after=pos)
+            time.sleep(0.5)
+            app.shot("page-inverted")
+            # A page turned while inverted (no flash of its own): what ghosting looks like.
+            at = app.mark()
+            app.tap(150, 900)
+            app.wait(rf"^page \d+(\.\d)?/{pages} ", after=at)
+            time.sleep(0.5)
+            app.shot("page-inverted-turned")
+            if "invert=on" not in out(f"cat {DEV_DIR}/settings.txt"):
+                raise Fail("反色 switched in the menu was not kept")
+            app.open_menu()
+            at = app.mark()
+            app.tap_menu("Invert")
+            app.wait(r"^invert off$", after=at)
 
         def read():
             h = app.hits()
@@ -754,60 +827,7 @@ def main(argv=None):
             app.wait(r"^page 1/12 ", after=pos)
             # Front light: one step up and back down (left as it was).
             app.open_menu()
-            m = app.menu_hits()
-            if "Light(1)" in m:
-                at = app.mark()
-                app.tap_menu("Light(1)")
-                app.wait(r"^light (\d+) -> ", after=at)
-                time.sleep(0.5)
-                at = app.mark()
-                app.tap_menu("Light(-1)")
-                app.wait(r"^light (\d+) -> ", after=at)
-            # Warm light: one step and back, read from powerd each time; left as it was even if
-            # this fails half way (and once more at the end of the check).
-            text = app.log()
-            seen = re.findall(r"^menu warmth (None|Some\(\((\d+), (\d+)\)\))$", text, re.M)
-            if not seen or seen[-1][0] == "None":
-                numbers["暖光"] = f"菜单里没有暖光（powerd 的 currentAmberLevel 是 {warm0 or '读不到'}）"
-            else:
-                v, top = int(seen[-1][1]), int(seen[-1][2])
-                there, back = ("Warm(1)", "Warm(-1)") if v < top else ("Warm(-1)", "Warm(1)")
-                try:
-                    at = app.mark()
-                    app.tap_menu(there)
-                    text, end = app.wait(rf"^warmth {v} -> (\d+)$", after=at)
-                    nv = int(re.search(r"(\d+)$", text[:end]).group(1))
-                    now = out("lipc-get-prop com.lab126.powerd currentAmberLevel").strip()
-                    if nv == v or now != str(nv):
-                        raise Fail(f"warm light {v} -> {nv}, powerd says {now}")
-                    time.sleep(0.3)
-                    at = app.mark()
-                    app.tap_menu(back)
-                    app.wait(rf"^warmth {nv} -> {v}$", after=at)
-                    numbers["暖光"] = f"原来 {v}/{top}，调到 {nv}（powerd 读回 {now}），已改回 {v}"
-                finally:
-                    if out("lipc-get-prop com.lab126.powerd currentAmberLevel").strip() != str(v):
-                        ssh(f"lipc-set-prop -i com.lab126.powerd currentAmberLevel {v}")
-            # 反色 from the menu (still open): the page shown again light on dark (with a flash),
-            # then back.
-            at = app.mark()
-            app.tap_menu("Invert")
-            _, pos = app.wait(r"^invert on$", after=at)
-            app.wait(r"^page \d+(\.\d)?/12 .* flash=true ", after=pos)
-            time.sleep(0.5)
-            app.shot("page-inverted")
-            # A page turned while inverted (no flash of its own): what ghosting looks like.
-            at = app.mark()
-            app.tap(150, 900)
-            app.wait(r"^page \d+(\.\d)?/12 ", after=at)
-            time.sleep(0.5)
-            app.shot("page-inverted-turned")
-            if "invert=on" not in out(f"cat {DEV_DIR}/settings.txt"):
-                raise Fail("反色 switched in the menu was not kept")
-            app.open_menu()
-            at = app.mark()
-            app.tap_menu("Invert")
-            app.wait(r"^invert off$", after=at)
+            light_steps(12)
             app.open_menu()
             # The chapter list: the second screen, then a chapter from it.
             at = app.mark()
@@ -1779,6 +1799,92 @@ def main(argv=None):
                     with open(os.path.join(a.out, f"crop-{name}"), "wb") as f:
                         f.write(png)
 
+        def quick_start():
+            start()
+            numbers["启动用时"] = f"{time.time() - took[0]:.1f} 秒（到主页出来）"
+
+        def quick_read():
+            # 系列 A's 第 1 卷: page turns timed; the lights and 反色 from the menu; 跳到… in its
+            # contents (the folder's books).
+            app.tap_act("Shelf", "list")
+            app.tap_act("Open(0)", "list")
+            at = app.mark()
+            app.tap_act("Open(0)")
+            _, pos = app.wait(r"^reading local 第 1 卷 \(6 files\)$", after=at)
+            app.wait(r"^page 1/6 ", after=pos)
+            for _ in range(4):
+                at = app.mark()
+                app.tap(150, 900)
+                app.wait(r"^page \d+(\.\d)?/6 ", after=at)
+            log = app.log()[pos:]
+            totals = sorted(float(t) for t in re.findall(r"^page \d+(?:\.\d)?/6 .* total=([\d.]+)ms", log, re.M)[1:])
+            if totals:
+                numbers["翻页"] = f"中位 {totals[len(totals) // 2]:.0f} 毫秒，最长 {totals[-1]:.0f} 毫秒（{len(totals)} 页，含刷新）"
+            ms = saves(log)
+            if ms:
+                numbers["翻页存进度"] = f"中位 {sorted(ms)[len(ms) // 2]:.1f} 毫秒，最长 {max(ms):.1f} 毫秒"
+            app.open_menu()
+            light_steps(6)
+            # The folder's books are 第 1, 2, 10 卷: 5 is none of them, the nearest is 第 2 卷.
+            app.open_menu()
+            at = app.mark()
+            app.tap_menu("Toc")
+            app.wait(r"^menu toc 1/", after=at)
+            at = app.mark()
+            app.tap_toc("Jump")
+            app.wait(r'^menu pad ""$', after=at)
+            t = app.tap_pad("Digit('5')")
+            app.wait(r'^menu pad "5"$', after=t)
+            app.tap_pad("Go")
+            app.wait(r"^menu toc jump 5 -> Nearest\(1\) .*第 2 卷", after=at)
+            time.sleep(0.3)
+            app.shot("toc-jump")
+            at = app.mark()
+            app.tap_toc("Close")
+            app.wait(r"^menu page ", after=at)
+            at = app.mark()
+            app.tap(W // 2, 500)  # the page between the bars: the menu closes
+            app.wait(r"^page \d+(\.\d)?/6 ", after=at)
+            at = app.mark()
+            app.tap(W // 2, 40)  # top middle = back to the shelf
+            app.wait(r"^screen list$", after=at)
+
+        def quick_end():
+            # 第 10 卷, the folder's last: its end note, then back to the shelf; on the home screen
+            # 继续阅读 says the folder is done, and how long was read today.
+            at = app.mark()
+            app.tap_act("Open(2)")
+            _, pos = app.wait(r"^reading local 第 10 卷 \(3 files\)$", after=at)
+            app.wait(r"^page 1/3 ", after=pos)
+            for want in ("2", "3"):
+                t = app.mark()
+                app.tap(150, 900)
+                app.wait(rf"^page {want}(\.\d)?/3 ", after=t)
+            t = app.mark()
+            app.tap(150, 900)
+            app.wait(r"^end note$", after=t)
+            time.sleep(0.5)
+            app.shot("last-page-note")
+            t = app.mark()
+            app.tap(150, 900)
+            app.wait(r"^screen list$", after=t)
+            app.tap_act("Back", "list")
+            at = app.mark()
+            app.tap_act("Back", "home")
+            app.wait(r"^home 读完了 · 本地 · 点开回到文件夹$", after=at)
+            text, end = app.wait(r"^home time 今天读了 .+$", after=at)
+            numbers["阅读时长"] = text[text.rfind("\n", 0, end) + 1 : end].removeprefix("home time ")
+            app.shot("home-folder-done")
+            at = app.mark()
+            app.tap_act("Continue", "list")
+            app.wait(r"^folder done$", after=at)
+            app.tap_act("Back", "home")
+
+        def timed_quit():
+            t0 = time.time()
+            just_quit()
+            numbers["退出用时"] = f"{time.time() - t0:.1f} 秒（到 Kindle 的界面回来之前）"
+
         def just_quit():
             app.tap_act("Quit")
             end = time.time() + 20
@@ -1787,7 +1893,11 @@ def main(argv=None):
                     raise Fail("kpw6-run.sh did not finish after Quit")
                 time.sleep(0.5)
 
-        if a.only == "start":
+        if a.only == "quick":
+            by = {"start": quick_start, "quick reading": quick_read, "quick end": quick_end, "delete a book": shelf_delete,
+                  "quit": timed_quit, "kindle ui back": kindle_ui_back}
+            steps = [(n, by[n]) for n in QUICK]
+        elif a.only == "start":
             steps = [("start", start), ("quit", just_quit)]
         elif a.only == "queue":
             steps = [("start", start), ("queue moves on while reading", queue_while_reading), ("quit", just_quit)]
@@ -1837,8 +1947,8 @@ def main(argv=None):
     if peak:
         numbers["阅读时最高内存"] = f"{peak // 1024} MB"
     took = int(time.time() - started)
-    numbers["这次用时"] = f"{took // 60} 分 {took % 60} 秒（预计约 {EXPECTED_MIN} 分钟）"
-    print(summary(results, steps, numbers, manual_done, a.out), flush=True)
+    numbers["这次用时"] = f"{took // 60} 分 {took % 60} 秒（预计约 {expected} 分钟）"
+    print(summary(results, steps, numbers, manual_done, a.out, quick=a.only == "quick"), flush=True)
     passed = [name for name, ok, _ in results if ok]
     whole = steps and "没法接着跑" not in numbers and all(name in passed for name, _ in steps)
     sys.exit(0 if whole and all(ok for _, ok, _ in results) else 1)
