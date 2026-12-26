@@ -60,6 +60,8 @@ enum Act {
     /// Every comic, newest first.
     All,
     Continue,
+    /// One of what was read before, listed under 继续阅读 on the home screen.
+    Again(usize),
     Open(usize),
     Prev,
     Next,
@@ -618,6 +620,31 @@ fn start_next(dir: &Path, dl: &mut Option<Download>, queue: &mut VecDeque<Queued
 /// The downloads while the reader is open: the reader asks `busy` (on each tap, and at least
 /// every 30 s while it is true), which also starts the next queued comic when one is done, so
 /// a queue keeps going through a long read and the reader stays awake until it is through.
+/// Something read before, as the home screen lists it under 继续阅读.
+#[derive(Clone, Debug)]
+enum Recent {
+    /// A book of the shelf, where it is now.
+    Book(PathBuf),
+    /// A comic read online, as 最近阅读 keeps it.
+    Comic(Comic),
+}
+
+impl Recent {
+    fn name(&self) -> String {
+        match self {
+            Recent::Book(p) => p.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+            Recent::Comic(c) => c.title.clone(),
+        }
+    }
+}
+
+/// What 清空 (最近阅读) hid from the home screen's list: the places of the shelf's books as they
+/// were then (`shelf::recent_reads`), in the data directory.
+const HIDDEN_FILE: &str = "recent-hidden.tsv";
+
+/// Things read before listed under 继续阅读 on the home screen.
+const RECENT_ON_HOME: usize = 4;
+
 /// Where `App::chapters_here` keeps its counts, in the data directory.
 const HERE_FILE: &str = "chapters-here.tsv";
 
@@ -1614,6 +1641,46 @@ impl App {
             [("本地漫画", Act::Shelf), ("已下载", Act::Cached), ("设置", Act::Settings)].into_iter().enumerate()
         {
             self.button(Rect::new(PAD + i * (third + 30), y, third, 150), label, T_BTN, Some(act), false);
+        }
+        y += 150 + 24;
+        // What was read before, in the room left (its heading left out where it is short, as
+        // with the 登录 line above; nothing where even small covers do not fit).
+        let mh = self.line_h(T_META);
+        let avail = (h - FOOT).saturating_sub(y + 16);
+        let name_h = 8 + mh;
+        let (heading, cover_h) = match avail.saturating_sub(name_h) {
+            a if a >= mh + 12 + 120 => (true, (a - mh - 12).min(160)),
+            a => (false, a.min(160)),
+        };
+        if cover_h >= 100 {
+            let recent = self.recent_reads_in(&shelf::root());
+            if !recent.is_empty() {
+                let mut ty = y;
+                if heading {
+                    self.text(PAD, y, T_META, GRAY, "之前读的", bw);
+                    ty += mh + 12;
+                }
+                let tw = (bw - (RECENT_ON_HOME - 1) * 30) / RECENT_ON_HOME;
+                let cw = cover_h * 3 / 4;
+                if std::env::var_os("KPW6_TAP_FIFO").is_some() {
+                    outln!("home before: {}", recent.iter().map(Recent::name).collect::<Vec<_>>().join(" | "));
+                }
+                for (i, r) in recent.iter().enumerate() {
+                    let x = PAD + i * (tw + 30);
+                    let cr = Rect::new(x + (tw - cw) / 2, ty, cw, cover_h);
+                    match r {
+                        Recent::Book(p) => {
+                            let id = format!("local:{}", p.display());
+                            self.cover(&id, &id, cr);
+                        }
+                        Recent::Comic(c) => self.cover(&c.id, &c.thumb, cr),
+                    }
+                    let name = r.name();
+                    let nw = self.fonts.width(T_META, &self.fonts.fit(T_META, &name, tw)).min(tw);
+                    self.text(x + (tw - nw) / 2, ty + cover_h + 8, T_META, BLACK, &name, tw);
+                    self.hits.push((Rect::new(x, ty, tw, cover_h + name_h), Act::Again(i)));
+                }
+            }
         }
         // Bottom: how to read, and the way out.
         let fy = h - FOOT;
@@ -2824,6 +2891,19 @@ impl App {
     /// that book still.
     fn continue_local_in(&self, root: &Path) -> Option<(PathBuf, shelf::Item, bool)> {
         let (dir, b) = self.last_local_in(root)?;
+        self.continue_from(dir, b)
+    }
+
+    /// [`App::continue_local_in`] for the book at `path`: its folder, and it or the next book.
+    fn continue_book(&self, path: &Path) -> Option<(PathBuf, shelf::Item, bool)> {
+        let path = std::fs::canonicalize(path).ok()?;
+        let dir = path.parent()?.to_path_buf();
+        let n = book::open(&[path.to_string_lossy().into_owned()]).ok()?.len();
+        let name = path.file_name()?.to_string_lossy().into_owned();
+        (n > 0).then(|| self.continue_from(dir, shelf::Item { path, name, kind: shelf::Kind::Book(n) }))?
+    }
+
+    fn continue_from(&self, dir: PathBuf, b: shelf::Item) -> Option<(PathBuf, shelf::Item, bool)> {
         let done = b.progress(Path::new(&self.state)).is_some_and(|(p, n)| crate::progress::finished(p - 1, n));
         if done {
             let mut kept = shelf::Kept::load(&self.dir.join("shelf-pages.tsv"));
@@ -2836,6 +2916,68 @@ impl App {
             }
         }
         Some((dir, b, false))
+    }
+
+    /// Open the shelf folder `dir` and read its book `b` (as 继续阅读 does).
+    fn go_on_local(&mut self, dir: &Path, b: &shelf::Item) -> Result<Flow, String> {
+        let root = std::fs::canonicalize(shelf::root()).ok();
+        let title = if Some(dir) == root.as_deref() {
+            "本地漫画".to_string()
+        } else {
+            dir.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default()
+        };
+        self.open_shelf(dir, &title)?;
+        let i = match self.stack.last() {
+            Some(View::List(l)) => {
+                l.local.iter().position(|it| std::fs::canonicalize(&it.path).ok().as_ref() == Some(&b.path))
+            }
+            _ => None,
+        };
+        self.read_local(i.ok_or("书架已经变了")?)
+    }
+
+    /// Open comic `id` and read on where it was left (the next chapter when that one was read
+    /// to its end), as 继续阅读 does.
+    fn go_on_comic(&mut self, id: &str) -> Result<Flow, String> {
+        self.open_comic(id)?;
+        // As the comic screen's button: a chapter since taken down is not asked for.
+        let order = match self.stack.last() {
+            Some(View::Comic(v)) => self.resume(id, &v.eps).map(|(e, _)| e.order),
+            _ => None,
+        };
+        self.read(order.ok_or("没有章节")?)
+    }
+
+    /// What was read before what 继续阅读 opens, the last first (`shelf::recent_reads`), for
+    /// the home screen: comics of a hidden category (屏蔽分类) left out, and those 清空 hid.
+    fn recent_reads_in(&self, root: &Path) -> Vec<Recent> {
+        let hidden: std::collections::HashSet<String> = crate::atomic::read_text(&self.dir.join(HIDDEN_FILE))
+            .unwrap_or_default()
+            .lines()
+            .map(String::from)
+            .collect();
+        let comics: HashMap<String, Comic> = self.recent().into_iter().map(|c| (c.id.clone(), c)).collect();
+        // The one 继续阅读 opens: a book of the shelf, else the comic read last.
+        let first = match self.last_local_in(root) {
+            Some((_, b)) => shelf::Read::Book(b.path),
+            None => shelf::Read::Comic(self.recent().into_iter().next().map(|c| c.id).unwrap_or_default()),
+        };
+        shelf::recent_reads(Path::new(&self.state), root, &hidden, 3 * RECENT_ON_HOME)
+            .into_iter()
+            .filter(|r| {
+                *r != first
+                    && !matches!(r, shelf::Read::Book(p)
+                        if matches!(&first, shelf::Read::Book(f) if std::fs::canonicalize(p).ok().as_ref() == Some(f)))
+            })
+            .filter_map(|r| match r {
+                shelf::Read::Book(p) => Some(Recent::Book(p)),
+                shelf::Read::Comic(id) => comics
+                    .get(&id)
+                    .filter(|c| !c.categories.iter().any(|k| self.blocked.contains(k)))
+                    .map(|c| Recent::Comic(c.clone())),
+            })
+            .take(RECENT_ON_HOME)
+            .collect()
     }
 
     /// The page chapter `order` of comic `id` was left at (0-based) and how many pages its saved
@@ -3721,6 +3863,14 @@ impl App {
                 Ok(Flow::Redraw(false))
             }
             Act::ClearRecent => {
+                // The home screen's list of what was read before goes too: the shelf's books as
+                // they are now are not listed again until read again.
+                let local: String = crate::progress::lines(Path::new(&self.state))
+                    .into_iter()
+                    .filter(|l| !l.starts_with("pica:"))
+                    .map(|l| l + "\n")
+                    .collect();
+                pica_cli::save(&self.dir.join(HIDDEN_FILE), &local)?;
                 let left = self.dir.join("last-ep.txt");
                 for f in [self.recent_path(), crate::progress::journal_of(&left), left] {
                     match std::fs::remove_file(&f) {
@@ -3836,30 +3986,20 @@ impl App {
                 // A local book: its folder of the shelf, and on from where it was left (the next
                 // book, when it was finished).
                 if let Some((dir, b, _)) = self.continue_local_in(&shelf::root()) {
-                    let root = std::fs::canonicalize(shelf::root()).ok();
-                    let title = if Some(dir.as_path()) == root.as_deref() {
-                        "本地漫画".to_string()
-                    } else {
-                        dir.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default()
-                    };
-                    self.open_shelf(&dir, &title)?;
-                    let i = match self.stack.last() {
-                        Some(View::List(l)) => {
-                            l.local.iter().position(|it| std::fs::canonicalize(&it.path).ok().as_ref() == Some(&b.path))
-                        }
-                        _ => None,
-                    };
-                    return self.read_local(i.ok_or("书架已经变了")?);
+                    return self.go_on_local(&dir, &b);
                 }
                 let c = self.recent().into_iter().next().ok_or("还没有读过漫画")?;
-                self.open_comic(&c.id)?;
-                // As the comic screen's button: a chapter since taken down is not asked for.
-                let order = match self.stack.last() {
-                    Some(View::Comic(v)) => self.resume(&c.id, &v.eps).map(|(e, _)| e.order),
-                    _ => None,
-                };
-                self.read(order.ok_or("没有章节")?)
+                self.go_on_comic(&c.id)
             }
+            // One of what was read before, under 继续阅读: on with it as 继续阅读 would.
+            Act::Again(i) => match self.recent_reads_in(&shelf::root()).into_iter().nth(i) {
+                Some(Recent::Book(p)) => {
+                    let (dir, b, _) = self.continue_book(&p).ok_or("这本书打不开了")?;
+                    self.go_on_local(&dir, &b)
+                }
+                Some(Recent::Comic(c)) => self.go_on_comic(&c.id),
+                None => Ok(Flow::Redraw(true)),
+            },
             Act::Prev | Act::Next => {
                 let fwd = a == Act::Next;
                 self.turn(fwd)?;
@@ -7811,6 +7951,102 @@ mod tests {
         save("c", 1, "2.png");
         save("b", 1, "2.png");
         assert_eq!(line(&mut a), "文件夹 · 3 本 · 读完 3 本");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Under 继续阅读 on the home screen, what was read before it, the last first: books of the
+    /// shelf and comics read online together, each once, not the one 继续阅读 opens. A book gone
+    /// is passed over, one moved or renamed is where it is now, a comic of a hidden category is
+    /// left out, and 清空 (最近阅读) empties it until a book is read again. A tap goes on with it
+    /// as 继续阅读 would: the next book of its folder when it was finished.
+    #[test]
+    fn home_lists_what_was_read_before() {
+        let dir = std::env::temp_dir().join(format!("kpw6-home-recent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let shelf = dir.join("comics");
+        std::fs::create_dir_all(shelf.join("S")).unwrap();
+        let zip =
+            |tag: u8| crate::book::tests::zip(&[("1.png", &[tag, 1][..], false), ("2.png", &[tag, 2][..], false)]);
+        for (i, b) in ["S/v1.cbz", "S/v2.cbz", "a.cbz", "gone.cbz", "old.cbz"].iter().enumerate() {
+            std::fs::write(shelf.join(b), zip(i as u8)).unwrap();
+        }
+        let mut a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
+        let state = a.state.clone();
+        let read_book = |b: &str, file: usize| {
+            let arg = shelf.join(b).to_string_lossy().into_owned();
+            let pages = crate::book::open(std::slice::from_ref(&arg)).unwrap();
+            let name = pages[file].name();
+            crate::progress::Progress::new(Path::new(&state), &[arg])
+                .with_id(crate::book::identity(&pages))
+                .save(file, 0, &name)
+                .unwrap();
+        };
+        let read_comic = |a: &App, c: &Comic| {
+            a.add_recent(c, c.eps as usize);
+            crate::progress::Progress::new(Path::new(&a.state), &[format!("pica:{}:1", c.id)]).save(0, 0, "").unwrap();
+        };
+        let hidden = Comic { categories: vec!["分类1".into()], ..comic(3) };
+        // Oldest first: old, gone, a comic of a hidden category, v1 to its end, comic 2, a, comic 1.
+        read_book("old.cbz", 0);
+        read_book("gone.cbz", 0);
+        read_comic(&a, &hidden);
+        read_book("S/v1.cbz", 1);
+        read_comic(&a, &comic(2));
+        read_book("a.cbz", 0);
+        read_comic(&a, &comic(1));
+        a.blocked.insert("分类1".into());
+        std::fs::remove_file(shelf.join("gone.cbz")).unwrap();
+        std::fs::rename(shelf.join("old.cbz"), shelf.join("S/old 改名.cbz")).unwrap();
+        let names = |a: &App| a.recent_reads_in(&shelf).iter().map(Recent::name).collect::<Vec<_>>();
+        // Comic 1 is what 继续阅读 opens.
+        assert_eq!(names(&a), ["a", comic(2).title.as_str(), "v1", "old 改名"]);
+        // On the home screen, below its buttons, a tile each (here the shelf of the home screen
+        // is not this one: the comic only).
+        if Fonts::for_test().is_some() {
+            a.no_covers = true;
+            a.render();
+            check_hits(&a);
+            if let Ok(p) = std::env::var("KPW6_SHOT") {
+                ui::write_png(&a.canvas, &p).unwrap();
+            }
+            let tiles: Vec<usize> =
+                a.hits.iter().filter_map(|(_, x)| if let Act::Again(i) = x { Some(*i) } else { None }).collect();
+            assert_eq!(tiles, [0]);
+        }
+        // v1 was finished: a tap goes on with v2, as 继续阅读 would.
+        match a.recent_reads_in(&shelf).get(2) {
+            Some(Recent::Book(p)) => {
+                let (_, b, next) = a.continue_book(p).unwrap();
+                assert_eq!((b.name.as_str(), next), ("v2", true));
+            }
+            other => panic!("{:?}", other.map(Recent::name)),
+        }
+        // A book read last: 继续阅读 is that book, not listed below it.
+        read_book("S/old 改名.cbz", 1);
+        assert_eq!(names(&a)[0], comic(1).title);
+        assert!(!names(&a).contains(&"old 改名".to_string()));
+        // 清空: nothing listed, until a book is read again.
+        a.stack.push(View::List(ListView {
+            title: "最近阅读".into(),
+            src: Source::Recent,
+            total: 0,
+            items: vec![],
+            server_page: 1,
+            server_pages: 1,
+            screen: 0,
+            local: vec![],
+            right: String::new(),
+            confirm: None,
+            sort: "",
+            stamp: None,
+            dropped: 0,
+        }));
+        a.act(Act::ClearRecent).unwrap();
+        a.act(Act::ClearRecent).unwrap();
+        assert!(names(&a).is_empty(), "{:?}", names(&a));
+        read_book("a.cbz", 1);
+        read_book("S/v2.cbz", 0);
+        assert_eq!(names(&a), ["a"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
