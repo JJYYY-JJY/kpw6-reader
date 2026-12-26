@@ -141,7 +141,7 @@ MANUAL = [
     ("下载时插 USB", "测完后拔掉 USB，在哔咔里开始下载一部漫画，再插上电脑选“传输文件”，过一会儿拔掉",
      "插着时不死机，拔掉后下载接着走，已下载里能看"),
     ("看截图", "打开输出文件夹里的截图",
-     "shelf-finished：第 10 卷标着“读完”；last-page-note：底下有“读完了：这是这个文件夹的最后一本”；kindle-home：是 Kindle 自己的主页；page-*：没有残影、白边裁得对；"
+     "shelf-finished：第 10 卷标着“读完”；last-page-note：底下有“读完了：这是这个文件夹的最后一本”；home-folder-done：继续阅读写着“读完了”；kindle-home：是 Kindle 自己的主页；page-*：没有残影、白边裁得对；"
      "crop-*：前 9 页画面一样大、第 9 页左边没有黑条、最后两张各是跨页的完整一半"),
 ]
 
@@ -1503,6 +1503,15 @@ def main(argv=None):
                 raise Fail("no progress saved while reading")
             numbers["翻页存进度"] = f"中位 {sorted(ms)[len(ms) // 2]:.1f} 毫秒，最长 {max(ms):.1f} 毫秒（{len(ms)} 次）"
             app.tap_act("Back", "list")
+            # The folder's last book was read last, to its end: 继续阅读 says so and opens the
+            # folder.
+            at = app.mark()
+            app.tap_act("Back", "home")
+            app.wait(r"^home 读完了 · 本地 · 点开回到文件夹$", after=at)
+            app.shot("home-folder-done")
+            at = app.mark()
+            app.tap_act("Continue", "list")
+            app.wait(r"^folder done$", after=at)
             app.tap_act("Back", "home")
 
         def long_reading():
