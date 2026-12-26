@@ -109,7 +109,7 @@ Kindle Paperwhite 6（Bellatrix4 / MTK HWTCON）上的独立漫画阅读引擎�
 
 ## 真机检查
 
-改完代码后，在电脑上（Kindle 用 USB 网络连着，`ssh kindle` 能登进去，屏幕亮着，Wi-Fi 连着）跑一条命令：
+改完代码后，在电脑上（Kindle 用 USB 网络连着，`ssh kindle` 能登进去，屏幕亮着，Wi-Fi 连着，Kindle 上没开着阅读器）跑一条命令：
 
 ```
 python3 -I tools/e2e.py --build --manual

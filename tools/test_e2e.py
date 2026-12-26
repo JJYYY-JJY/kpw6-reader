@@ -114,13 +114,17 @@ class FakeKindle:
     """ssh answered here: a Kindle that is awake with its Wi-Fi up, on which the app never
     shows its first screen."""
 
-    def __init__(self, binary, wifi="up"):
+    def __init__(self, binary, wifi="up", running=False):
         self.md5 = hashlib.md5(read(binary, "rb")).hexdigest()
         self.wifi = wifi
+        # kpw6 already up on the Kindle (the user reading): kpw6-run.sh's lock is there.
+        self.running = running
         self.calls = []
 
     def ssh(self, cmd, data=None, timeout=120):
         self.calls.append(cmd)
+        if self.running == "once launched" and "kpw6-run.sh" in cmd:
+            self.running = True
         answers = {
             "lipc-get-prop com.lab126.powerd state": "active",
             "lipc-get-prop com.lab126.powerd flIntensity": "12",
@@ -132,6 +136,8 @@ class FakeKindle:
             return 0, f"{self.md5}  x\n".encode(), ""
         if "operstate" in cmd:
             return 0, (self.wifi + "\n").encode(), ""
+        if cmd.startswith("ls /var/tmp/kpw6/"):
+            return 0, (b"lock\nlog\nrescue.sh\n" if self.running is True else b""), ""
         return 0, b"", ""
 
 
@@ -167,7 +173,8 @@ class Run(unittest.TestCase):
             binary = os.path.join(t, "kpw6")
             with open(binary, "wb") as f:
                 f.write(b"\x7fELF test")
-            kindle = FakeKindle(binary)
+            # The app this check started holds the screen when the first step fails.
+            kindle = FakeKindle(binary, running="once launched")
             code, text = self.run_e2e(kindle, os.path.join(t, "out"), binary)
         self.assertEqual(code, 1)
         self.assertIn("== kpw6 真机检查 ==", text)
@@ -183,8 +190,7 @@ class Run(unittest.TestCase):
             f"rm -f {e2e.FIFO}",
             f"rm -rf {e2e.DEV_DIR} {e2e.DEV_BIN} {e2e.DEV_BIN}.tmp",
         ]
-        # (The rescue runs only while kpw6-run.sh's lock is there: here it never was.)
-        for c in put_back[1:]:
+        for c in put_back:
             self.assertIn(c, calls)
         self.check_safe(calls)
         # The app ran with its own folder for every state file.
@@ -205,6 +211,24 @@ class Run(unittest.TestCase):
         self.assertNotIn("✓", text)
         self.check_safe(kindle.calls)
 
+
+    def test_the_reader_already_open_is_left_alone(self):
+        # The user is reading with kpw6 when the check starts: it says so and stops, and it does
+        # not close their reader (the rescue ends every kpw6 process) or touch the Kindle.
+        with tempfile.TemporaryDirectory() as t:
+            binary = os.path.join(t, "kpw6")
+            with open(binary, "wb") as f:
+                f.write(b"\x7fELF test")
+            kindle = FakeKindle(binary, running=True)
+            code, text = self.run_e2e(kindle, os.path.join(t, "out"), binary)
+        self.assertEqual(code, 1)
+        self.assertIn("kpw6 正在运行", text)
+        self.assertNotIn("✓", text)
+        for c in kindle.calls:
+            self.assertNotIn("rescue.sh", c)
+            self.assertNotIn("kpw6-run.sh", c)
+            self.assertNotIn("lipc-set-prop", c)
+        self.check_safe(kindle.calls)
 
 class Windows(unittest.TestCase):
     """What differs on a Windows PC (run there by the windows workflow)."""
