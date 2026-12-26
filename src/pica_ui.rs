@@ -3874,7 +3874,10 @@ impl App {
                     .filter(|l| !l.starts_with("pica:"))
                     .map(|l| l + "\n")
                     .collect();
-                pica_cli::save(&self.dir.join(HIDDEN_FILE), &local)?;
+                // (Not written, the storage full: the rest is still forgotten, files removed.)
+                if let Err(e) = pica_cli::save(&self.dir.join(HIDDEN_FILE), &local) {
+                    elog!("recent: {e}");
+                }
                 let left = self.dir.join("last-ep.txt");
                 for f in [self.recent_path(), crate::progress::journal_of(&left), left] {
                     match std::fs::remove_file(&f) {
@@ -8051,6 +8054,42 @@ mod tests {
         read_book("a.cbz", 1);
         read_book("S/v2.cbz", 0);
         assert_eq!(names(&a), ["a"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 清空 with the Kindle's storage full (or gone read-only): 最近阅读 and where each comic was
+    /// left are still forgotten (only files are removed); what hides the home screen's
+    /// 之前读的 could not be written, so that row is not hidden then.
+    #[test]
+    fn clearing_recent_works_with_the_disk_full() {
+        let dir = std::env::temp_dir().join(format!("kpw6-clear-full-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
+        a.add_recent(&comic(1), 3);
+        pica_cli::last_ep_store(&a.dir, &comic(1).id).save(2, 0, "").unwrap();
+        a.stack.push(View::List(ListView {
+            title: "最近阅读".into(),
+            src: Source::Recent,
+            total: 1,
+            items: a.recent(),
+            server_page: 1,
+            server_pages: 1,
+            screen: 0,
+            local: vec![],
+            right: String::new(),
+            confirm: None,
+            sort: "",
+            stamp: None,
+            dropped: 0,
+        }));
+        a.act(Act::ClearRecent).unwrap();
+        crate::atomic::READ_ONLY.lock().unwrap().push(dir.clone());
+        let r = a.act(Act::ClearRecent);
+        crate::atomic::READ_ONLY.lock().unwrap().retain(|p| *p != dir);
+        assert!(r.is_ok(), "{:?}", r.err());
+        assert!(a.recent().is_empty());
+        assert_eq!(pica_cli::last_ep(&a.dir, &comic(1).id), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
