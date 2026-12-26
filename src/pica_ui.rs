@@ -2935,7 +2935,21 @@ impl App {
             .map(|it| {
                 let (meta, thumb) = match it.kind {
                     shelf::Kind::Folder(n) => (
-                        format!("文件夹 · {n} 本"),
+                        // How many of the books right in it were read to the end (only those
+                        // with a place are looked at).
+                        match std::fs::canonicalize(&it.path).map(|real| {
+                            table
+                                .in_folder(&real)
+                                .into_iter()
+                                .filter(|(name, saved)| {
+                                    kept.place(&real.join(name), saved)
+                                        .is_some_and(|(p, total)| crate::progress::finished(p - 1, total))
+                                })
+                                .count()
+                        }) {
+                            Ok(done) if done > 0 => format!("文件夹 · {n} 本 · 读完 {done} 本"),
+                            _ => format!("文件夹 · {n} 本"),
+                        },
                         shelf::first_book(&it.path).map(|p| format!("local:{}", p.display())).unwrap_or_default(),
                     ),
                     shelf::Kind::Book(0) => match (book::empty(&it.path), book::other_format(&it.path)) {
@@ -7141,6 +7155,46 @@ mod tests {
         at(2, 0, "a.cbz:3.png");
         std::fs::write(shelf.join("a.cbz"), pages(5)).unwrap();
         assert_eq!(line(&mut a), "CBZ · 5 页 · 读到 3");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A folder says how many of the books in it were read to the end, by the rule a book's
+    /// own 读完 goes by.
+    #[test]
+    fn a_folder_says_how_many_books_were_finished() {
+        if Fonts::for_test().is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("kpw6-shelf-folder-done-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let shelf = dir.join("comics");
+        let series = shelf.join("S");
+        std::fs::create_dir_all(&series).unwrap();
+        let z = crate::book::tests::zip(&[("1.png", &b"x"[..], false), ("2.png", &b"y"[..], false)]);
+        for b in ["a", "b", "c"] {
+            std::fs::write(series.join(format!("{b}.cbz")), &z).unwrap();
+        }
+        let mut a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
+        a.no_covers = true;
+        let line = |a: &mut App| -> String {
+            a.open_shelf(&shelf, "本地漫画").unwrap();
+            let Some(View::List(l)) = a.stack.pop() else { panic!("no shelf") };
+            l.items[0].author.clone()
+        };
+        assert_eq!(line(&mut a), "文件夹 · 3 本");
+        let state = a.state.clone();
+        let save = |b: &str, file: usize, name: &str| {
+            let arg = series.join(format!("{b}.cbz")).to_string_lossy().into_owned();
+            crate::progress::Progress::new(Path::new(&state), &[arg])
+                .save(file, 0, &format!("{b}.cbz:{name}"))
+                .unwrap();
+        };
+        save("a", 1, "2.png");
+        save("b", 0, "1.png");
+        assert_eq!(line(&mut a), "文件夹 · 3 本 · 读完 1 本");
+        save("c", 1, "2.png");
+        save("b", 1, "2.png");
+        assert_eq!(line(&mut a), "文件夹 · 3 本 · 读完 3 本");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

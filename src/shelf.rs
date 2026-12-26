@@ -336,7 +336,15 @@ impl Kept {
         }
         let b = self.book(&item.path)?;
         let saved = found.or_else(|| table.get_with_id(&args, &b.id))?;
-        let h = place_hash(&saved);
+        self.place(&item.path, &saved)
+    }
+
+    /// Where the place `saved` falls in the book file at `path`, as `progress` gives it: from
+    /// what is kept while the book and the place are unchanged, else from its pages.
+    pub fn place(&mut self, path: &Path, saved: &crate::progress::Saved) -> Option<(usize, usize)> {
+        let args = [path.to_string_lossy().into_owned()];
+        let b = self.book(path)?;
+        let h = place_hash(saved);
         let total = b.pages;
         let at = match b.place {
             Some((kept, at)) if kept == h => at,
@@ -348,8 +356,8 @@ impl Kept {
                         book::open(&args).ok()?.iter().map(book::Page::name).collect()
                     }
                 };
-                let at = crate::progress::resolve(&saved, &names).map(|(f, _)| f);
-                let b = self.book(&item.path)?;
+                let at = crate::progress::resolve(saved, &names).map(|(f, _)| f);
+                let b = self.book(path)?;
                 b.place = Some((h, at));
                 self.changed = true;
                 at
