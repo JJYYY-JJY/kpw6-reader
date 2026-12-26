@@ -664,11 +664,13 @@ fn prepare_from(page: &book::Page, w: usize, h: usize, o: &Opts, t: &mut Timings
     let mut plan = None;
     let finish = |s: Gray, levels: (u8, u8), t: &mut Timings, lap: &mut Instant| finish_screen(s, levels, o, t, lap);
     let parts_n = parts.len();
-    for part in parts {
+    for (k, part) in parts.into_iter().enumerate() {
         let r = content_box(&g, part, page, o, w, h);
         if o.crop {
             t.lap("crop", &mut lap);
         }
+        // What of the page is shown (for the device check): "crop NAME PART/PARTS: X Y W H of W H".
+        outln!("crop {} {}/{parts_n}: {} {} {} {} of {} {}", page.name(), k + 1, r.x, r.y, r.w, r.h, g.w, g.h);
         // A long strip at the screen's width would be more than ~2 screens tall: one screen at a
         // time, all with the same levels (taken from the whole strip).
         let scale = w as f64 / r.w.max(1) as f64;
@@ -1126,6 +1128,11 @@ fn cmd_touch(o: &Opts) -> Result<(), String> {
 /// Run the page pipeline for the PW6 screen and save each result as PNG (no device needed).
 fn cmd_render(o: &Opts) -> Result<(), String> {
     let dir = o.out.as_deref().ok_or("render needs --out DIR")?;
+    // With --state, cropped as the reader does it: at the book's one scale once it is known.
+    let mut o = o.clone();
+    o.crops = o.state.as_deref().map(|s| steady::beside(Path::new(s)));
+    let o = &o;
+    let _steady = steady::Hold(progress::key(&o.files));
     std::fs::create_dir_all(dir).map_err(|e| format!("{dir}: {e}"))?;
     for (i, page) in o.pages.iter().enumerate() {
         let mut t = Timings::default();
@@ -2126,6 +2133,11 @@ fn cmd_sim(o: &Opts) -> Result<(), String> {
     if o.pages.is_empty() {
         return Err("sim needs files".into());
     }
+    // With --state, cropped as the reader does it (the book's one scale, `steady`).
+    let mut o = o.clone();
+    o.crops = o.state.as_deref().map(|s| steady::beside(Path::new(s)));
+    let o = &o;
+    let _steady = steady::Hold(progress::key(&o.files));
     let mut d = NullScreen(Duration::from_millis(o.refresh_ms));
     let mut r = Reader::new(o, 1272, 1696);
     let mut heading = true;

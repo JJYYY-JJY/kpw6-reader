@@ -265,6 +265,51 @@ class Windows(unittest.TestCase):
             self.assertIn("GitHub CLI", str(no.exception))
 
 
+def host_binary():
+    for kind in ("debug", "release"):
+        exe = os.path.join(ROOT, "target", kind, "kpw6.exe" if os.name == "nt" else "kpw6")
+        if os.path.exists(exe):
+            return exe
+    return None
+
+
+class CropBook(unittest.TestCase):
+    """The device check's crop step, run here with this computer's build (`kpw6 sim` needs no
+    screen): what it checks on the Kindle holds for the same pages and code."""
+
+    def test_the_crop_book_passes_here(self):
+        exe = host_binary()
+        gen = os.path.join(ROOT, "testdata", "generated")
+        if not exe or not os.path.exists(os.path.join(gen, "crop10.png")):
+            self.skipTest("no host build (cargo build) or no generated pages (tools/gen_testpages.py)")
+        with tempfile.TemporaryDirectory() as t:
+            book = os.path.join(t, "crop-book")
+            os.mkdir(book)
+            for name in e2e.CROP_PAGES:
+                with open(os.path.join(book, name), "wb") as f:
+                    f.write(read(os.path.join(gen, name), "rb"))
+            state = os.path.join(t, "state.txt")
+            run = lambda: subprocess.run([exe, "sim", book, "--state", state, "--from-start", "--script", "f" * 11, "--pause-ms", "0", "--refresh-ms", "1"],
+                                         capture_output=True, text=True, encoding="utf-8").stdout
+            first, second = run(), run()
+            ok, info = e2e.crop_check(first, second)
+            self.assertTrue(ok, info)
+
+    def test_the_check_says_what_is_wrong(self):
+        def line(name, part, x, y, w, h, W=1800):
+            return f"crop {name} {part}/1: {x} {y} {w} {h} of {W} 2560\n"
+        sizes = [2217, 2345] * 5
+        first = "".join(line(n, 1, 190, 170, 1457, sizes[k]) for k, n in enumerate(e2e.CROP_PAGES[:9]))
+        good = "".join(line(n, 1, 190, 170, 1458, 2348) for n in e2e.CROP_PAGES[:9])
+        good += line("crop10.png", 1, 1866, 179, 1676, 2201, 3600) + line("crop10.png", 2, 174, 180, 1680, 2200, 3600)
+        self.assertTrue(e2e.crop_check(first, good)[0])
+        self.assertIn("大小不一样", e2e.crop_check(first, good.replace("1458 2348", "1458 2217", 1))[1])
+        self.assertIn("黑边", e2e.crop_check(first, good.replace("crop09.png 1/1: 190", "crop09.png 1/1: 0"))[1])
+        middle = good.replace("1866 179 1676", "1800 179 1742").replace("174 180 1680", "174 180 1626")
+        self.assertIn("中缝", e2e.crop_check(first, middle)[1])
+        self.assertIn("裁剪记录", e2e.crop_check(first, "")[1])
+
+
 class Summary(unittest.TestCase):
     def test_summary_reads_in_chinese(self):
         steps = [("start", None), ("long reading", None), ("quit", None)]
