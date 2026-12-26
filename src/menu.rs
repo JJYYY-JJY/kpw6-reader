@@ -29,6 +29,8 @@ pub struct Info<'a> {
     pub rtl: bool,
     /// The direction can be switched here (for this comic or folder).
     pub flip_dir: bool,
+    /// The bookmarked pages (0-based), shown on the progress bar; None: no bookmarks here.
+    pub marks: Option<&'a [usize]>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,6 +67,8 @@ enum Hit {
     /// The chapter list.
     Toc,
     Direction,
+    /// Bookmark this page, or take its bookmark away.
+    Mark,
 }
 
 /// Front light level 0..=max through powerd (None off a Kindle).
@@ -165,7 +169,14 @@ fn centered(f: &Fonts, g: &mut Gray, r: Rect, size: f32, color: u8, s: &str) {
 
 /// The page with the menu drawn over it, and where its buttons are. `shown` is the page the bar
 /// marks (it follows the finger while dragging).
-fn draw(f: &Fonts, page: &Gray, info: &Info, shown: usize, light: Option<(i32, i32)>) -> (Gray, Vec<(Rect, Hit)>) {
+fn draw(
+    f: &Fonts,
+    page: &Gray,
+    info: &Info,
+    shown: usize,
+    light: Option<(i32, i32)>,
+    marks: &[usize],
+) -> (Gray, Vec<(Rect, Hit)>) {
     let mut g = page.clone();
     let (w, h) = (g.w, g.h);
     let mut hits = Vec::new();
@@ -201,14 +212,25 @@ fn draw(f: &Fonts, page: &Gray, info: &Info, shown: usize, light: Option<(i32, i
     // The direction, after it: a button when it can be switched here.
     let dir = if info.rtl { "从右往左" } else { "从左往右" };
     let dx = PAD + f.width(T_SMALL, &label) + 24;
-    if info.flip_dir {
+    let mx = if info.flip_dir {
         let text = format!("{dir} · 换");
         let r = Rect::new(dx, py + 12, f.width(T_SMALL, &text) + 36, 56);
         ui::frame(&mut g, r, 2, BLACK);
         f.draw(&mut g, r.x + 18, py + 22, T_SMALL, BLACK, &text, r);
         hits.push((r, Hit::Direction));
+        r.x + r.w + 24
     } else {
-        f.draw(&mut g, dx, py + 22, T_SMALL, GRAY, &format!("（{dir}）"), Rect::new(0, py, w, PANEL));
+        let text = format!("（{dir}）");
+        f.draw(&mut g, dx, py + 22, T_SMALL, GRAY, &text, Rect::new(0, py, w, PANEL));
+        dx + f.width(T_SMALL, &text) + 24
+    };
+    // The bookmark of the page being read (not the one the bar points at while dragging).
+    if info.marks.is_some() {
+        let text = if marks.contains(&info.page) { "删书签" } else { "加书签" };
+        let r = Rect::new(mx, py + 12, f.width(T_SMALL, text) + 36, 56);
+        ui::frame(&mut g, r, 2, BLACK);
+        f.draw(&mut g, r.x + 18, py + 22, T_SMALL, BLACK, text, r);
+        hits.push((r, Hit::Mark));
     }
     let status = status_text(clock(), battery());
     let sw = f.width(T_SMALL, &status);
@@ -219,6 +241,10 @@ fn draw(f: &Fonts, page: &Gray, info: &Info, shown: usize, light: Option<(i32, i
     let (x0, xc) = (x_of(0, bar, info), x_of(shown, bar, info));
     let (a, b) = (x0.min(xc), x0.max(xc));
     ui::fill(&mut g, Rect::new(a, line_y - 5, b - a + 1, 10), BLACK);
+    // Bookmarks: a tick above the bar at each.
+    for &m in marks.iter().filter(|&&m| m < info.pages) {
+        ui::fill(&mut g, Rect::new(x_of(m, bar, info).saturating_sub(4), line_y - 52, 8, 20), BLACK);
+    }
     let knob = Rect::new(xc.saturating_sub(18).min(w - 36), line_y - 30, 36, 60);
     ui::fill(&mut g, knob, BLACK);
     hits.push((Rect::new(0, bar.y, w, bar.h), Hit::Bar));
@@ -420,12 +446,14 @@ pub fn run(
     info: &Info,
     last_input: &mut Instant,
     idle: Duration,
+    mark: &mut dyn FnMut() -> Option<bool>,
 ) -> Result<Out, String> {
     // The whole screen (the page centred on white), not the page: the bars span the width.
     let page = &d.snapshot();
     let mut lt = light();
     let mut shown = info.page;
-    let (g, mut hits) = draw(f, page, info, shown, lt);
+    let mut marks: Vec<usize> = info.marks.unwrap_or_default().to_vec();
+    let (g, mut hits) = draw(f, page, info, shown, lt, &marks);
     show(d, &g, false)?;
     outln!("menu page {}/{} light {lt:?} status {}", info.page + 1, info.pages, status_text(clock(), battery()));
     print_hits(&hits);
@@ -443,7 +471,7 @@ pub fn run(
                     let p = page_at(x, bar, info);
                     if p != shown {
                         shown = p;
-                        let (g, h) = draw(f, page, info, shown, lt);
+                        let (g, h) = draw(f, page, info, shown, lt, &marks);
                         hits = h;
                         show(d, &g, true)?;
                     }
@@ -464,7 +492,7 @@ pub fn run(
                             Some(k) if k == info.current => return Ok(Out::Close),
                             Some(k) => return Ok(Out::Goto(k)),
                             None => {
-                                let (g, h) = draw(f, page, info, shown, lt);
+                                let (g, h) = draw(f, page, info, shown, lt, &marks);
                                 hits = h;
                                 show(d, &g, false)?;
                                 outln!(
@@ -480,13 +508,27 @@ pub fn run(
                             let p = page_at(x, bar, info);
                             return Ok(if p == info.page { Out::Close } else { Out::Jump(p) });
                         }
+                        Some(Hit::Mark) if at == first => {
+                            // Marked (true) or not (false) now; None when it could not be saved.
+                            if let Some(on) = mark() {
+                                marks.retain(|&m| m != info.page);
+                                if on {
+                                    marks.push(info.page);
+                                }
+                                let (g, h) = draw(f, page, info, shown, lt, &marks);
+                                hits = h;
+                                show(d, &g, true)?;
+                                print_hits(&hits);
+                                outln!("mark page {} {}", info.page + 1, if on { "on" } else { "off" });
+                            }
+                        }
                         Some(Hit::Light(dv)) if at == first => {
                             if let Some((v, m)) = lt {
                                 let nv = (v + dv * if v + dv > 8 || v > 8 { 2 } else { 1 }).clamp(0, m);
                                 if set_light(nv) {
                                     lt = light().or(Some((nv, m)));
                                 }
-                                let (g, h) = draw(f, page, info, shown, lt);
+                                let (g, h) = draw(f, page, info, shown, lt, &marks);
                                 hits = h;
                                 show(d, &g, true)?;
                                 // Printed after the redraw: a test waits for this line, then taps.
@@ -511,14 +553,16 @@ mod tests {
     fn bar_maps_both_ways_in_both_directions() {
         let bar = bar_rect(1272, 1696);
         for rtl in [false, true] {
-            let info = Info { title: "t", page: 0, pages: 37, chapters: &[], current: 0, rtl, flip_dir: false };
+            let info =
+                Info { title: "t", page: 0, pages: 37, chapters: &[], current: 0, rtl, flip_dir: false, marks: None };
             for p in 0..37 {
                 assert_eq!(page_at(x_of(p, bar, &info), bar, &info), p);
             }
             let left = page_at(0, bar, &info);
             assert_eq!(left, if rtl { 36 } else { 0 });
         }
-        let one = Info { title: "t", page: 0, pages: 1, chapters: &[], current: 0, rtl: true, flip_dir: false };
+        let one =
+            Info { title: "t", page: 0, pages: 1, chapters: &[], current: 0, rtl: true, flip_dir: false, marks: None };
         assert_eq!(page_at(700, bar, &one), 0);
     }
 
@@ -545,8 +589,9 @@ mod tests {
             current: 2,
             rtl: true,
             flip_dir: true,
+            marks: Some(&[5, 12]),
         };
-        let (g, hits) = draw(&f, &page, &info, 5, Some((0, 24)));
+        let (g, hits) = draw(&f, &page, &info, 5, Some((0, 24)), &[5, 12]);
         assert_eq!((g.w, g.h), (1272, 1696));
         for (r, _) in &hits {
             assert!(r.x + r.w <= 1272 && r.y + r.h <= 1696, "{r:?}");
@@ -559,7 +604,19 @@ mod tests {
                 && !has(Hit::Light(-1))
                 && has(Hit::Toc)
                 && has(Hit::Direction)
+                && has(Hit::Mark)
         );
+        // A tick above the bar at each bookmark.
+        let bar = bar_rect(1272, 1696);
+        let tick_y = bar.y + bar.h / 2 - 42;
+        for m in [5, 12] {
+            assert_eq!(g.px[tick_y * 1272 + x_of(m, bar, &info)], BLACK);
+        }
+        assert_ne!(g.px[tick_y * 1272 + x_of(8, bar, &info)], BLACK);
+        // No bookmarks here (none given): no button.
+        let plain = Info { marks: None, ..info };
+        let (_, plain_hits) = draw(&f, &page, &plain, 5, None, &[]);
+        assert!(!plain_hits.iter().any(|(_, h)| *h == Hit::Mark));
         // No two targets overlap.
         for (i, (a, _)) in hits.iter().enumerate() {
             for (b, _) in hits.iter().skip(i + 1).filter(|(_, h)| *h != Hit::Close) {

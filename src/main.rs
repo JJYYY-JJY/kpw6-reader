@@ -93,6 +93,7 @@ mod book;
 mod calib;
 mod hal;
 mod img;
+mod marks;
 mod menu;
 mod pica;
 mod pica_cli;
@@ -1600,6 +1601,12 @@ impl Bookmark {
         }
     }
 
+    /// The book's bookmarks, kept beside its place (none where no place is kept).
+    fn marks(&self, o: &Opts) -> Option<marks::Marks> {
+        let p = self.0.as_ref()?;
+        Some(marks::Marks::new(&marks::beside(p.path()), &o.files).with_id(&book::identity(&o.pages)))
+    }
+
     fn save(&self, o: &Opts, p: Pos) {
         if let (Some(b), Some(page)) = (&self.0, o.pages.get(p.0)) {
             if let Err(e) = b.save(p.0, p.1, &page.name()) {
@@ -1734,6 +1741,7 @@ fn flip_loop(d: &mut Display, t: &mut TouchDevice, o: &Opts, bm: &Bookmark, ctx:
         Err(e) => return Err(e),
     };
     bm.save(o, cur);
+    let marks = bm.marks(o);
     let idle = Duration::from_secs(o.secs.max(30));
     let mut last_input = Instant::now();
     let mut down_at: Option<(usize, usize, Duration)> = None;
@@ -1842,6 +1850,8 @@ fn flip_loop(d: &mut Display, t: &mut TouchDevice, o: &Opts, bm: &Bookmark, ctx:
                         fonts = ui::Fonts::load().map_err(|e| elog!("menu: {e}")).ok();
                     }
                     let Some(f) = fonts.as_ref() else { continue };
+                    let names: Vec<String> = o.pages.iter().map(book::Page::name).collect();
+                    let marked = marks.as_ref().map(|m| m.files(&names));
                     let info = menu::Info {
                         title: ctx.title,
                         page: cur.0,
@@ -1850,8 +1860,14 @@ fn flip_loop(d: &mut Display, t: &mut TouchDevice, o: &Opts, bm: &Bookmark, ctx:
                         current: ctx.current,
                         rtl: !o.ltr,
                         flip_dir: ctx.flip_dir,
+                        marks: marked.as_deref(),
                     };
-                    match menu::run(d, t, f, &info, &mut last_input, idle)? {
+                    let page_name = names.get(cur.0).cloned().unwrap_or_default();
+                    let mut mark = || {
+                        let m = marks.as_ref()?;
+                        m.toggle(&page_name).map_err(|e| elog!("bookmark not saved: {e}")).ok()
+                    };
+                    match menu::run(d, t, f, &info, &mut last_input, idle, &mut mark)? {
                         menu::Out::Quit => return Ok(Outcome::Quit),
                         menu::Out::Chapter(next) => return Ok(Outcome::Chapter(next)),
                         menu::Out::Goto(i) => return Ok(Outcome::Goto(i)),

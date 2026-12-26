@@ -442,6 +442,17 @@ def main():
                     at = app.mark()
                     app.tap(W // 2, H // 2)
                     app.wait(r"^page 10/12 ", after=at)
+            # 加书签 in the menu marks this page (the menu stays open), 删书签 takes it away.
+            for want in ("on", "off"):
+                app.open_menu()
+                at = app.mark()
+                app.tap_menu("Mark")
+                app.wait(rf"^mark page 10 {want}$", after=at)
+                if want == "on":
+                    app.shot("menu-marked")
+                at = app.mark()
+                app.tap(W // 2, H // 2)
+                app.wait(r"^page 10/12 ", after=at)
             # A tap between the bars just closes it.
             app.open_menu()
             at = app.mark()
