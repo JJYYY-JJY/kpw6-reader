@@ -1568,7 +1568,12 @@ impl<'a> Reader<'a> {
                 self.fonts = ui::Fonts::load().map_err(|e| elog!("page number: {e}")).ok();
             }
             if let Some(f) = &self.fonts {
-                stamp_corner(&mut self.shown, f, &page_label(p.0, o.pages.len()));
+                let label = page_label(p.0, o.pages.len());
+                stamp_corner(&mut self.shown, f, &label);
+                // Under test (the device check), what the corner says.
+                if std::env::var_os("KPW6_TAP_FIFO").is_some() {
+                    outln!("page number {label}");
+                }
             }
         }
         let (g, dark) = (&self.shown, packed.dark);

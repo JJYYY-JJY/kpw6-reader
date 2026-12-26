@@ -97,6 +97,10 @@ class Patterns(unittest.TestCase):
                 missing.append(w)
         self.assertEqual(missing, [], "lines e2e.py waits for that the app never prints")
 
+    def test_the_page_number_row_is_where_the_check_taps(self):
+        items = re.findall(r'key: "(\w+)"', read(os.path.join(ROOT, "src", "settings.rs")).split("];")[0])
+        self.assertEqual(items.index("pagenum"), e2e.PAGENUM, items)
+
     def test_tapped_buttons_exist(self):
         variants = set()
         for text in rust_sources():
@@ -179,6 +183,8 @@ class Run(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("== kpw6 真机检查 ==", text)
         self.assertIn("✗ 启动", text)
+        self.assertTrue(text.startswith(f"kpw6 真机检查：预计约 {e2e.EXPECTED_MIN} 分钟"), text[:80])
+        self.assertIn("这次用时：", text)
         self.assertIn("Kindle 界面恢复：没跑", text)
         self.assertIn("需要人看或动手：", text)
         self.assertIn("下载时插 USB", text)

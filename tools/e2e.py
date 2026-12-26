@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""On-device end-to-end test of `kpw6 pica ui`: the real app on the Kindle's screen, served by
+"""Device check, about 15 minutes (EXPECTED_MIN; --build adds the build): on-device end-to-end test of `kpw6 pica ui`: the real app on the Kindle's screen, served by
 tools/fake_pica.py from this computer, driven by synthetic taps (KPW6_TAP_FIFO: they reach only
 the app, never the Kindle's own UI), with screenshots (`kpw6 fbshot`) saved for review.
 
@@ -38,6 +38,11 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEV_BIN = "/mnt/us/kpw6/opt-main/kpw6.e2e"
 DEV_DIR = "/mnt/us/kpw6/e2e"
 FIFO = "/var/tmp/kpw6-e2e-taps"
+# Minutes a whole run is expected to take (not counting --build), said when it starts; the
+# summary says how long it took.
+EXPECTED_MIN = 15
+# The 页码 row of the settings (its place in settings::ITEMS).
+PAGENUM = 10
 W, H = 1272, 1696
 
 
@@ -382,6 +387,9 @@ def main(argv=None):
     ap.add_argument("--turns", type=int, default=200, help="page turns of the long reading check")
     a = ap.parse_args(argv)
     setup_console()
+    if not a.only:
+        print(f"kpw6 真机检查：预计约 {EXPECTED_MIN} 分钟{'（先编译，另算）' if a.build else ''}", flush=True)
+    started = time.time()
     if a.build:
         build()
     if a.from_ci:
@@ -1047,6 +1055,10 @@ def main(argv=None):
             at = app.mark()
             app.tap_act("Toggle(5)", "settings")
             app.wait(r"^setting direction=ltr$", after=at)
+            # 页码 on: the page shows "2/3" in its corner.
+            at = app.mark()
+            app.tap_act(f"Toggle({PAGENUM})", "settings")
+            app.wait(r"^setting pagenum=on$", after=at)
             app.tap_act("Back", "home")
             app.shot("home-ltr")
             # (继续阅读 is the local image book now: read last in the shelf step.)
@@ -1054,6 +1066,8 @@ def main(argv=None):
             app.tap_act("Continue")
             _, pos = app.wait(r"^resuming at file 2/3$", after=at)
             app.wait(r"^page 2\.3/3 ", after=pos)
+            app.wait(r"^page number 2/3$", after=pos)
+            app.shot("page-number")
             at = app.mark()
             app.tap(W - 150, 900)  # right = next page in LTR
             app.wait(r"^page 2\.4/3 ", after=at)
@@ -1065,6 +1079,9 @@ def main(argv=None):
             at = app.mark()
             app.tap_act("Toggle(5)", "settings")
             app.wait(r"^setting direction=rtl$", after=at)
+            at = app.mark()
+            app.tap_act(f"Toggle({PAGENUM})", "settings")
+            app.wait(r"^setting pagenum=off$", after=at)
             saved = out(f"cat {DEV_DIR}/settings.txt")
             if "direction=rtl" not in saved or "sharpen=0.5" not in saved:
                 raise Fail(f"settings.txt: {saved!r}")
@@ -1174,7 +1191,11 @@ def main(argv=None):
             got = sorted(d for d in out(f"ls {DEV_DIR}/cache/c00000000000000000000002").split() if d.isdigit())
             if got != ["2"]:
                 raise Fail(f"chapters in the cache after the long press: {got}")
+            # Back on the list, its row says one chapter of it is on the Kindle.
+            at = app.mark()
             app.tap_act("Back", "list")
+            app.wait(r"^row c0+2: .*已下载? 1(/3)?( |$)", after=at)
+            app.shot("rank-downloaded")
             app.tap_act("Back", "home")
 
         def search():
@@ -1255,6 +1276,21 @@ def main(argv=None):
                 urllib.request.urlopen(f"{server}/__auth?ok=1", timeout=5).read()
 
         def quit_():
+            # Home: what was read before 继续阅读's, a tile each; a tap reads on with it.
+            at = app.mark()
+            app.tap_act("Settings", "settings")
+            app.tap_act("Back", "home")
+            text, end = app.wait(r"^home before: .+$", after=at)
+            before = text[text.rfind("\n", 0, end) + 1 : end].split(": ", 1)[1].split(" | ")
+            print(f"      home 之前读的: {before}", flush=True)
+            app.shot("home-before")
+            at = app.mark()
+            app.tap_act("Again(0)")
+            app.wait(r"^page \d", after=at, timeout=60)
+            at = app.mark()
+            app.tap(W // 2, 40)
+            app.wait(r"^screen (list|comic)$", after=at)
+            app.tap_act("Back", "home")
             # 最近阅读's 清空: two taps; the list and where each comic was left are gone.
             app.tap_act("Recent", "list")
             if sum(k.startswith("Open(") for k in app.hits()) < 2:
@@ -1268,7 +1304,12 @@ def main(argv=None):
             left = out(f"ls {DEV_DIR}").split()
             if "recent.tsv" in left or "last-ep.txt" in left or any(k.startswith("Open(") for k in app.hits()):
                 raise Fail(f"after 清空: {left}, {sorted(app.hits())}")
+            at = app.mark()
             app.tap_act("Back", "home")
+            # The home screen's 之前读的 goes too.
+            time.sleep(0.5)
+            if "home before:" in app.log()[at:] or any(k.startswith("Again(") for k in app.hits()):
+                raise Fail("之前读的 still on the home screen after 清空")
             app.tap_act("Quit")
             end = time.time() + 20
             while time.time() < end:
@@ -1611,6 +1652,8 @@ def main(argv=None):
         peak = max([int(m) for m in re.findall(r"rss=(\d+)KB", f.read())] or [0])
     if peak:
         numbers["阅读时最高内存"] = f"{peak // 1024} MB"
+    took = int(time.time() - started)
+    numbers["这次用时"] = f"{took // 60} 分 {took % 60} 秒（预计约 {EXPECTED_MIN} 分钟）"
     print(summary(results, steps, numbers, manual_done, a.out), flush=True)
     passed = [name for name, ok, _ in results if ok]
     whole = steps and "没法接着跑" not in numbers and all(name in passed for name, _ in steps)
