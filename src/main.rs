@@ -384,7 +384,7 @@ fn decode_source(page: &book::Page, o: &Opts, t: &mut Timings, lap: &mut Instant
 fn page_parts(g: &Gray, o: &Opts) -> Vec<pipeline::Rect> {
     let full = pipeline::Rect { x: 0, y: 0, w: g.w, h: g.h };
     if o.split && pipeline::is_spread(g.w, g.h) {
-        let (l, r) = pipeline::split_spread(full);
+        let (l, r) = pipeline::split_spread_at(full, pipeline::spread_fold(g, full));
         if o.ltr {
             vec![l, r]
         } else {
@@ -3612,6 +3612,43 @@ mod tests {
         let state = dir.join("state");
         Bookmark::new(&o, Some(state.to_str().unwrap())).save(&o, (0, 0));
         assert!(Bookmark::new(&o, Some(state.to_str().unwrap())).position(&o).is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A spread scanned off-centre is split at its gap, the same way each time it is made and
+    /// zoomed, in reading order; a place kept on a half (its part) is that half.
+    #[test]
+    fn a_spread_splits_at_its_fold_every_time() {
+        let dir = std::env::temp_dir().join(format!("kpw6-fold-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("s.png");
+        let (pw, ph) = (1800, 1280);
+        let ink = |x: usize, y: usize| {
+            (120..ph - 120).contains(&y)
+                && ((120..890).contains(&x) || (1010..1680).contains(&x))
+                && (x / 4 + y / 7).is_multiple_of(6)
+        };
+        let px = (0..pw * ph).map(|i| if ink(i % pw, i / pw) { 20 } else { 255 }).collect();
+        let g = Gray { w: pw, h: ph, px };
+        ui::write_png(&g, path.to_str().unwrap()).unwrap();
+        for ltr in [false, true] {
+            let mut o = parse(&[path.to_str().unwrap().to_string()]).unwrap();
+            o.ltr = ltr;
+            let parts = page_parts(&g, &o);
+            assert_eq!(parts, page_parts(&g, &o));
+            let (right, left) = if ltr { (parts[1], parts[0]) } else { (parts[0], parts[1]) };
+            assert!((945..=955).contains(&right.x) && left.x == 0 && left.w == right.x, "{parts:?}");
+            let (w, h) = (1272, 1696);
+            let made = |o: &Opts| prepare(&o.pages[0], w, h, o, &mut Timings::default()).unwrap();
+            let a = made(&o);
+            assert_eq!(a.len(), 2);
+            assert!(a.iter().zip(made(&o)).all(|(x, y)| x.px == y.px));
+            // The zoom of the first half in reading order is in that half.
+            let z = Zoom::new(&o, 0, 0, 0.5, 0.5, w, h, None).unwrap();
+            let first = if ltr { left } else { right };
+            assert!(z.rect.x >= first.x && z.rect.x + z.rect.w <= first.x + first.w, "{:?} in {first:?}", z.rect);
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
