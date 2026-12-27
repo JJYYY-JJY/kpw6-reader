@@ -194,6 +194,8 @@ struct Opts {
     one_hand: bool,
     /// A thin line along the bottom of the page, how far into the book (设置 → 进度线).
     progress_line: bool,
+    /// The page number's box says the time too (设置 → 页码 → 第几页和时间).
+    page_clock: bool,
 }
 
 /// Where `flip` remembers reading positions (under /mnt/us: the only place the app writes).
@@ -236,6 +238,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         invert: false,
         one_hand: false,
         progress_line: false,
+        page_clock: false,
     };
     let mut it = args.iter();
     let val = |it: &mut std::slice::Iter<String>, k: &str| it.next().cloned().ok_or(format!("{k} needs a value"));
@@ -271,6 +274,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             "--invert" => o.invert = true,
             "--one-hand" => o.one_hand = true,
             "--progress-line" => o.progress_line = true,
+            "--page-clock" => (o.page_number, o.page_clock) = (true, true),
             "--no-levels" => o.levels = false,
             "--luma" => o.color = false,
             "--sharpen" => {
@@ -1632,7 +1636,7 @@ impl<'a> Reader<'a> {
                 self.fonts = ui::Fonts::load().map_err(|e| elog!("page number: {e}")).ok();
             }
             if let Some(f) = &self.fonts {
-                let label = page_label(p.0, o.pages.len());
+                let label = corner_text(p.0, o.pages.len(), if o.page_clock { power::clock() } else { None });
                 if pages.turned {
                     stamp_corner_turned(&mut self.shown, f, &label);
                 } else {
@@ -2249,6 +2253,14 @@ fn drop_stale_taps(t: &mut TouchDevice, down_at: &mut Option<(usize, usize, Dura
 }
 
 /// What the page number says for file `file` (0-based) of `files`: "2/3".
+/// What the corner box says: the page ("2/3"), then the time when asked ("2/3 · 21:05").
+fn corner_text(file: usize, files: usize, clock: Option<(u32, u32)>) -> String {
+    match clock {
+        Some((h, m)) => format!("{} · {h}:{m:02}", page_label(file, files)),
+        None => page_label(file, files),
+    }
+}
+
 fn page_label(file: usize, files: usize) -> String {
     format!("{}/{files}", file + 1)
 }
@@ -3625,6 +3637,45 @@ mod tests {
             assert_eq!(again, start, "back on the screen read, not the file's first");
             assert!(d.0 == read, "the same screen shown");
             assert_eq!(back, Some((2, 0)), "and a second 回到 returns");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 页码 → 第几页和时间: the corner box says the time after the page ("2/3 · 21:05"), so the
+    /// time is there without opening the menu; only when chosen; the longest fits the box.
+    #[test]
+    fn the_corner_can_say_the_time() {
+        assert_eq!(corner_text(1, 3, None), "2/3");
+        assert_eq!(corner_text(1, 3, Some((21, 5))), "2/3 · 21:05");
+        assert_eq!(corner_text(998, 999, Some((9, 0))), "999/999 · 9:00");
+        let dir = std::env::temp_dir().join(format!("kpw6-page-clock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("1.png");
+        ui::write_png(&Gray { w: 4, h: 4, px: vec![128; 16] }, f.to_str().unwrap()).unwrap();
+        let mut o = parse(&[f.to_str().unwrap().to_string()]).unwrap();
+        assert!(!o.page_clock, "off unless chosen");
+        let mut s = settings::Settings::load(&dir);
+        s.set("pagenum", "on").unwrap();
+        settings::Settings::load(&dir).apply(&mut o);
+        assert!(o.page_number && !o.page_clock, "页码 alone: no time");
+        s.set("pagenum", "clock").unwrap();
+        settings::Settings::load(&dir).apply(&mut o);
+        assert!(o.page_number && o.page_clock);
+        s.set("pagenum", "off").unwrap();
+        settings::Settings::load(&dir).apply(&mut o);
+        assert!(!o.page_number && !o.page_clock);
+        // The box: as wide as the text needs, on a page and turned with a spread.
+        if let Ok(fonts) = ui::Fonts::load() {
+            let text = corner_text(998, 999, Some((23, 59)));
+            let mut g = Gray { w: 1272, h: 1696, px: vec![128; 1272 * 1696] };
+            stamp_corner(&mut g, &fonts, &text);
+            let white = (0..g.w).filter(|&x| g.px[(g.h - 2) * g.w + x] > 240).count();
+            assert!(white > fonts.width(26.0, &text) && white < 400, "{white} px wide");
+            let mut t = Gray { w: 1272, h: 1696, px: vec![128; 1272 * 1696] };
+            stamp_corner_turned(&mut t, &fonts, &text);
+            let tall = (0..t.h).filter(|&y| t.px[y * t.w + t.w - 2] > 240).count();
+            assert!(tall > fonts.width(26.0, &text) && tall < 400, "turned: {tall} px tall");
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }
