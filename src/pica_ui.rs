@@ -3869,6 +3869,13 @@ impl App {
         // is turned, as for the next book that reading on opens.
         let mut from_start = again;
         let mut gen = crate::warm_reset();
+        // 回到 another book of the folder (in memory): where the jump from the list left, the
+        // place it was left at, and what to do when 回到's book does not open.
+        let mut back = crate::ChapterBack::default();
+        let left = std::cell::Cell::new((0, 0));
+        let mut start_at: Option<crate::Pos> = None;
+        let mut returning: Option<(usize, crate::Pos, (usize, crate::Pos))> = None;
+        let mut note: Option<String> = None;
         // 反色 switched in the reading menu: kept, and for the next book too.
         let inverted = std::cell::Cell::new(self.o.invert);
         let sdir = self.dir.clone();
@@ -3884,9 +3891,26 @@ impl App {
             let mut o = self.o.clone();
             o.crops = Some(crate::steady::beside(Path::new(&self.state)));
             o.files = vec![b.arg()];
-            o.pages = book::open(&o.files)?;
+            let came_back = returning.take();
+            o.pages = match book::open(&o.files) {
+                Ok(pages) => pages,
+                // 回到 a book that does not open now: the one read before, where it was, saying why.
+                Err(e) => match came_back {
+                    Some((j, at, to)) => {
+                        elog!("back to {}: {e}", b.name);
+                        back.undo(to);
+                        note = Some(format!("打不开“{}”：{e}", b.name));
+                        (i, start_at, from_start) = (j, Some(at), false);
+                        continue;
+                    }
+                    None => return Err(e),
+                },
+            };
             o.from_start = from_start;
-            o.hold_place = from_start;
+            o.start_at = start_at.take();
+            // Opened by 回到: at the place it was left, and what was saved for it kept until a
+            // page is turned (a finished book stays 读完).
+            o.hold_place = from_start || o.start_at.is_some();
             // Its folder's direction when one was picked, else what the book says it is.
             let key = local_dir_key(&b.path);
             if let Some(ltr) =
@@ -3925,10 +3949,26 @@ impl App {
                 parts: &parts,
                 time_file: Some(&time_file),
                 end_note: (i + 1 == books.len()).then_some("读完了：这是这个文件夹的最后一本。再往后翻一页回到书架。"),
+                // Not for a book gone from the folder since.
+                back_to: back
+                    .offer(i)
+                    .filter(|(k, _)| books[*k].path.exists())
+                    .map(|(k, at)| (books[k].name.as_str(), at)),
+                left: Some(&left),
+                open_note: note.as_deref(),
             };
             let out = crate::flip_loop(d, t, &o, &bm, &ctx);
             self.put_downloads(dls);
+            note = None;
             match out? {
+                Outcome::Return => match back.go(i, left.get()) {
+                    Some((k, at)) => {
+                        outln!("back to {} at file {}", books[k].name, at.0 + 1);
+                        returning = Some((i, left.get(), (k, at)));
+                        (i, start_at, from_start) = (k, Some(at), false);
+                    }
+                    None => (start_at, from_start) = (Some(left.get()), false),
+                },
                 // The other way round, for this folder; the same book again where it was.
                 Outcome::Direction => {
                     self.book_dirs.set(&self.dir, &key, !o.ltr);
@@ -3941,7 +3981,10 @@ impl App {
                 Outcome::End | Outcome::Chapter(true) if i + 1 < books.len() => (i, from_start) = (i + 1, true),
                 Outcome::Chapter(false) if i > 0 => (i, from_start) = (i - 1, true),
                 // Picked from the list: where it was left, like opening it from the shelf.
-                Outcome::Goto(k) if k < books.len() => (i, from_start) = (k, false),
+                Outcome::Goto(k) if k < books.len() => {
+                    back.jumped(i, left.get());
+                    (i, from_start) = (k, false);
+                }
                 _ => return Ok(Flow::Redraw(true)),
             }
         }
@@ -5315,6 +5358,9 @@ impl App {
                 flip_dir: true,
                 parts: &parts,
                 time_file: Some(&time_file),
+                back_to: None,
+                left: None,
+                open_note: None,
                 end_note: orders.iter().all(|&n| n <= order).then_some(if comic.finished {
                     "读完了：这是最后一话。再往后翻一页回到漫画。"
                 } else {
@@ -5327,6 +5373,8 @@ impl App {
             match out? {
                 Outcome::Quit => return Ok(Flow::Redraw(true)),
                 Outcome::Idle => return Ok(Flow::Exit),
+                // (Not offered here yet: the same chapter again, where it was.)
+                Outcome::Return => from_start = false,
                 // The other way round, for this comic; the same chapter again where it was.
                 Outcome::Direction => {
                     self.book_dirs.set(&self.dir, &key, !o.ltr);
