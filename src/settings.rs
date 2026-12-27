@@ -14,6 +14,15 @@ pub struct Item {
     pub choices: &'static [(&'static str, &'static str)],
 }
 
+/// The settings page's tabs, each a name and its rows in order. A plain key is an [`ITEMS`] row,
+/// "net:" and a key a network row (`pica_cli::NET_ITEMS`), and "blocked", "cache" and "account"
+/// the rows the app keeps itself. Every row is on exactly one tab.
+pub const TABS: &[(&str, &[&str])] = &[
+    ("画面", &["color", "levels", "sharpen", "gamma", "dither", "flash", "crop", "invert", "net:quality"]),
+    ("阅读", &["direction", "taps", "split", "strip", "pagenum", "readtime"]),
+    ("书架与网络", &["shelfdelete", "net:ip", "blocked", "cache", "account"]),
+];
+
 pub const ITEMS: &[Item] = &[
     Item { key: "color", label: "彩色页", choices: &[("on", "保留颜色差别"), ("off", "只按亮度转灰")] },
     Item { key: "levels", label: "自动色阶", choices: &[("on", "开：纸变白、墨变黑"), ("off", "关")] },
@@ -213,6 +222,17 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_setting_is_on_one_tab() {
+        let all: Vec<&str> = TABS.iter().flat_map(|t| t.1.iter().copied()).collect();
+        for it in ITEMS {
+            assert_eq!(all.iter().filter(|&&k| k == it.key).count(), 1, "{}", it.key);
+        }
+        let others = ["net:quality", "net:ip", "blocked", "cache", "account"];
+        assert_eq!(all.len(), ITEMS.len() + others.len(), "{all:?}");
+        assert!(others.iter().all(|k| all.contains(k)));
+    }
 
     #[test]
     fn a_comic_keeps_its_own_direction() {

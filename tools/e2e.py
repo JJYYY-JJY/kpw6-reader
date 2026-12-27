@@ -382,6 +382,17 @@ class App:
 
     def tap_act(self, name, screen=None):
         h = self.hits()
+        # Settings come in tabs: a row not on the one shown is on another.
+        tabs = sorted(k for k in h if k.startswith("SettingsTab("))
+        for tab in tabs if name not in h else []:
+            x, y, w, hh = h[tab]
+            at = self.mark()
+            self.tap(x + w // 2, y + hh // 2)
+            self.wait(r"^settings tab \S+$", after=at)
+            self.wait(r"^screen settings$", after=at)
+            h = self.hits()
+            if name in h:
+                break
         if name not in h:
             raise Fail(f"no {name} on screen; have {sorted(h)}")
         x, y, w, hh = h[name]
