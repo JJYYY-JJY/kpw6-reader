@@ -19,7 +19,7 @@ pub struct Item {
 /// the rows the app keeps itself. Every row is on exactly one tab.
 pub const TABS: &[(&str, &[&str])] = &[
     ("画面", &["color", "levels", "sharpen", "gamma", "dither", "flash", "crop", "invert", "net:quality"]),
-    ("阅读", &["direction", "taps", "split", "strip", "pagenum", "readtime"]),
+    ("阅读", &["direction", "taps", "split", "strip", "pagenum", "progress", "readtime"]),
     ("书架与网络", &["shelfdelete", "net:ip", "blocked", "cache", "account"]),
 ];
 
@@ -65,6 +65,7 @@ pub const ITEMS: &[Item] = &[
         label: "点按翻页",
         choices: &[("sides", "两边各管一个方向"), ("forward", "单手：两边都是下一页")],
     },
+    Item { key: "progress", label: "进度线", choices: &[("off", "不显示"), ("on", "页面底边一条细线")] },
 ];
 
 /// The quantizer a stored "dither" value stands for.
@@ -205,6 +206,7 @@ impl Settings {
         o.page_number = self.value("pagenum") == "on";
         o.invert = self.value("invert") == "on";
         o.one_hand = self.value("taps") == "forward";
+        o.progress_line = self.value("progress") == "on";
     }
 
     /// How to turn pages, for the home screen.

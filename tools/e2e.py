@@ -49,6 +49,7 @@ PAGENUM = 10
 READTIME = 11
 SHELFDELETE = 12
 TAPS = 14
+PROGRESS = 15
 W, H = 1272, 1696
 
 
@@ -1193,6 +1194,10 @@ def main(argv=None):
             at = app.mark()
             app.tap_act(f"Toggle({TAPS})", "settings")
             app.wait(r"^setting taps=forward$", after=at)
+            # 进度线 on: a thin line along the bottom says how far into the book.
+            at = app.mark()
+            app.tap_act(f"Toggle({PROGRESS})", "settings")
+            app.wait(r"^setting progress=on$", after=at)
             at = app.mark()
             app.tap_act("Back", "home")
             # Books and chapters were read in the steps before: how long, on the home screen.
@@ -1205,6 +1210,7 @@ def main(argv=None):
             _, pos = app.wait(r"^resuming at file 2/3$", after=at)
             app.wait(r"^page 2\.3/3 ", after=pos)
             app.wait(r"^page number 2/3$", after=pos)
+            app.wait(r"^progress line \d+%$", after=pos)
             app.shot("page-number")
             at = app.mark()
             app.tap(150, 900)  # left: back in LTR, but forward one-handed
@@ -1223,6 +1229,9 @@ def main(argv=None):
             at = app.mark()
             app.tap_act(f"Toggle({TAPS})", "settings")
             app.wait(r"^setting taps=sides$", after=at)
+            at = app.mark()
+            app.tap_act(f"Toggle({PROGRESS})", "settings")
+            app.wait(r"^setting progress=off$", after=at)
             # 阅读时长 off: the home screen leaves the line out; then on again.
             at = app.mark()
             app.tap_act(f"Toggle({READTIME})", "settings")
