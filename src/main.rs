@@ -1682,6 +1682,11 @@ impl<'a> Reader<'a> {
     }
 
     /// Showing file `i` has to download it first (an online page not on the Kindle yet).
+    /// File `i` is shown as a spread turned a quarter turn (as made so far).
+    fn turned(&self, i: usize) -> bool {
+        self.cache.get(&i).is_some_and(|m| m.turned)
+    }
+
     fn needs_download(&self, i: usize) -> bool {
         (!self.cache.contains_key(&i) || self.refresh_due(i))
             && matches!(self.o.pages.get(i), Some(book::Page::Remote(r)) if !book::cached_whole(&r.cache))
@@ -1901,6 +1906,23 @@ enum Gesture {
 /// before, it was a tap where the finger came up, so on the right side it went back); a tap
 /// at the top middle quits, in the middle opens the menu, and on either side turns (manga: the
 /// left side is forward).
+/// A touch (`dx`, `dy` moved, lifted `at` on a screen of `size`) as the page is read: on a
+/// spread turned a quarter turn (`turned`, read with the Kindle turned right) the screen's bottom
+/// is the left as read, its top the right and its left edge the top; upright, as it is.
+fn as_read(
+    dx: i64,
+    dy: i64,
+    at: (usize, usize),
+    size: (usize, usize),
+    turned: bool,
+) -> (i64, i64, (usize, usize), (usize, usize)) {
+    if !turned {
+        return (dx, dy, at, size);
+    }
+    let ((x, y), (w, h)) = (at, size);
+    (-dy, dx, (h.saturating_sub(1).saturating_sub(y.min(h.saturating_sub(1))), x), (h, w))
+}
+
 /// What a touch on the page does (`one_hand`: a tap on either side turns forward).
 fn gesture(
     dx: i64,
@@ -2059,7 +2081,8 @@ fn flip_loop(d: &mut Display, t: &mut TouchDevice, o: &Opts, bm: &Bookmark, ctx:
                 }
                 continue;
             }
-            let fwd = match gesture(dx, dy, (mx, my), (w, h), ev.ts.saturating_sub(t0), o.ltr, o.one_hand) {
+            let (rdx, rdy, at, size) = as_read(dx, dy, (mx, my), (w, h), r.turned(cur.0));
+            let fwd = match gesture(rdx, rdy, at, size, ev.ts.saturating_sub(t0), o.ltr, o.one_hand) {
                 Gesture::Nothing => continue,
                 Gesture::Quit => {
                     outln!("quit");
@@ -3490,7 +3513,9 @@ mod tests {
             }
         }
         let d = &mut Seen(Gray { w: 0, h: 0, px: Vec::new() });
-        Reader::new(&o, 1272, 1696).show(d, (0, 0), true, false).unwrap();
+        let mut r = Reader::new(&o, 1272, 1696);
+        r.show(d, (0, 0), true, false).unwrap();
+        assert!(r.turned(0), "the touches go by the turned picture");
         let g = &d.0;
         assert!(g.h > g.w, "turned: {}x{}", g.w, g.h);
         // The white box: where, and its shape (the text runs down the screen).
@@ -4422,6 +4447,41 @@ mod tests {
         assert!(o.one_hand);
         assert!(s.read_hint().contains("点两边都是下一页"), "the home screen's hint says so");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A spread turned a quarter turn is read with the Kindle turned right: the touches go by
+    /// the picture as it is held (the screen's bottom is the left as read, its top the right,
+    /// its left edge the top), in both page orders and one-handed; upright pages as before.
+    #[test]
+    fn touches_on_a_turned_spread_go_by_the_picture() {
+        let (w, h) = (1272usize, 1696usize);
+        let ms = Duration::from_millis;
+        for ltr in [false, true] {
+            for one_hand in [false, true] {
+                let g = |dx: i64, dy: i64, at: (usize, usize), held: u64| {
+                    let (dx, dy, at, size) = as_read(dx, dy, at, (w, h), true);
+                    gesture(dx, dy, at, size, ms(held), ltr, one_hand)
+                };
+                // The left as read (the screen's bottom) and the right (its top).
+                let (left, right) = if one_hand { (true, true) } else { (!ltr, ltr) };
+                assert_eq!(g(0, 0, (636, 1600), 80), Gesture::Turn(left), "ltr {ltr} one-hand {one_hand}");
+                assert_eq!(g(0, 0, (636, 100), 80), Gesture::Turn(right), "ltr {ltr} one-hand {one_hand}");
+                // The middle is the menu; the top middle as read (the screen's left edge) the way out.
+                assert_eq!(g(0, 0, (636, 848), 80), Gesture::Menu);
+                assert_eq!(g(0, 0, (60, 848), 80), Gesture::Quit);
+                // The screen's top middle is the right side as read now: a turn, not the way out.
+                assert_ne!(g(0, 0, (636, 50), 80), Gesture::Quit);
+                assert_eq!(g(0, 0, (636, 848), 600), Gesture::Zoom);
+                // Swipes as read: up the screen is to the right as read (forward in manga order).
+                assert_eq!(g(30, -400, (636, 700), 150), Gesture::Turn(!ltr));
+                assert_eq!(g(-30, 400, (636, 1000), 150), Gesture::Turn(ltr));
+                // Across the screen is up and down as read: up as read is forward.
+                assert_eq!(g(-500, 10, (300, 848), 200), Gesture::Turn(true));
+                assert_eq!(g(500, -10, (1000, 848), 200), Gesture::Turn(false));
+            }
+        }
+        // Upright: unchanged.
+        assert_eq!(as_read(5, -7, (100, 900), (w, h), false), (5, -7, (100, 900), (w, h)));
     }
 
     #[test]
