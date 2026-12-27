@@ -192,6 +192,8 @@ struct Opts {
     invert: bool,
     /// A tap on either side turns forward (设置 → 点按翻页 → 单手); swipes go back.
     one_hand: bool,
+    /// A thin line along the bottom of the page, how far into the book (设置 → 进度线).
+    progress_line: bool,
 }
 
 /// Where `flip` remembers reading positions (under /mnt/us: the only place the app writes).
@@ -233,6 +235,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         page_number: false,
         invert: false,
         one_hand: false,
+        progress_line: false,
     };
     let mut it = args.iter();
     let val = |it: &mut std::slice::Iter<String>, k: &str| it.next().cloned().ok_or(format!("{k} needs a value"));
@@ -267,6 +270,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             "--page-number" => o.page_number = true,
             "--invert" => o.invert = true,
             "--one-hand" => o.one_hand = true,
+            "--progress-line" => o.progress_line = true,
             "--no-levels" => o.levels = false,
             "--luma" => o.color = false,
             "--sharpen" => {
@@ -1640,6 +1644,14 @@ impl<'a> Reader<'a> {
                 }
             }
         }
+        if o.progress_line {
+            let frac = progress_frac(p.0, o.pages.len(), p.1, pages.total);
+            progress_line(&mut self.shown, frac, o.ltr, pages.turned);
+            // Under test (the device check), how far it says.
+            if std::env::var_os("KPW6_TAP_FIFO").is_some() {
+                outln!("progress line {:.0}%", frac * 100.0);
+            }
+        }
         if self.invert {
             invert(&mut self.shown);
         }
@@ -2216,6 +2228,51 @@ fn drop_stale_taps(t: &mut TouchDevice, down_at: &mut Option<(usize, usize, Dura
 /// What the page number says for file `file` (0-based) of `files`: "2/3".
 fn page_label(file: usize, files: usize) -> String {
     format!("{}/{files}", file + 1)
+}
+
+/// How tall the progress line is: a white edge, a dark core, a white edge.
+const PROGRESS_H: usize = 8;
+
+/// How far into the book screen `screen` of `screens` of file `file` of `files` is, 0 to 1: the
+/// files before it and the screens of its file up to and including this one.
+fn progress_frac(file: usize, files: usize, screen: usize, screens: usize) -> f64 {
+    if files == 0 || screens == 0 {
+        return 0.0;
+    }
+    ((file as f64 + (screen + 1).min(screens) as f64 / screens as f64) / files as f64).min(1.0)
+}
+
+/// A thin line along the bottom of `g`, `frac` of it black from the side the book starts
+/// (`ltr`: the left), a light gray track for the rest, edged in white above and below, so it
+/// shows on black and on white page bottoms. `turned`: a spread turned a quarter turn; the line
+/// runs along the screen's right edge (the bottom as read), from its bottom for `ltr`.
+fn progress_line(g: &mut Gray, frac: f64, ltr: bool, turned: bool) {
+    let (len, across) = if turned { (g.h, g.w) } else { (g.w, g.h) };
+    if across < PROGRESS_H {
+        return;
+    }
+    let read = (frac.clamp(0.0, 1.0) * len as f64).round() as usize;
+    let edge = PROGRESS_H / 4;
+    for c in 0..PROGRESS_H {
+        let cross = across - PROGRESS_H + c;
+        let rim = c < edge || c >= PROGRESS_H - edge;
+        for t in 0..len {
+            let v = if rim {
+                255
+            } else if t < read {
+                0
+            } else {
+                170
+            };
+            let (x, y) = match (turned, ltr) {
+                (false, true) => (t, cross),
+                (false, false) => (len - 1 - t, cross),
+                (true, true) => (cross, len - 1 - t),
+                (true, false) => (cross, t),
+            };
+            g.px[y * g.w + x] = v;
+        }
+    }
 }
 
 /// `text` in a small white box in the bottom-right corner of `g`, black on white (drawn on the
@@ -3409,6 +3466,84 @@ mod tests {
         let (y0, y1) = (white.iter().map(|p| p.1).min().unwrap(), white.iter().map(|p| p.1).max().unwrap());
         assert_eq!((x1, y0), (g.w - 1, 0), "box at {x0}..{x1} x {y0}..{y1}");
         assert!(y1 - y0 > x1 - x0, "box {}x{}: not turned", x1 - x0 + 1, y1 - y0 + 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 进度线 (设置 → 阅读): a thin line along the bottom of the page, filled from the side the
+    /// book starts as far as it has been read, white-edged so it shows on black and on white
+    /// page bottoms; off unless chosen, nothing else of the page changed; turned spreads have
+    /// it along the edge that is the bottom as read. The setting reaches the reader.
+    #[test]
+    fn the_progress_line_grows_the_way_the_book_reads() {
+        assert_eq!(progress_frac(1, 3, 0, 1), 2.0 / 3.0);
+        assert_eq!(progress_frac(0, 2, 1, 4), 0.25);
+        assert_eq!(progress_frac(1, 2, 3, 4), 1.0);
+        assert_eq!(progress_frac(0, 0, 0, 0), 0.0);
+        // Along the bottom: black for what was read, a light track for the rest, white edges.
+        for (ltr, from_left) in [(true, true), (false, false)] {
+            for paper in [0u8, 128, 255] {
+                let mut g = Gray { w: 300, h: 400, px: vec![paper; 300 * 400] };
+                progress_line(&mut g, 2.0 / 3.0, ltr, false);
+                let core = |x: usize| g.px[(g.h - PROGRESS_H / 2) * g.w + x];
+                let (near, far) = if from_left { (10, 290) } else { (290, 10) };
+                assert!(core(near) < 40 && core(far) > 120 && core(far) < 220, "ltr {ltr} paper {paper}");
+                let read = (0..g.w).filter(|&x| core(x) < 40).count();
+                assert!((199..=201).contains(&read), "{read} of 300 read");
+                assert!(g.px[(g.h - PROGRESS_H) * g.w + 150] > 240 && g.px[(g.h - 1) * g.w + 150] > 240, "edges");
+                // Shows on this page: both much darker and much lighter than it in the band.
+                let band = &g.px[(g.h - PROGRESS_H) * g.w..];
+                assert!(band.iter().any(|&v| v.abs_diff(paper) > 100), "paper {paper}");
+                assert!(g.px[..(g.h - PROGRESS_H) * g.w].iter().all(|&v| v == paper), "nothing else changed");
+            }
+        }
+        // Turned a quarter turn: the screen's right edge is the bottom as read; left to right
+        // as read runs up the screen.
+        for (ltr, from_bottom) in [(true, true), (false, false)] {
+            let mut g = Gray { w: 300, h: 400, px: vec![128; 300 * 400] };
+            progress_line(&mut g, 0.5, ltr, true);
+            let core = |y: usize| g.px[y * g.w + g.w - PROGRESS_H / 2];
+            let (near, far) = if from_bottom { (390, 10) } else { (10, 390) };
+            assert!(core(near) < 40 && core(far) > 120, "turned, ltr {ltr}");
+            assert!(g.px.chunks(g.w).all(|r| r[..g.w - PROGRESS_H].iter().all(|&v| v == 128)));
+        }
+        // In the reader: off unless chosen; on, the line on the page shown.
+        let dir = std::env::temp_dir().join(format!("kpw6-progress-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let files: Vec<String> = (1..=3)
+            .map(|i| {
+                let f = dir.join(format!("{i:02}.png"));
+                ui::write_png(&Gray { w: 600, h: 800, px: vec![128; 600 * 800] }, f.to_str().unwrap()).unwrap();
+                f.to_str().unwrap().to_string()
+            })
+            .collect();
+        struct Seen(Gray);
+        impl Screen for Seen {
+            fn present(&mut self, g: &Gray, _: u8, _: bool, _: bool) -> Result<f64, String> {
+                self.0 = g.clone();
+                Ok(0.0)
+            }
+        }
+        let mut args = files.clone();
+        args.extend(["--no-crop".to_string(), "--dither".into(), "none".into()]);
+        let off = parse(&args).unwrap();
+        assert!(!off.progress_line, "off unless chosen");
+        let d = &mut Seen(Gray { w: 0, h: 0, px: Vec::new() });
+        Reader::new(&off, 1272, 1696).show(d, (1, 0), true, false).unwrap();
+        let bottom = |g: &Gray, x: usize| g.px[(g.h - PROGRESS_H / 2) * g.w + x];
+        let plain = bottom(&d.0, 50);
+        args.push("--progress-line".into());
+        let on = parse(&args).unwrap();
+        Reader::new(&on, 1272, 1696).show(d, (1, 0), true, false).unwrap();
+        // Right to left (the default): two thirds read, from the right.
+        assert!(bottom(&d.0, 1200) < 40 && bottom(&d.0, 50) > 120 && bottom(&d.0, 50) != plain);
+        let mut o = parse(&files).unwrap();
+        let mut s = settings::Settings::load(&dir);
+        assert_eq!(s.value("progress"), "off");
+        s.set("progress", "on").unwrap();
+        settings::Settings::load(&dir).apply(&mut o);
+        assert!(o.progress_line);
+        assert!(settings::TABS.iter().any(|t| t.0 == "阅读" && t.1.contains(&"progress")), "on the 阅读 tab");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
