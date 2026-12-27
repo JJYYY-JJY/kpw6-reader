@@ -36,6 +36,8 @@ pub struct Info<'a> {
     pub parts: &'a [Option<f32>],
     /// The pages are shown inverted (反色), for its button.
     pub invert: bool,
+    /// The page (0-based) read before the last jump in this chapter or book, for 回到第 N 页.
+    pub back: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,6 +84,8 @@ enum Hit {
     Mark,
     /// The list of bookmarks.
     Marks,
+    /// 回到第 N 页: the page read before the last jump.
+    Back,
 }
 
 /// Front light level 0..=max through powerd (None off a Kindle).
@@ -198,6 +202,11 @@ fn centered(f: &Fonts, g: &mut Gray, r: Rect, size: f32, color: u8, s: &str) {
 
 /// The page with the menu drawn over it, and where its buttons are. `shown` is the page the bar
 /// marks (it follows the finger while dragging).
+/// The button that goes back to page `b` (0-based).
+fn back_label(b: usize) -> String {
+    format!("回到第 {} 页", b + 1)
+}
+
 fn draw(
     f: &Fonts,
     page: &Gray,
@@ -274,6 +283,18 @@ fn draw(
         ui::frame(&mut g, r, 2, BLACK);
         f.draw(&mut g, r.x + 18, py + 22, T_SMALL, BLACK, text, r);
         hits.push((r, Hit::Mark));
+    }
+    // 回到第 N 页, after a jump: next in this row (it fits beside the longest page numbers and
+    // status on the Kindle's screen; on a narrower one, only when it fits).
+    if let Some(b) = info.back {
+        let after = hits.iter().filter(|(r, _)| r.y == py + 12).map(|(r, _)| r.x + r.w + 24).max().unwrap_or(mx);
+        let text = back_label(b);
+        let r = Rect::new(after.max(mx), py + 12, f.width(T_SMALL, &text) + 36, 56);
+        if r.x + r.w + 24 + f.width(T_SMALL, status) + PAD <= w {
+            ui::frame(&mut g, r, 2, BLACK);
+            f.draw(&mut g, r.x + 18, py + 22, T_SMALL, BLACK, &text, r);
+            hits.push((r, Hit::Back));
+        }
     }
     let sw = f.width(T_SMALL, status);
     f.draw(&mut g, w - PAD - sw, py + 22, T_SMALL, GRAY, status, Rect::new(w / 2, py, w / 2, PANEL));
@@ -781,6 +802,12 @@ pub fn run(
                             }
                         }
                         Some(Hit::Invert) if at == first => return Ok(Out::Invert),
+                        Some(Hit::Back) if at == first => {
+                            if let Some(b) = info.back {
+                                outln!("menu back {}", b + 1);
+                                return Ok(Out::Jump(b));
+                            }
+                        }
                         Some(Hit::Warm(dv)) if at == first => {
                             // Only on a tap, a step inside the range powerd reports; read back.
                             if let Some((v, m)) = wm {
@@ -839,6 +866,7 @@ mod tests {
                 marks: None,
                 parts: &[],
                 invert: false,
+                back: None,
             };
             for p in 0..37 {
                 assert_eq!(page_at(x_of(p, bar, &info), bar, &info), p);
@@ -857,6 +885,7 @@ mod tests {
             marks: None,
             parts: &[],
             invert: false,
+            back: None,
         };
         assert_eq!(page_at(700, bar, &one), 0);
     }
@@ -921,6 +950,7 @@ mod tests {
             marks: Some(&[]),
             parts: &[],
             invert: false,
+            back: None,
         };
         let (g, plain) = draw(&f, &page, &info, 0, Lights { front: Some((5, 24)), warm: None }, &[], "");
         assert!(!plain.iter().any(|(_, h)| matches!(h, Hit::Warm(_))));
@@ -963,6 +993,7 @@ mod tests {
             marks: None,
             parts: &[],
             invert: false,
+            back: None,
         };
         let list = List::toc(&info);
         let (_, hits) = draw_toc(&f, 1272, 1696, &list, 0, None, None);
@@ -999,6 +1030,7 @@ mod tests {
             marks: Some(&[5, 12]),
             parts: &[],
             invert: false,
+            back: None,
         };
         let (g, hits) =
             draw(&f, &page, &info, 5, Lights { front: Some((0, 24)), warm: None }, &[5, 12], "21:05 · 电量 87%");
@@ -1023,6 +1055,26 @@ mod tests {
             assert_eq!(g.px[tick_y * 1272 + x_of(m, bar, &info)], BLACK);
         }
         assert_ne!(g.px[tick_y * 1272 + x_of(8, bar, &info)], BLACK);
+        // 回到第 N 页 after a jump: a button in the same row, fitting beside the rest even with
+        // long numbers and a long status; none without a page to go back to.
+        assert!(!has(Hit::Back));
+        let long = Info { page: 998, pages: 999, back: Some(997), ..info };
+        let (_, bh) = draw(
+            &f,
+            &page,
+            &long,
+            998,
+            Lights { front: Some((0, 24)), warm: None },
+            &[5, 998],
+            "23:59 · 充电 100% · 记得充电",
+        );
+        let back = bh.iter().find(|(_, h)| *h == Hit::Back).map(|(r, _)| *r).expect("a 回到 button");
+        for (r, h) in &bh {
+            let apart = r.x + r.w <= back.x || back.x + back.w <= r.x || r.y + r.h <= back.y || back.y + back.h <= r.y;
+            assert!(*h == Hit::Back || apart, "{h:?} {r:?} under {back:?}");
+            assert!(r.x + r.w <= 1272, "{h:?} {r:?}");
+        }
+        assert_eq!(back_label(997), "回到第 998 页");
         // No bookmarks here (none given): no button.
         let plain = Info { marks: None, ..info };
         let (_, plain_hits) = draw(&f, &page, &plain, 5, Lights { front: None, warm: None }, &[], "");
