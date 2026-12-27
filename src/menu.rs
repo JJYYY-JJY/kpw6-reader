@@ -47,6 +47,8 @@ pub enum Out {
     Invert,
     /// Go to this file (0-based).
     Jump(usize),
+    /// 回到第 N 页: back to where reading was before the last jump (the reader knows where).
+    Back,
     /// Leave the reader.
     Quit,
     /// The previous (false) or next (true) chapter.
@@ -805,7 +807,7 @@ pub fn run(
                         Some(Hit::Back) if at == first => {
                             if let Some(b) = info.back {
                                 outln!("menu back {}", b + 1);
-                                return Ok(Out::Jump(b));
+                                return Ok(Out::Back);
                             }
                         }
                         Some(Hit::Warm(dv)) if at == first => {
