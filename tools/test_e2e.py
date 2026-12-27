@@ -100,6 +100,8 @@ class Patterns(unittest.TestCase):
     def test_the_page_number_row_is_where_the_check_taps(self):
         items = re.findall(r'key: "(\w+)"', read(os.path.join(ROOT, "src", "settings.rs")).split("];")[0])
         self.assertEqual(items.index("pagenum"), e2e.PAGENUM, items)
+        for key, at in (("readtime", e2e.READTIME), ("shelfdelete", e2e.SHELFDELETE), ("taps", e2e.TAPS)):
+            self.assertEqual(items.index(key), at, key)
 
     def test_tapped_buttons_exist(self):
         variants = set()

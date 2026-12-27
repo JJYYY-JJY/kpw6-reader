@@ -51,6 +51,11 @@ pub const ITEMS: &[Item] = &[
         key: "shelfdelete", label: "书架上删书", choices: &[("off", "关"), ("on", "长按一本书可以删除")]
     },
     Item { key: "invert", label: "反色", choices: &[("off", "关"), ("on", "黑底白画（夜间）")] },
+    Item {
+        key: "taps",
+        label: "点按翻页",
+        choices: &[("sides", "两边各管一个方向"), ("forward", "单手：两边都是下一页")],
+    },
 ];
 
 /// The quantizer a stored "dither" value stands for.
@@ -190,11 +195,14 @@ impl Settings {
         o.crop = self.value("crop") == "on";
         o.page_number = self.value("pagenum") == "on";
         o.invert = self.value("invert") == "on";
+        o.one_hand = self.value("taps") == "forward";
     }
 
     /// How to turn pages, for the home screen.
     pub fn read_hint(&self) -> &'static str {
-        if self.value("direction") == "ltr" {
+        if self.value("taps") == "forward" {
+            "阅读时：点两边都是下一页，往回滑上一页，点顶部中间返回，长按放大"
+        } else if self.value("direction") == "ltr" {
             "阅读时：点右侧下一页，点左侧上一页，点顶部中间返回，长按放大"
         } else {
             "阅读时：点左侧下一页，点右侧上一页，点顶部中间返回，长按放大"

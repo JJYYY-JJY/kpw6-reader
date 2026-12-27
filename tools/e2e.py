@@ -48,6 +48,7 @@ QUICK = ["start", "quick reading", "quick end", "delete a book", "quit", "kindle
 PAGENUM = 10
 READTIME = 11
 SHELFDELETE = 12
+TAPS = 14
 W, H = 1272, 1696
 
 
@@ -1177,6 +1178,10 @@ def main(argv=None):
             at = app.mark()
             app.tap_act(f"Toggle({PAGENUM})", "settings")
             app.wait(r"^setting pagenum=on$", after=at)
+            # 点按翻页 → 单手: a tap on the left turns forward too (left is back in LTR otherwise).
+            at = app.mark()
+            app.tap_act(f"Toggle({TAPS})", "settings")
+            app.wait(r"^setting taps=forward$", after=at)
             at = app.mark()
             app.tap_act("Back", "home")
             # Books and chapters were read in the steps before: how long, on the home screen.
@@ -1191,7 +1196,7 @@ def main(argv=None):
             app.wait(r"^page number 2/3$", after=pos)
             app.shot("page-number")
             at = app.mark()
-            app.tap(W - 150, 900)  # right = next page in LTR
+            app.tap(150, 900)  # left: back in LTR, but forward one-handed
             app.wait(r"^page 2\.4/3 ", after=at)
             at = app.mark()
             app.tap(W // 2, 40)
@@ -1204,6 +1209,9 @@ def main(argv=None):
             at = app.mark()
             app.tap_act(f"Toggle({PAGENUM})", "settings")
             app.wait(r"^setting pagenum=off$", after=at)
+            at = app.mark()
+            app.tap_act(f"Toggle({TAPS})", "settings")
+            app.wait(r"^setting taps=sides$", after=at)
             # 阅读时长 off: the home screen leaves the line out; then on again.
             at = app.mark()
             app.tap_act(f"Toggle({READTIME})", "settings")
