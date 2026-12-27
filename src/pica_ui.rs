@@ -32,6 +32,8 @@ const LOGIN_HINT: &str = "还没有登录，或者登录已过期：点下面的
 
 const HEAD: usize = 130;
 const FOOT: usize = 140;
+/// The row of tabs at the top of the settings page.
+const TAB_H: usize = 96;
 const PAD: usize = 36;
 const ROW: usize = 230;
 const COVER: (usize, usize) = (156, 208);
@@ -114,6 +116,8 @@ enum Act {
     Shelf,
     /// The gray-scale test page.
     Calib,
+    /// A tab of the settings page (`settings::TABS`).
+    SettingsTab(usize),
     /// What is in the cache (downloads and pages read), with sizes.
     Cached,
     /// The search screen.
@@ -1265,6 +1269,8 @@ struct App {
     /// The clock and battery the header shows, and where (None: no room).
     head_status: Option<String>,
     head_status_at: Option<Rect>,
+    /// The settings page's tab shown (`settings::TABS`); the first each time it is opened.
+    settings_tab: usize,
     updates_rx: Option<mpsc::Receiver<Vec<Comic>>>,
     /// Comics taken out of the favourites since the app started (and not added back): the look
     /// at 追更 begun then may still find them.
@@ -1335,6 +1341,7 @@ impl App {
             shelf_root: shelf::root(),
             head_status: None,
             head_status_at: None,
+            settings_tab: 0,
             updates_rx: None,
             fav_off: HashSet::new(),
             settings,
@@ -1795,84 +1802,87 @@ impl App {
         self.para(PAD + 340, fy + (FOOT - lines * self.line_h(T_META)) / 2, T_META, GRAY, hint, hint_w, 2);
     }
 
+    /// The tallest a settings row can be with the tab that has the most rows shown.
     fn settings_row_h(&self) -> usize {
-        ((self.h() - HEAD - FOOT - 20) / (ITEMS.len() + pica_cli::NET_ITEMS.len() + 3)).min(130)
+        let most = crate::settings::TABS.iter().map(|t| t.1.len()).max().unwrap_or(1);
+        ((self.h() - HEAD - TAB_H - FOOT - 40) / most).min(130)
     }
 
-    /// One row per setting: name on the left, current choice on the right; a tap moves on to
-    /// the next choice.
+    /// One settings row: the name on the left, the choice on the right, a tap acts.
+    fn settings_row(&mut self, y: usize, rh: usize, label: &str, v: &str, act: Act, line: bool) {
+        let w = self.w();
+        let r = Rect::new(PAD, y, w - 2 * PAD, rh);
+        let ty = r.y + (rh - self.line_h(T_BTN)) / 2 + 4;
+        self.text(r.x + 8, ty, T_BTN, BLACK, label, 330);
+        let vw = self.fonts.width(T_BTN, v).min(r.w - 360);
+        self.text(r.x + r.w - 8 - vw, ty, T_BTN, GRAY, v, vw);
+        if line {
+            ui::fill(&mut self.canvas, Rect::new(r.x, r.y + rh - 2, r.w, 2), LIGHT);
+        }
+        self.hits.push((r, act));
+    }
+
+    /// Settings in tabs (画面 / 阅读 / 书架与网络, [`crate::settings::TABS`]), one row per
+    /// setting: name on the left, current choice on the right; a tap moves on to the next
+    /// choice.
     fn render_settings(&mut self) {
         let (w, h) = (self.w(), self.h());
         self.header("设置", Some("返回"), "");
+        let tabs = crate::settings::TABS;
+        let gap = 16;
+        let tw = (w - 2 * PAD - gap * (tabs.len() - 1)) / tabs.len();
+        for (t, (name, _)) in tabs.iter().enumerate() {
+            let r = Rect::new(PAD + t * (tw + gap), HEAD + 14, tw, TAB_H);
+            self.button(r, name, T_BTN, Some(Act::SettingsTab(t)), t == self.settings_tab);
+        }
         let rh = self.settings_row_h();
-        let mut y = HEAD + 10;
-        for (i, it) in ITEMS.iter().enumerate() {
-            let r = Rect::new(PAD, y, w - 2 * PAD, rh);
-            let ty = r.y + (rh - self.line_h(T_BTN)) / 2 + 4;
-            self.text(r.x + 8, ty, T_BTN, BLACK, it.label, 330);
-            let v = self.settings.shown(i);
-            let vw = self.fonts.width(T_BTN, v).min(r.w - 360);
-            self.text(r.x + r.w - 8 - vw, ty, T_BTN, GRAY, v, vw);
-            ui::fill(&mut self.canvas, Rect::new(r.x, r.y + rh - 2, r.w, 2), LIGHT);
-            self.hits.push((r, Act::Toggle(i)));
-            y += rh;
-        }
-        // Network (net.conf): image quality, the line to the server.
+        let mut y = HEAD + 14 + TAB_H + 16;
+        let rows = tabs[self.settings_tab.min(tabs.len() - 1)].1;
         let net = pica_cli::load_net(&self.dir);
-        for (i, (key, label, choices)) in pica_cli::NET_ITEMS.iter().enumerate() {
-            let r = Rect::new(PAD, y, w - 2 * PAD, rh);
-            let ty = r.y + (rh - self.line_h(T_BTN)) / 2 + 4;
-            self.text(r.x + 8, ty, T_BTN, BLACK, label, 330);
-            let now = pica_cli::net_value(&net, key);
-            let v = match choices.iter().find(|c| c.0 == now) {
-                Some(c) => c.1.to_string(),
-                None if *key == "ip" && net.proxy.is_some() => "代理".to_string(),
-                None => now,
-            };
-            let vw = self.fonts.width(T_BTN, &v).min(r.w - 360);
-            self.text(r.x + r.w - 8 - vw, ty, T_BTN, GRAY, &v, vw);
-            ui::fill(&mut self.canvas, Rect::new(r.x, r.y + rh - 2, r.w, 2), LIGHT);
-            self.hits.push((r, Act::Net(i)));
+        for (n, key) in rows.iter().enumerate() {
+            let line = n + 1 < rows.len();
+            if let Some(i) = ITEMS.iter().position(|it| it.key == *key) {
+                let v = self.settings.shown(i).to_string();
+                self.settings_row(y, rh, ITEMS[i].label, &v, Act::Toggle(i), line);
+            } else if let Some(i) =
+                key.strip_prefix("net:").and_then(|k| pica_cli::NET_ITEMS.iter().position(|n| n.0 == k))
+            {
+                // Network (net.conf): image quality, the line to the server.
+                let (key, label, choices) = pica_cli::NET_ITEMS[i];
+                let now = pica_cli::net_value(&net, key);
+                let v = match choices.iter().find(|c| c.0 == now) {
+                    Some(c) => c.1.to_string(),
+                    None if key == "ip" && net.proxy.is_some() => "代理".to_string(),
+                    None => now,
+                };
+                self.settings_row(y, rh, label, &v, Act::Net(i), line);
+            } else if *key == "blocked" {
+                // Categories left out of the lists.
+                let v = if self.blocked.is_empty() {
+                    "无".to_string()
+                } else {
+                    self.blocked.iter().cloned().collect::<Vec<_>>().join("、")
+                };
+                self.settings_row(y, rh, "屏蔽分类", &v, Act::BlockCats, line);
+            } else if *key == "cache" {
+                // How much of what was read online (not downloaded) stays on the Kindle.
+                let v = match pica_cli::CACHE_LIMITS[pica_cli::cache_limit(&self.dir)] {
+                    (_, _, 0) => "不限".to_string(),
+                    (_, l, _) => format!("最多 {l}（下载的不算）"),
+                };
+                self.settings_row(y, rh, "读过的缓存", &v, Act::CacheLimit, line);
+            } else if *key == "account" {
+                // The account: log in again, or as someone else.
+                let v = match self.user.as_deref() {
+                    Some(u) if self.api.logged_in() && !u.is_empty() => format!("{u} · 换个账号"),
+                    _ => "登录".to_string(),
+                };
+                self.settings_row(y, rh, "账号", &v, Act::Login, line);
+            } else {
+                continue;
+            }
             y += rh;
         }
-        // Categories left out of the lists.
-        let r = Rect::new(PAD, y, w - 2 * PAD, rh);
-        let ty = r.y + (rh - self.line_h(T_BTN)) / 2 + 4;
-        self.text(r.x + 8, ty, T_BTN, BLACK, "屏蔽分类", 330);
-        let v = if self.blocked.is_empty() {
-            "无".to_string()
-        } else {
-            self.blocked.iter().cloned().collect::<Vec<_>>().join("、")
-        };
-        let vw = self.fonts.width(T_BTN, &v).min(r.w - 360);
-        self.text(r.x + r.w - 8 - vw, ty, T_BTN, GRAY, &v, vw);
-        ui::fill(&mut self.canvas, Rect::new(r.x, r.y + rh - 2, r.w, 2), LIGHT);
-        self.hits.push((r, Act::BlockCats));
-        y += rh;
-        // How much of what was read online (not downloaded) stays on the Kindle.
-        let r = Rect::new(PAD, y, w - 2 * PAD, rh);
-        let ty = r.y + (rh - self.line_h(T_BTN)) / 2 + 4;
-        self.text(r.x + 8, ty, T_BTN, BLACK, "读过的缓存", 330);
-        let v = match pica_cli::CACHE_LIMITS[pica_cli::cache_limit(&self.dir)] {
-            (_, _, 0) => "不限".to_string(),
-            (_, l, _) => format!("最多 {l}（下载的不算）"),
-        };
-        let vw = self.fonts.width(T_BTN, &v).min(r.w - 360);
-        self.text(r.x + r.w - 8 - vw, ty, T_BTN, GRAY, &v, vw);
-        ui::fill(&mut self.canvas, Rect::new(r.x, r.y + rh - 2, r.w, 2), LIGHT);
-        self.hits.push((r, Act::CacheLimit));
-        y += rh;
-        // The account: log in again, or as someone else.
-        let r = Rect::new(PAD, y, w - 2 * PAD, rh);
-        let ty = r.y + (rh - self.line_h(T_BTN)) / 2 + 4;
-        self.text(r.x + 8, ty, T_BTN, BLACK, "账号", 330);
-        let v = match self.user.as_deref() {
-            Some(u) if self.api.logged_in() && !u.is_empty() => format!("{u} · 换个账号"),
-            _ => "登录".to_string(),
-        };
-        let vw = self.fonts.width(T_BTN, &v).min(r.w - 360);
-        self.text(r.x + r.w - 8 - vw, ty, T_BTN, GRAY, &v, vw);
-        self.hits.push((r, Act::Login));
         let fy = h - FOOT;
         ui::fill(&mut self.canvas, Rect::new(0, fy, w, 3), BLACK);
         let bw = 300;
@@ -4269,8 +4279,14 @@ impl App {
             }
             Act::Read(order) => self.read(order),
             Act::Settings => {
+                self.settings_tab = 0;
                 self.stack.push(View::Settings);
                 Ok(Flow::Redraw(true))
+            }
+            Act::SettingsTab(t) => {
+                self.settings_tab = t.min(crate::settings::TABS.len() - 1);
+                outln!("settings tab {}", crate::settings::TABS[self.settings_tab].0);
+                Ok(Flow::Redraw(false))
             }
             Act::Calib => {
                 self.stack.push(View::Calib);
@@ -5911,8 +5927,9 @@ mod tests {
         a.render();
         assert_eq!(a.punched, Some(true));
         assert!(!a.hits.iter().any(|(_, x)| *x == Act::Punch));
-        // Settings: the account, and logging in as someone else.
+        // Settings: the account, and logging in as someone else (on the last tab).
         a.act(Act::Settings).unwrap();
+        a.act(Act::SettingsTab(crate::settings::TABS.len() - 1)).unwrap();
         a.render();
         check_hits(&a);
         assert!(a.hits.iter().any(|(_, x)| *x == Act::Login));
@@ -6120,6 +6137,67 @@ mod tests {
         }
         let (parts, steps) = shelf_parts("CBZ · 24 页 · 读完");
         assert_eq!(fit_parts(&f, T_META, &parts, &steps, ROW_TEXT_W), "CBZ · 24 页 · 读完");
+    }
+
+    /// 设置 in three tabs (画面 / 阅读 / 书架与网络), so every row stays tall enough to read and
+    /// tap as more settings come: each setting is on exactly one tab, the rows are at least
+    /// 100 px tall, a tap on a tab shows its rows, and the page opens on the first tab.
+    #[test]
+    fn settings_come_in_tabs_with_tall_rows() {
+        if Fonts::for_test().is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("kpw6-settings-tabs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut a = App::new(&dir, None, None, crate::parse(&[]).unwrap()).unwrap();
+        a.act(Act::Settings).unwrap();
+        let mut seen: Vec<Act> = Vec::new();
+        for t in 0..crate::settings::TABS.len() {
+            a.act(Act::SettingsTab(t)).unwrap();
+            a.render();
+            check_hits(&a);
+            let tabs: Vec<_> = a.hits.iter().filter(|(_, x)| matches!(x, Act::SettingsTab(_))).collect();
+            assert_eq!(tabs.len(), crate::settings::TABS.len(), "every tab offered on tab {t}");
+            let rows: Vec<_> = a
+                .hits
+                .iter()
+                .filter(|(_, x)| {
+                    matches!(x, Act::Toggle(_) | Act::Net(_) | Act::BlockCats | Act::CacheLimit | Act::Login)
+                })
+                .cloned()
+                .collect();
+            assert!(!rows.is_empty(), "tab {t} has rows");
+            for (r, x) in &rows {
+                assert!(r.h >= 100, "{x:?} on tab {t} only {} px tall", r.h);
+                assert!(!seen.contains(x), "{x:?} on two tabs");
+                seen.push(x.clone());
+            }
+            if t == 0 {
+                a.act(Act::Calib).unwrap();
+                a.act(Act::Back).unwrap();
+                a.render();
+                let first = rows[0].1.clone();
+                assert!(a.hits.iter().any(|(_, x)| *x == first), "back from the test page to the same tab");
+            }
+        }
+        for (i, it) in ITEMS.iter().enumerate() {
+            assert!(seen.contains(&Act::Toggle(i)), "{} on no tab", it.key);
+        }
+        for (i, n) in pica_cli::NET_ITEMS.iter().enumerate() {
+            assert!(seen.contains(&Act::Net(i)), "{} on no tab", n.0);
+        }
+        for x in [Act::BlockCats, Act::CacheLimit, Act::Login] {
+            assert!(seen.contains(&x), "{x:?} on no tab");
+        }
+        // Left and opened again: the first tab.
+        a.act(Act::Back).unwrap();
+        a.act(Act::Settings).unwrap();
+        a.render();
+        let first = crate::settings::TABS[0].1[0];
+        let i = ITEMS.iter().position(|it| it.key == first).unwrap();
+        assert!(a.hits.iter().any(|(_, x)| *x == Act::Toggle(i)), "opens on the first tab");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A full Kindle: settings.txt cannot be saved. A tap still applies the choice; the first
@@ -10065,8 +10143,8 @@ mod tests {
         a.act(Act::Settings).unwrap();
         a.render();
         check_hits(&a);
-        assert_eq!(a.hits.iter().filter(|(_, x)| matches!(x, Act::Toggle(_))).count(), ITEMS.len());
-        assert_eq!(a.hits.iter().filter(|(_, x)| matches!(x, Act::Net(_))).count(), pica_cli::NET_ITEMS.len());
+        // (Each tab's rows: settings_come_in_tabs_with_tall_rows.)
+        assert!(a.hits.iter().any(|(_, x)| matches!(x, Act::Toggle(_))));
         // Every choice fits beside its label.
         let shown = ITEMS.iter().flat_map(|it| it.choices.iter().map(|c| c.1));
         for v in shown.chain(pica_cli::NET_ITEMS.iter().flat_map(|i| i.2.iter().map(|c| c.1))) {
