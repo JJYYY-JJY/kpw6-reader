@@ -752,6 +752,18 @@ def main(argv=None):
             app.wait(r"^page 10/12 ", after=at)
             # With this chapter in, the next one is fetched ahead: its list and first 3 pages.
             app.wait(r"^prefetched \S+ chapter 2 \(3 pages\)$", after=start, timeout=60)
+            # 回到第 N 页: back to the page before the jump, then to page 10 again.
+            app.open_menu()
+            at = app.mark()
+            app.tap_menu("Back")
+            text, end = app.wait(r"^menu back \d+$", after=at)
+            before = int(text[text.rfind(" ", 0, end) + 1 : end])
+            app.wait(rf"^page {before}/12 ", after=at)
+            app.open_menu()
+            at = app.mark()
+            app.tap_menu("Back")
+            app.wait(r"^menu back 10$", after=at)
+            app.wait(r"^page 10/12 ", after=at)
             # 换 in the menu: this comic reads left to right, from the same page; then back.
             for want in ("ltr", "rtl"):
                 app.open_menu()

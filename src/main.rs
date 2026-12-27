@@ -1937,6 +1937,12 @@ fn gesture(
     }
 }
 
+/// The page 回到第 N 页 offers: the one read before the last jump (`back`), unless it is the page
+/// shown or no longer in the book.
+fn back_offer(back: Option<usize>, cur: usize, pages: usize) -> Option<usize> {
+    back.filter(|&b| b != cur && b < pages)
+}
+
 fn flip_loop(d: &mut Display, t: &mut TouchDevice, o: &Opts, bm: &Bookmark, ctx: &ReadCtx) -> Result<Outcome, String> {
     let (w, h) = (d.w(), d.h());
     // Its pages keep the scale they were first shown at while it is open.
@@ -1949,6 +1955,8 @@ fn flip_loop(d: &mut Display, t: &mut TouchDevice, o: &Opts, bm: &Bookmark, ctx:
     let mut failed: Option<Failed> = None;
     // The last page's note was shown (`end_step`): said again once another page was shown.
     let mut warned = false;
+    // The page read before the last jump from the menu (bar, bookmarks, 回到), in memory only.
+    let mut back: Option<usize> = None;
     let mut cur = match r.show(d, start, heading, false) {
         Ok(p) => p,
         Err(e) if !o.pages.is_empty() => {
@@ -2088,6 +2096,7 @@ fn flip_loop(d: &mut Display, t: &mut TouchDevice, o: &Opts, bm: &Bookmark, ctx:
                         marks: marked.as_deref(),
                         parts: ctx.parts,
                         invert: r.invert,
+                        back: back_offer(back, cur.0, o.pages.len()),
                     };
                     let page_name = names.get(cur.0).cloned().unwrap_or_default();
                     let mut mark = || {
@@ -2125,6 +2134,8 @@ fn flip_loop(d: &mut Display, t: &mut TouchDevice, o: &Opts, bm: &Bookmark, ctx:
                             let t_show = Instant::now();
                             match r.show(d, (p, 0), fwd, true) {
                                 Ok(np) => {
+                                    // 回到第 N 页 in the menu goes back to where this jump left.
+                                    back = Some(cur.0);
                                     (cur, heading, failed) = (np, fwd, None);
                                     bm.save(o, cur);
                                     read_time.shown();
@@ -3545,6 +3556,27 @@ mod tests {
         assert!(o.progress_line);
         assert!(settings::TABS.iter().any(|t| t.0 == "阅读" && t.1.contains(&"progress")), "on the 阅读 tab");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 回到第 N 页: nothing before a jump; after one, the page it left; going back offers the
+    /// page jumped to, so a second tap returns; never the page shown or one outside the book.
+    #[test]
+    fn going_back_after_a_jump() {
+        // The menu's jump sets `back` to the page it left (flip_loop's Out::Jump).
+        let mut back: Option<usize> = None;
+        let mut cur = 2;
+        assert_eq!(back_offer(back, cur, 12), None, "no jump yet");
+        let jump = |to: usize, back: &mut Option<usize>, cur: &mut usize| {
+            *back = Some(*cur);
+            *cur = to;
+        };
+        jump(9, &mut back, &mut cur);
+        assert_eq!(back_offer(back, cur, 12), Some(2));
+        jump(2, &mut back, &mut cur);
+        assert_eq!(back_offer(back, cur, 12), Some(9), "and back again");
+        // Turned on by hand onto that page: nothing to go back to there.
+        assert_eq!(back_offer(Some(9), 9, 12), None);
+        assert_eq!(back_offer(Some(15), 3, 12), None);
     }
 
     /// A forward turn on the last page of the last book of a folder, or of the last chapter
