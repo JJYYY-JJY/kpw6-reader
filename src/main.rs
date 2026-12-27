@@ -1943,6 +1943,15 @@ fn back_offer(back: Option<usize>, cur: usize, pages: usize) -> Option<usize> {
     back.filter(|&b| b != cur && b < pages)
 }
 
+/// A jump from the menu (the bar, a bookmark, 回到第 N 页) to `to`: shown, and `back` set to the
+/// place it left, screen and all, so 回到 lands on the screen that was read (a long strip's, a
+/// split spread's half), and a second 回到 returns.
+fn menu_jump(r: &mut Reader, d: &mut dyn Screen, cur: Pos, to: Pos, back: &mut Option<Pos>) -> Result<Pos, String> {
+    let np = r.show(d, to, to > cur, true)?;
+    *back = Some(cur);
+    Ok(np)
+}
+
 fn flip_loop(d: &mut Display, t: &mut TouchDevice, o: &Opts, bm: &Bookmark, ctx: &ReadCtx) -> Result<Outcome, String> {
     let (w, h) = (d.w(), d.h());
     // Its pages keep the scale they were first shown at while it is open.
@@ -1955,8 +1964,8 @@ fn flip_loop(d: &mut Display, t: &mut TouchDevice, o: &Opts, bm: &Bookmark, ctx:
     let mut failed: Option<Failed> = None;
     // The last page's note was shown (`end_step`): said again once another page was shown.
     let mut warned = false;
-    // The page read before the last jump from the menu (bar, bookmarks, 回到), in memory only.
-    let mut back: Option<usize> = None;
+    // Where reading was before the last jump from the menu (bar, bookmarks, 回到), in memory only.
+    let mut back: Option<Pos> = None;
     let mut cur = match r.show(d, start, heading, false) {
         Ok(p) => p,
         Err(e) if !o.pages.is_empty() => {
@@ -2096,14 +2105,15 @@ fn flip_loop(d: &mut Display, t: &mut TouchDevice, o: &Opts, bm: &Bookmark, ctx:
                         marks: marked.as_deref(),
                         parts: ctx.parts,
                         invert: r.invert,
-                        back: back_offer(back, cur.0, o.pages.len()),
+                        back: back_offer(back.map(|b| b.0), cur.0, o.pages.len()),
                     };
                     let page_name = names.get(cur.0).cloned().unwrap_or_default();
                     let mut mark = || {
                         let m = marks.as_ref()?;
                         m.toggle(&page_name, &names).map_err(|e| elog!("bookmark not saved: {e}")).ok()
                     };
-                    match menu::run(d, t, f, &info, &mut last_input, idle, &mut mark)? {
+                    let out = menu::run(d, t, f, &info, &mut last_input, idle, &mut mark)?;
+                    match out {
                         menu::Out::Quit => return Ok(Outcome::Quit),
                         menu::Out::Chapter(next) => return Ok(Outcome::Chapter(next)),
                         menu::Out::Goto(i) => return Ok(Outcome::Goto(i)),
@@ -2126,23 +2136,25 @@ fn flip_loop(d: &mut Display, t: &mut TouchDevice, o: &Opts, bm: &Bookmark, ctx:
                             // Still the page that could not be shown (the book opened on it).
                             Err(e) => show_failed(d, &mut fonts, cur.0, &e)?,
                         },
-                        menu::Out::Jump(p) => {
-                            let fwd = p > cur.0;
+                        menu::Out::Jump(_) | menu::Out::Back => {
+                            let to = match out {
+                                menu::Out::Jump(p) => (p, 0),
+                                _ => back.unwrap_or(cur),
+                            };
+                            let (p, fwd) = (to.0, to > cur);
                             if r.needs_download(p) {
                                 show_loading(d, &mut fonts, p);
                             }
                             let t_show = Instant::now();
-                            match r.show(d, (p, 0), fwd, true) {
+                            match menu_jump(&mut r, d, cur, to, &mut back) {
                                 Ok(np) => {
-                                    // 回到第 N 页 in the menu goes back to where this jump left.
-                                    back = Some(cur.0);
                                     (cur, heading, failed) = (np, fwd, None);
                                     bm.save(o, cur);
                                     read_time.shown();
                                 }
                                 Err(e) => {
                                     show_failed(d, &mut fonts, p, &e)?;
-                                    failed = Some(Failed::record(failed, (p, 0), fwd));
+                                    failed = Some(Failed::record(failed, to, fwd));
                                 }
                             }
                             if t_show.elapsed() > Duration::from_millis(SLOW_PAGE_MS) {
@@ -3562,7 +3574,7 @@ mod tests {
     /// page jumped to, so a second tap returns; never the page shown or one outside the book.
     #[test]
     fn going_back_after_a_jump() {
-        // The menu's jump sets `back` to the page it left (flip_loop's Out::Jump).
+        // The menu's jump sets `back` to the page it left (menu_jump).
         let mut back: Option<usize> = None;
         let mut cur = 2;
         assert_eq!(back_offer(back, cur, 12), None, "no jump yet");
@@ -3577,6 +3589,44 @@ mod tests {
         // Turned on by hand onto that page: nothing to go back to there.
         assert_eq!(back_offer(Some(9), 9, 12), None);
         assert_eq!(back_offer(Some(15), 3, 12), None);
+    }
+
+    /// 回到第 N 页 goes back to the very screen that was read: the screen of a long strip cut into
+    /// many, the second half of a split spread, not the first screen of that file.
+    #[test]
+    fn going_back_lands_on_the_screen_that_was_read() {
+        let dir = std::env::temp_dir().join(format!("kpw6-back-screen-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let strip = strip_file(&dir, "01.png", 240, 8000, 0, 255);
+        let spread = dir.join("02.png");
+        let px = (0..1600 * 1100).map(|i| if i % 1600 < 800 { 40 } else { 200 }).collect();
+        ui::write_png(&Gray { w: 1600, h: 1100, px }, spread.to_str().unwrap()).unwrap();
+        let plain = dir.join("03.png");
+        ui::write_png(&Gray { w: 600, h: 800, px: vec![128; 600 * 800] }, plain.to_str().unwrap()).unwrap();
+        let o = parse(&[strip, spread, plain].map(|f| f.to_str().unwrap().to_string())).unwrap();
+        struct Seen(Vec<u8>);
+        impl Screen for Seen {
+            fn present(&mut self, g: &Gray, _: u8, _: bool, _: bool) -> Result<f64, String> {
+                self.0.clone_from(&g.px);
+                Ok(0.0)
+            }
+        }
+        let d = &mut Seen(Vec::new());
+        let mut r = Reader::new(&o, 1272, 1696);
+        for start in [(0, 3), (1, 1)] {
+            let cur = r.show(d, start, true, false).unwrap();
+            assert_eq!(cur, start);
+            let read = d.0.clone();
+            let mut back = None;
+            let there = menu_jump(&mut r, d, cur, (2, 0), &mut back).unwrap();
+            assert_eq!((there, back), ((2, 0), Some(start)));
+            let again = menu_jump(&mut r, d, there, back.unwrap(), &mut back).unwrap();
+            assert_eq!(again, start, "back on the screen read, not the file's first");
+            assert!(d.0 == read, "the same screen shown");
+            assert_eq!(back, Some((2, 0)), "and a second 回到 returns");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A forward turn on the last page of the last book of a folder, or of the last chapter
