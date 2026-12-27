@@ -148,7 +148,7 @@ NAMES = {
 # What a person looks at after the quick check.
 QUICK_MANUAL = [
     ("看截图", "打开输出文件夹里的截图",
-     "page-inverted、page-inverted-turned：黑底白画，翻页后残影多不多；toc-jump：第 2 卷标成灰色；"
+     "page-inverted、page-inverted-turned：黑底白画，翻页后残影多不多；toc-jump：第 2 卷标成灰色；menu-back-chapter：反色那一行最右边有“回到 第 1 卷 / 第 N 页”；"
      "last-page-note：底下有“读完了”；home-folder-done：继续阅读写着“读完了”，下面一行“今天读了…”，标题旁有时间和电量；"
      "delete-ask：确认删除不在手指按的地方；kindle-home：是 Kindle 自己的主页"),
 ]
@@ -1888,6 +1888,22 @@ def main(argv=None):
             at = app.mark()
             app.tap(W // 2, 500)  # the page between the bars: the menu closes
             app.wait(r"^page \d+(\.\d)?/6 ", after=at)
+            # 第 2 卷 from the list, then 回到 第 1 卷 where it was left (the menu's own button).
+            app.open_menu()
+            at = app.mark()
+            app.tap_menu("Toc")
+            app.wait(r"^menu toc 1/", after=at)
+            at = app.mark()
+            app.tap_toc("Pick(1)")
+            app.wait(r"^reading local 第 2 卷 \(4 files\)$", after=at)
+            app.open_menu()
+            app.shot("menu-back-chapter")
+            at = app.mark()
+            app.tap_menu("BackChapter")
+            text, end = app.wait(r"^menu back chapter 第 1 卷 page \d+$", after=at)
+            left_at = int(text[text.rfind(" ", 0, end) + 1 : end])
+            _, pos = app.wait(r"^reading local 第 1 卷 \(6 files\)$", after=at)
+            app.wait(rf"^resuming at file {left_at}/6$", after=pos)
             at = app.mark()
             app.tap(W // 2, 40)  # top middle = back to the shelf
             app.wait(r"^screen list$", after=at)

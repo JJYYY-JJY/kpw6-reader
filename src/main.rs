@@ -181,6 +181,9 @@ struct Opts {
     /// The place it opens at is not saved until a page is turned: a finished book opened again
     /// at its start keeps its place (and the shelf its 读完) if it is closed straight away.
     hold_place: bool,
+    /// Open here instead of the saved place (回到 another chapter: where it was left), when the
+    /// book still has that file.
+    start_at: Option<Pos>,
     /// render: output directory.
     out: Option<String>,
     /// Where the typical content box of a comic's or a folder's pages is kept (`steady`), so
@@ -232,6 +235,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         state: None,
         from_start: false,
         hold_place: false,
+        start_at: None,
         out: None,
         crops: None,
         page_number: false,
@@ -1748,7 +1752,7 @@ impl Bookmark {
 
     /// Where to open the book, said out loud.
     fn start(&self, o: &Opts) -> Pos {
-        match self.position(o) {
+        match o.start_at.filter(|p| p.0 < o.pages.len()).or_else(|| self.position(o)) {
             Some(pos) => {
                 outln!("resuming at file {}/{}", pos.0 + 1, o.pages.len());
                 pos
@@ -1819,6 +1823,9 @@ fn cmd_flip(o: &Opts) -> Result<(), String> {
             end_note: None,
             time_file: None,
             on_invert: None,
+            back_to: None,
+            left: None,
+            open_note: None,
         },
     )?;
     Ok(())
@@ -1848,6 +1855,44 @@ struct ReadCtx<'a> {
     time_file: Option<&'a Path>,
     /// 反色 switched in the reading menu: told the new state, to keep it (None: not kept).
     on_invert: Option<&'a dyn Fn(bool)>,
+    /// 回到 another chapter (or book) of `chapters`: its name and where it was left ([`ChapterBack`]).
+    back_to: Option<(&'a str, Pos)>,
+    /// Set to where reading was when the loop returns for another chapter (Goto, Return).
+    left: Option<&'a std::cell::Cell<Pos>>,
+    /// Said in a box over the first page shown (why 回到 could not open the other one).
+    open_note: Option<&'a str>,
+}
+
+/// 回到 across the chapters (or books) a reading loop opens: where reading was before the last
+/// jump to another one from the menu's list, kept in memory by that loop. `K` names a chapter
+/// (a book's index, a chapter's order).
+#[derive(Debug, Default)]
+struct ChapterBack<K> {
+    ret: Option<(K, Pos)>,
+}
+
+impl<K: Copy + PartialEq> ChapterBack<K> {
+    /// A jump from `from`, left at `at`, to another one from the list.
+    fn jumped(&mut self, from: K, at: Pos) {
+        self.ret = Some((from, at));
+    }
+
+    /// What 回到 offers while `now` is read: the place, unless it is in `now` itself.
+    fn offer(&self, now: K) -> Option<(K, Pos)> {
+        self.ret.filter(|r| r.0 != now)
+    }
+
+    /// 回到 pressed in `now`, left at `at`: where to open; the way back is now `now`.
+    fn go(&mut self, now: K, at: Pos) -> Option<(K, Pos)> {
+        let to = self.offer(now)?;
+        self.ret = Some((now, at));
+        Some(to)
+    }
+
+    /// Opening `to` failed: 回到 offers it again, as before the press.
+    fn undo(&mut self, to: (K, Pos)) {
+        self.ret = Some(to);
+    }
 }
 
 /// What a forward turn on the last page does ([`ReadCtx::end_note`], `warned`: it was said
@@ -1885,6 +1930,8 @@ enum Outcome {
     /// The page direction switched in the menu (only with `ReadCtx::flip_dir`): the caller
     /// saves it and opens the chapter again where it was.
     Direction,
+    /// 回到 the other chapter (`ReadCtx::back_to`) pressed in the menu.
+    Return,
 }
 
 /// The reader on an open screen and touchscreen. A forward turn on the last page returns
@@ -2014,6 +2061,9 @@ fn flip_loop(d: &mut Display, t: &mut TouchDevice, o: &Opts, bm: &Bookmark, ctx:
     let mut last_input = Instant::now();
     let mut down_at: Option<(usize, usize, Duration)> = None;
     let mut fonts: Option<ui::Fonts> = None;
+    if let Some(note) = ctx.open_note {
+        show_box(d, &mut fonts, note);
+    }
     let mut zoom: Option<Zoom> = None;
     let mut working = r.tick(cur.0, heading);
     let mut awake_at = Instant::now();
@@ -2133,6 +2183,7 @@ fn flip_loop(d: &mut Display, t: &mut TouchDevice, o: &Opts, bm: &Bookmark, ctx:
                         parts: ctx.parts,
                         invert: r.invert,
                         back: back_offer(back.map(|b| b.0), cur.0, o.pages.len()),
+                        back_chapter: ctx.back_to.map(|(name, at)| (name, at.0)),
                     };
                     let page_name = names.get(cur.0).cloned().unwrap_or_default();
                     let mut mark = || {
@@ -2143,7 +2194,18 @@ fn flip_loop(d: &mut Display, t: &mut TouchDevice, o: &Opts, bm: &Bookmark, ctx:
                     match out {
                         menu::Out::Quit => return Ok(Outcome::Quit),
                         menu::Out::Chapter(next) => return Ok(Outcome::Chapter(next)),
-                        menu::Out::Goto(i) => return Ok(Outcome::Goto(i)),
+                        menu::Out::Goto(i) => {
+                            if let Some(l) = ctx.left {
+                                l.set(cur);
+                            }
+                            return Ok(Outcome::Goto(i));
+                        }
+                        menu::Out::BackChapter => {
+                            if let Some(l) = ctx.left {
+                                l.set(cur);
+                            }
+                            return Ok(Outcome::Return);
+                        }
                         menu::Out::Invert => {
                             // The page made stays; shown again the other way, with a flash.
                             r.invert = !r.invert;
@@ -2578,6 +2640,53 @@ mod tests {
         o.hold_place = false;
         bm.save_opened(&o, (0, 0));
         assert_eq!(progress::Progress::new(Path::new(&state), &o.files).load().map(|s| s.0), Some(0));
+    }
+
+    /// 回到 across chapters or books: nothing before a jump from the list; then the place it
+    /// left, not offered in that same one; pressed, it goes there and offers the way back; a
+    /// failed open puts it back as it was.
+    #[test]
+    fn going_back_to_another_chapter() {
+        let mut cb = ChapterBack::default();
+        assert_eq!(cb.offer(3), None);
+        cb.jumped(3, (11, 1));
+        assert_eq!(cb.offer(7), Some((3, (11, 1))));
+        assert_eq!(cb.offer(3), None, "not in the one it goes back to");
+        assert_eq!(cb.go(7, (2, 0)), Some((3, (11, 1))));
+        assert_eq!(cb.offer(3), Some((7, (2, 0))), "and the way back again");
+        // Opening it failed: as before the press.
+        cb.undo((3, (11, 1)));
+        assert_eq!(cb.offer(7), Some((3, (11, 1))));
+        assert_eq!(cb.go(3, (0, 0)), None, "nothing to go to from there");
+    }
+
+    /// Opened again at the place it was left by 回到 (`Opts::start_at`), held: it opens there,
+    /// and what is saved for it (读完 included) stays until a page is turned.
+    #[test]
+    fn going_back_opens_at_the_place_and_keeps_what_was_saved() {
+        let d = std::env::temp_dir().join(format!("kpw6-start-at-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let book = d.join("a.cbz");
+        let files: Vec<(&str, &[u8], bool)> =
+            vec![("1.png", b"a", false), ("2.png", b"b", false), ("3.png", b"c", false)];
+        std::fs::write(&book, book::tests::zip(&files)).unwrap();
+        let state = d.join("progress").to_string_lossy().into_owned();
+        let mut o = parse(&[]).unwrap();
+        o.files = vec![book.to_string_lossy().into_owned()];
+        o.pages = book::open(&o.files).unwrap();
+        o.state = Some(state.clone());
+        Bookmark::new(&o, None).save(&o, (2, 0));
+        o.start_at = Some((1, 0));
+        o.hold_place = true;
+        let bm = Bookmark::new(&o, None);
+        assert_eq!(bm.start(&o), (1, 0));
+        bm.save_opened(&o, (1, 0));
+        let saved = || progress::Progress::new(Path::new(&state), &o.files).load().map(|s| s.0);
+        assert_eq!(saved(), Some(2), "what was saved is kept");
+        // A place past the book's end (it changed): where it was saved instead.
+        o.start_at = Some((9, 0));
+        assert_eq!(Bookmark::new(&o, None).start(&o), (2, 0));
     }
 
     #[test]

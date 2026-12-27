@@ -38,6 +38,9 @@ pub struct Info<'a> {
     pub invert: bool,
     /// The page (0-based) read before the last jump in this chapter or book, for 回到第 N 页.
     pub back: Option<usize>,
+    /// Another chapter (or book) read before the last jump from the list: its name and the page
+    /// (0-based) it was left at, for its own 回到 button.
+    pub back_chapter: Option<(&'a str, usize)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,6 +52,8 @@ pub enum Out {
     Jump(usize),
     /// 回到第 N 页: back to where reading was before the last jump (the reader knows where).
     Back,
+    /// 回到 the chapter (or book) read before the last jump from the list.
+    BackChapter,
     /// Leave the reader.
     Quit,
     /// The previous (false) or next (true) chapter.
@@ -88,6 +93,8 @@ enum Hit {
     Marks,
     /// 回到第 N 页: the page read before the last jump.
     Back,
+    /// 回到 the chapter read before the last jump from the list.
+    BackChapter,
 }
 
 /// Front light level 0..=max through powerd (None off a Kindle).
@@ -204,6 +211,11 @@ fn centered(f: &Fonts, g: &mut Gray, r: Rect, size: f32, color: u8, s: &str) {
 
 /// The page with the menu drawn over it, and where its buttons are. `shown` is the page the bar
 /// marks (it follows the finger while dragging).
+/// The two lines of the button that goes back to chapter `name`, page `page` (0-based).
+fn chapter_back_lines(name: &str, page: usize) -> (String, String) {
+    (format!("回到 {}", name.trim()), format!("第 {} 页", page + 1))
+}
+
 /// The button that goes back to page `b` (0-based).
 fn back_label(b: usize) -> String {
     format!("回到第 {} 页", b + 1)
@@ -346,6 +358,16 @@ fn draw(
         }
         centered(f, &mut g, r, T_SMALL, if info.invert { WHITE } else { BLACK }, label);
         hits.push((r, Hit::Invert));
+    }
+    // 回到 the chapter read before the jump from the list: the row's last place (the warm light
+    // takes the three before it), the chapter on one line (cut short), the page on the next.
+    if let Some((name, page)) = info.back_chapter {
+        let r = Rect::new(PAD + 4 * (bw + 20), wy, bw, 130);
+        ui::frame(&mut g, r, 3, BLACK);
+        let (top, bottom) = chapter_back_lines(name, page);
+        centered(f, &mut g, Rect::new(r.x, r.y + 8, r.w, 62), T_SMALL, BLACK, &top);
+        centered(f, &mut g, Rect::new(r.x, r.y + 64, r.w, 58), T_SMALL, GRAY, &bottom);
+        hits.push((r, Hit::BackChapter));
     }
     if let Some((v, m)) = warm {
         let row: [(String, Option<Hit>); 3] = [
@@ -804,6 +826,12 @@ pub fn run(
                             }
                         }
                         Some(Hit::Invert) if at == first => return Ok(Out::Invert),
+                        Some(Hit::BackChapter) if at == first => {
+                            if let Some((name, page)) = info.back_chapter {
+                                outln!("menu back chapter {} page {}", name.trim(), page + 1);
+                                return Ok(Out::BackChapter);
+                            }
+                        }
                         Some(Hit::Back) if at == first => {
                             if let Some(b) = info.back {
                                 outln!("menu back {}", b + 1);
@@ -869,6 +897,7 @@ mod tests {
                 parts: &[],
                 invert: false,
                 back: None,
+                back_chapter: None,
             };
             for p in 0..37 {
                 assert_eq!(page_at(x_of(p, bar, &info), bar, &info), p);
@@ -888,6 +917,7 @@ mod tests {
             parts: &[],
             invert: false,
             back: None,
+            back_chapter: None,
         };
         assert_eq!(page_at(700, bar, &one), 0);
     }
@@ -953,6 +983,7 @@ mod tests {
             parts: &[],
             invert: false,
             back: None,
+            back_chapter: None,
         };
         let (g, plain) = draw(&f, &page, &info, 0, Lights { front: Some((5, 24)), warm: None }, &[], "");
         assert!(!plain.iter().any(|(_, h)| matches!(h, Hit::Warm(_))));
@@ -996,6 +1027,7 @@ mod tests {
             parts: &[],
             invert: false,
             back: None,
+            back_chapter: None,
         };
         let list = List::toc(&info);
         let (_, hits) = draw_toc(&f, 1272, 1696, &list, 0, None, None);
@@ -1033,6 +1065,7 @@ mod tests {
             parts: &[],
             invert: false,
             back: None,
+            back_chapter: None,
         };
         let (g, hits) =
             draw(&f, &page, &info, 5, Lights { front: Some((0, 24)), warm: None }, &[5, 12], "21:05 · 电量 87%");
@@ -1077,6 +1110,23 @@ mod tests {
             assert!(r.x + r.w <= 1272, "{h:?} {r:?}");
         }
         assert_eq!(back_label(997), "回到第 998 页");
+        // 回到 another chapter: its own button in the 反色 row's last place, naming the chapter
+        // (cut short when long) and the page; beside the warm light too; none without one.
+        for warm in [None, Some((3, 24))] {
+            let long =
+                Info { back_chapter: Some(("第 123 话 · 一个很长很长很长很长的标题", 41)), ..info };
+            let (g, ch) =
+                draw(&f, &page, &long, 5, Lights { front: Some((0, 24)), warm }, &[5, 12], "23:59 · 充电 100%");
+            let r = ch.iter().find(|(_, h)| *h == Hit::BackChapter).map(|(r, _)| *r).expect("a 回到 chapter button");
+            for (q, h) in &ch {
+                let apart = q.x + q.w <= r.x || r.x + r.w <= q.x || q.y + q.h <= r.y || r.y + r.h <= q.y;
+                assert!(*h == Hit::BackChapter || *h == Hit::Close || apart, "{h:?} {q:?} under {r:?}");
+            }
+            assert!(r.x + r.w <= 1272 - PAD + 1 && r.h >= 100, "{r:?}");
+            assert!(g.px[(r.y + 2) * 1272 + r.x + 2] == BLACK, "framed");
+        }
+        assert!(!has(Hit::BackChapter));
+        assert_eq!(chapter_back_lines("第 3 话", 11), ("回到 第 3 话".to_string(), "第 12 页".to_string()));
         // No bookmarks here (none given): no button.
         let plain = Info { marks: None, ..info };
         let (_, plain_hits) = draw(&f, &page, &plain, 5, Lights { front: None, warm: None }, &[], "");
